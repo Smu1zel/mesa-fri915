@@ -156,7 +156,9 @@ else
   driver_iris = declare_dependency()
 endif
 if with_gallium_i915
-  subdir('winsys/i915/drm')
+  if with_i915_drm
+    subdir('winsys/i915/drm')
+  endif
   subdir('drivers/i915')
 else
   driver_i915 = declare_dependency()

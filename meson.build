@@ -192,6 +192,7 @@ with_gallium_tegra = gallium_drivers.contains('tegra')
 with_gallium_crocus = gallium_drivers.contains('crocus')
 with_gallium_iris = gallium_drivers.contains('iris')
 with_gallium_i915 = gallium_drivers.contains('i915')
+with_i915_drm = with_gallium_i915 and host_machine.system() != 'windows'
 with_gallium_svga = gallium_drivers.contains('svga')
 with_gallium_virgl = gallium_drivers.contains('virgl')
 with_gallium_lima = gallium_drivers.contains('lima')
@@ -1678,7 +1679,7 @@ _drm_intel_ver = '2.4.75'
 _drm_ver = '2.4.109'
 
 _libdrm_checks = [
-  ['intel', with_gallium_i915],
+  ['intel', with_i915_drm],
   ['amdgpu', (with_amd_vk and not with_platform_windows) or with_gallium_radeonsi],
 ]
 
