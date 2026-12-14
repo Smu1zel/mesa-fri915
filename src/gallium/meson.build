@@ -160,6 +160,9 @@ if with_gallium_i915
     subdir('winsys/i915/drm')
   endif
   subdir('drivers/i915')
+  if host_machine.system() == 'windows'
+    subdir('winsys/i915/wddm')
+  endif
 else
   driver_i915 = declare_dependency()
 endif
