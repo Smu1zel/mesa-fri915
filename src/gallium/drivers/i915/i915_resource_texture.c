@@ -854,7 +854,7 @@ i915_texture_transfer_map(struct pipe_context *pipe,
                          (transfer->b.usage & PIPE_MAP_WRITE) ? true : false);
    if (!map) {
       pipe_resource_reference(&transfer->staging_texture, NULL);
-      FREE(transfer);
+      slab_free_st(&i915->texture_transfer_pool, transfer);
       return NULL;
    }
 

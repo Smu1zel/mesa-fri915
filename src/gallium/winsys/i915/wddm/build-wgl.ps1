@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: MIT
+# Run in a fresh PowerShell on an interactive desktop (GDI pixel checks).
+param([string]$Msys = 'C:\MSYS2')
+$ErrorActionPreference = 'Stop'
+Set-Location (Join-Path $PSScriptRoot '..\..\..\..\..\..')
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\build.ps1" -Msys $Msys
+if ($LASTEXITCODE) { throw 'WDDM probe build failed' }
+$env:PYTHONPATH = "$PWD\.build-tools"
+$bin = "$Msys\mingw32\bin"
+$env:Path = "$(Split-Path (Get-Command python.exe).Source);$bin;$Msys\usr\bin;$env:Path"
+$target = 'src/gallium/targets/libgl-gdi/opengl32.dll'
+ninja -C build-i915 $target
+if ($LASTEXITCODE) { throw 'WGL build failed' }
+$out = 'build-i915\wgl-x86'
+$offline = 'build-i915\wgl-capture'
+New-Item -ItemType Directory -Force $out,$offline | Out-Null
+Copy-Item "build-i915/$target" $out
+Copy-Item build-i915/src/gallium/targets/wgl/libgallium_wgl.dll $out
+Copy-Item build-i915/wddm-x86/fri915-kmt.dll $out
+Copy-Item "$PSScriptRoot\WGL.md" $out
+gcc -Wall -Wextra -Werror -O2 -static "$PSScriptRoot\triangle.c" -o "$out\triangle.exe" -lopengl32 -lgdi32
+if ($LASTEXITCODE) { throw 'Triangle build failed' }
+
+# Resolve only the known MinGW runtime imports, including their dependencies.
+$seen = @{}
+function Copy-RuntimeDependencies([string]$file) {
+    if ($seen[$file]) { return }
+    $seen[$file] = $true
+    $imports = & "$bin\objdump.exe" -p $file | Select-String 'DLL Name:'
+    if ($LASTEXITCODE) { throw "Failed to inspect $file" }
+    foreach ($line in $imports) {
+        if ($line -match 'DLL Name:\s+(libgcc_s_dw2-1|libstdc\+\+-6|libwinpthread-1|zlib1|libsystre-0|libtre-5|libintl-8|libiconv-2)\.dll\s*$') {
+            $dll = "$($Matches[1]).dll"
+            Copy-Item "$bin\$dll" $out
+            Copy-RuntimeDependencies "$out\$dll"
+        }
+    }
+}
+Copy-RuntimeDependencies "$out\opengl32.dll"
+Copy-RuntimeDependencies "$out\libgallium_wgl.dll"
+$licenses = "$out\licenses"
+New-Item -ItemType Directory -Force $licenses | Out-Null
+Copy-Item mesa/docs/license.rst $licenses
+New-Item -ItemType Directory -Force "$licenses\mesa" | Out-Null
+Copy-Item mesa/licenses/* -Destination "$licenses\mesa" -Recurse -Force
+foreach ($package in 'gcc-libs','gettext-runtime','libiconv','libsystre','libtre','libwinpthread','zlib') {
+    Copy-Item "$Msys\mingw32\share\licenses\$package" $licenses -Recurse -Force
+}
+Copy-Item "$out\*.dll" $offline
+gcc -Wall -Wextra -Werror -Wno-unused-parameter -O2 -shared "$PSScriptRoot\capture.c" -o "$offline\fri915-kmt.dll"
+if ($LASTEXITCODE) { throw 'Capture bridge failed' }
+gcc -Wall -Wextra -Werror -O2 -static -DOFFLINE_CAPTURE "$PSScriptRoot\triangle.c" -o "$offline\capture.exe" -lopengl32 -lgdi32
+if ($LASTEXITCODE) { throw 'Capture build failed' }
+gcc -Wall -Wextra -Werror -O2 -static src/tests/softpipe.c -o "$offline\softpipe-check.exe" -lopengl32 -lgdi32
+if ($LASTEXITCODE) { throw 'Softpipe probe build failed' }
+$env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
+$env:GALLIUM_DRIVER = 'softpipe'
+& "$offline\softpipe-check.exe"
+if ($LASTEXITCODE) { throw 'Softpipe regression' }
+& "$offline\capture.exe" | Tee-Object -Variable trace
+if ($LASTEXITCODE) { throw 'WGL offline test failed' }
+$trace | Set-Content "$offline\wgl.txt" -Encoding ascii
+& src\kmd\build\Win32\Debug\render-test.exe "$offline\wgl.txt"
+if ($LASTEXITCODE) { throw 'KMD validation failed' }
+$words = '^[0-9a-f]{8}( [0-9a-f]{8})*$'
+$reference = Get-Content build-i915/wddm-x86/capture.txt
+if (($trace -match $words) -join ' ' -ne (($reference -match $words) -join ' ')) {
+    throw 'GL and Gallium packet mismatch'
+}
+Copy-Item "$offline\wgl.txt" $out
+Compress-Archive "$out\*" -DestinationPath build-i915\Fri915-3.3-SX280.zip -Force

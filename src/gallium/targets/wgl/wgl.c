@@ -43,6 +43,69 @@
 #include "pipe/p_screen.h"
 #include "pipe/p_context.h"
 
+#ifdef GALLIUM_I915
+#include "i915/i915_public.h"
+#include "i915/i915_winsys.h"
+#include "i915/wddm/transport.h"
+#include "util/u_inlines.h"
+static bool use_i915;
+
+static struct pipe_screen *
+create_i915(void)
+{
+   // Keep the bridge loaded for the lifetime of the screen callbacks.
+   static HMODULE bridge;
+   if (!bridge) {
+      /* Unpatched Windows 7 lacks LOAD_LIBRARY_SEARCH_APPLICATION_DIR. */
+      WCHAR path[MAX_PATH];
+      DWORD len = GetModuleFileNameW(NULL, path, ARRAY_SIZE(path));
+      if (!len || len >= ARRAY_SIZE(path))
+         return NULL;
+      WCHAR *name = wcsrchr(path, L'\\');
+      if (!name || (name + 1 - path) + ARRAY_SIZE(L"fri915-kmt.dll") > ARRAY_SIZE(path))
+         return NULL;
+      wcscpy(name + 1, L"fri915-kmt.dll");
+      bridge = LoadLibraryW(path);
+   }
+   i915_open_fn open = bridge ? (i915_open_fn)(void *)GetProcAddress(bridge, "fri915_open") : NULL;
+   struct i915_transport io = {0};
+   if (!open || !open(&io))
+      return NULL;
+   struct i915_winsys *ws = i915_wddm_create(&io);
+   if (!ws) {
+      io.close(io.device);
+      return NULL;
+   }
+   struct pipe_screen *screen = i915_screen_create(ws);
+   if (!screen)
+      ws->destroy(ws);
+   return screen;
+}
+
+static void
+present_i915(struct pipe_context *ctx, struct pipe_resource *res, HDC dc)
+{
+   if (!ctx || !res || res->width0 != 64 || res->height0 != 64 ||
+       (res->format != PIPE_FORMAT_B8G8R8A8_UNORM &&
+        res->format != PIPE_FORMAT_B8G8R8X8_UNORM))
+      return;
+   struct pipe_transfer *transfer = NULL;
+   void *pixels = pipe_texture_map(ctx, res, 0, 0, PIPE_MAP_READ,
+                                   0, 0, 64, 64, &transfer);
+   if (!pixels)
+      return;
+   BITMAPINFO info = {0};
+   info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+   info.bmiHeader.biWidth = transfer->stride / 4;
+   info.bmiHeader.biHeight = -64;
+   info.bmiHeader.biPlanes = 1;
+   info.bmiHeader.biBitCount = 32;
+   if (!SetDIBitsToDevice(dc, 0, 0, 64, 64, 0, 0, 0, 64, pixels, &info, DIB_RGB_COLORS))
+      fprintf(stderr, "i915 GDI present failed\n");
+   pipe_texture_unmap(ctx, transfer);
+}
+#endif
+
 #ifdef GALLIUM_SOFTPIPE
 #include "softpipe/sp_texture.h"
 #include "softpipe/sp_screen.h"
@@ -116,6 +179,18 @@ wgl_screen_create(HDC hDC)
    struct sw_winsys *winsys;
    UNUSED bool sw_only = debug_get_bool_option("LIBGL_ALWAYS_SOFTWARE", false);
 
+#ifdef GALLIUM_I915
+   if (!strcmp(debug_get_option("GALLIUM_DRIVER", ""), "i915")) {
+      struct pipe_screen *screen = sw_only ? NULL : create_i915();
+      if (screen) {
+         created_driver_name = "i915";
+         use_i915 = true;
+      } else {
+         fprintf(stderr, "Cannot open Fri915 WDDM screen\n");
+      }
+      return screen;
+   }
+#endif
    winsys = gdi_create_sw_winsys(gdi_sw_acquire_hdc_by_value, gdi_sw_release_hdc_by_value);
    if (!winsys)
       return NULL;
@@ -160,6 +235,12 @@ wgl_present(struct pipe_screen *screen,
             struct pipe_resource *res,
             HDC hDC)
 {
+#ifdef GALLIUM_I915
+   if (use_i915) {
+      present_i915(ctx, res, hDC);
+      return;
+   }
+#endif
    /* This will fail if any interposing layer (trace, debug, etc) has
     * been introduced between the gallium frontends and the pipe driver.
     *
