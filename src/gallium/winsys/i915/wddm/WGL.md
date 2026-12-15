@@ -1,6 +1,6 @@
 # Fri915 first OpenGL triangle
 
-Extract the full archive to a new directory on the SX280. Keep the working 3.2cd KMD installed. Run `triangle.exe` locally on Windows 7 x86 with the desktop unobstructed. Keep the DLLs beside the executable. No system DLL replacement or ICD registration is needed.
+Extract the full archive to a new directory on the SX280. Install the Fri915 3.3a KMD first. The older validator rejects the native GL line width. Run `triangle.exe` locally on Windows 7 x86 with the desktop unobstructed. Keep the DLLs beside the executable. No system DLL replacement or ICD registration is needed.
 
 The program requests i915 for its own process. Expect Mesa 25.1.9, renderer i915 (chipset 915G), OpenGL 2.1 and a depthless double-buffered format. It clears and draws using ordinary immediate-mode GL, with a finish between operations. Look for two D3DKMTRender lines (6 words at relocation 4 and 65 at 37) and matching Render v2 and PRB0 op=3 entries in DebugView.
 
@@ -10,4 +10,4 @@ This build targets this single draw. Additional sizes, depth, textures, repeated
 
 ## Host checks
 
-Run `build-wgl.ps1` from this source directory after configuring build-i915 and building Fri915's render-test. The separate offline bridge preloads two marker pixels for readback and swap checks. No GPU commands execute there. The build compares the captured words with the Gallium probe and runs the KMD validator. Only the real KMT bridge ships. The included wgl.txt is the offline trace.
+Run `build-wgl.ps1` from this source directory after configuring build-i915 and building Fri915's render-test. The separate offline bridge preloads two marker pixels for readback and swap checks. No GPU commands execute there. The build runs the KMD validator on both captures. It checks that only the LIS4 line width differs (GL 1.0, Gallium probe 0.5). Only the real KMT bridge ships. The included wgl.txt is the offline trace.

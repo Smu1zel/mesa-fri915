@@ -4,7 +4,6 @@
 #include <string.h>
 #include "i915/i915_winsys.h"
 #include "transport.h"
-#include "i915/i915_reg.h"
 
 struct wddm {
    struct i915_winsys base;
@@ -166,13 +165,6 @@ static void flush(struct i915_winsys_batchbuffer *bb, struct pipe_fence_handle *
    struct batch *b = (struct batch *)bb;
    struct wddm *w = (struct wddm *)bb->iws;
    unsigned bytes = bb->ptr - bb->map;
-   // v2 has one canonical LIS4 line width. GL defaults to 1.0 while the
-   // original Gallium probe used 0.5. Neither affects a filled triangle.
-   if (bytes == 65 * 4 && b->usage == I915_USAGE_RENDER && b->index == 37 &&
-       b->words[13] == 0x7d0407f6 && b->words[18] == 0x00902440 &&
-       b->words[52] == (PRIM3D_INLINE | PRIM3D_TRILIST | 11))
-      I915_SET_FIELD(b->words[18], S4_LINE_WIDTH_MASK, 1u << S4_LINE_WIDTH_SHIFT);
-
    if (bytes && (w->failed || bytes > bb->size || bytes % 4 || !b->target ||
        b->target->maps || b->index >= bytes/4 ||
        !w->io.submit(w->io.device, b->target->handle, b->words, bytes/4, b->index, b->usage)))

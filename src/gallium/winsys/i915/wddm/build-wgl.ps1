@@ -64,8 +64,20 @@ $trace | Set-Content "$offline\wgl.txt" -Encoding ascii
 if ($LASTEXITCODE) { throw 'KMD validation failed' }
 $words = '^[0-9a-f]{8}( [0-9a-f]{8})*$'
 $reference = Get-Content build-i915/wddm-x86/capture.txt
-if (($trace -match $words) -join ' ' -ne (($reference -match $words) -join ' ')) {
-    throw 'GL and Gallium packet mismatch'
+# Both streams must reach the validator untouched. After the six fill words,
+# LIS4 is triangle word 18. Only the native line width should differ.
+$glWords = (($trace -match $words) -join ' ') -split ' '
+$pipeWords = (($reference -match $words) -join ' ') -split ' '
+if ($glWords.Count -ne 71 -or $pipeWords.Count -ne 71) { throw 'Unexpected capture size' }
+for ($i = 0; $i -lt $glWords.Count; $i++) {
+    if ($i -eq (6 + 18)) {
+        if ($glWords[$i] -ne '00902440' -or $pipeWords[$i] -ne '00882440') {
+            throw 'Expected native GL and Gallium line widths'
+        }
+    } elseif ($glWords[$i] -ne $pipeWords[$i]) {
+        throw "GL and Gallium mismatch at word $i"
+    }
 }
+Write-Host 'PASS native GL and Gallium widths, all other words identical'
 Copy-Item "$offline\wgl.txt" $out
-Compress-Archive "$out\*" -DestinationPath build-i915\Fri915-3.3-SX280.zip -Force
+Compress-Archive "$out\*" -DestinationPath build-i915\Mesa-3.3a-SX280.zip -Force
