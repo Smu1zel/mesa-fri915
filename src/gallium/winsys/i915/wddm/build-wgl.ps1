@@ -20,6 +20,8 @@ Copy-Item build-i915/wddm-x86/fri915-kmt.dll $out
 Copy-Item "$PSScriptRoot\WGL.md" $out
 gcc -Wall -Wextra -Werror -O2 -static "$PSScriptRoot\triangle.c" -o "$out\triangle.exe" -lopengl32 -lgdi32
 if ($LASTEXITCODE) { throw 'Triangle build failed' }
+gcc -Wall -Wextra -Werror -O2 -static "$PSScriptRoot\frames.c" -o "$out\frames.exe" -lopengl32 -lgdi32
+if ($LASTEXITCODE) { throw 'Frame test build failed' }
 
 # Resolve only the known MinGW runtime imports, including their dependencies.
 $seen = @{}
@@ -51,6 +53,8 @@ gcc -Wall -Wextra -Werror -Wno-unused-parameter -O2 -shared "$PSScriptRoot\captu
 if ($LASTEXITCODE) { throw 'Capture bridge failed' }
 gcc -Wall -Wextra -Werror -O2 -static -DOFFLINE_CAPTURE "$PSScriptRoot\triangle.c" -o "$offline\capture.exe" -lopengl32 -lgdi32
 if ($LASTEXITCODE) { throw 'Capture build failed' }
+gcc -Wall -Wextra -Werror -O2 -static -DOFFLINE_CAPTURE "$PSScriptRoot\frames.c" -o "$offline\frames.exe" -lopengl32 -lgdi32
+if ($LASTEXITCODE) { throw 'Offline frame test build failed' }
 gcc -Wall -Wextra -Werror -O2 -static src/tests/softpipe.c -o "$offline\softpipe-check.exe" -lopengl32 -lgdi32
 if ($LASTEXITCODE) { throw 'Softpipe probe build failed' }
 $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
@@ -79,5 +83,22 @@ for ($i = 0; $i -lt $glWords.Count; $i++) {
     }
 }
 Write-Host 'PASS native GL and Gallium widths, all other words identical'
+foreach ($mode in 'small','odd','large','quad','spin') {
+    $file = "$offline\$mode.txt"
+    & "$offline\frames.exe" $mode | Set-Content $file -Encoding ascii
+    if ($LASTEXITCODE) { throw "Offline $mode failed" }
+    $capture = Get-Content $file
+    $draws = @($capture -match '^capture .*usage=1$')
+    $count = if ($mode -eq 'spin') { 4 } else { 1 }
+    $length = if ($mode -eq 'quad') { 78 } else { 65 }
+    if ($draws.Count -ne $count -or ($draws -notmatch "words=$length reloc=37 ")) {
+        throw "Wrong draw count or size in $mode"
+    }
+    if ($mode -eq 'spin' -and (@($draws | Select-Object -Unique).Count -ne 2 -or
+        $draws[0] -ne $draws[2] -or $draws[1] -ne $draws[3])) { throw 'Expected alternating targets' }
+    & src\kmd\build\Win32\Debug\render-test.exe $file
+    if ($LASTEXITCODE) { throw "KMD rejected $mode" }
+    Write-Host "PASS $mode"
+}
 Copy-Item "$offline\wgl.txt" $out
-Compress-Archive "$out\*" -DestinationPath build-i915\Mesa-3.3a-SX280.zip -Force
+Compress-Archive "$out\*" -DestinationPath build-i915\Mesa-3.3bc-SX280.zip -Force

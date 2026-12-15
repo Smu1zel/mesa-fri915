@@ -11,7 +11,13 @@
 #include "igfx_shared.h"
 #include "transport.h"
 
+struct storage {
+   unsigned handle, bytes;
+};
+
 struct device {
+   struct storage buffers[64];
+   unsigned submissions;
    D3DKMT_HANDLE adapter, device;
    D3DKMT_CREATECONTEXT ctx;
    int failed;
@@ -43,10 +49,20 @@ static void close_device(void *ptr)
    free(d);
 }
 
+static struct storage *find_storage(struct device *d, unsigned h)
+{
+   unsigned i;
+   for (i = 0; i < 64; ++i)
+      if (d->buffers[i].handle == h) return &d->buffers[i];
+   return NULL;
+}
+
 static void release(void *ptr, unsigned h)
 {
    struct device *d = ptr;
    D3DKMT_DESTROYALLOCATION a = {0};
+   struct storage *bo = find_storage(d, h);
+   if (bo) bo->handle = 0;
    a.hDevice = d->device;
    a.AllocationCount = 1;
    a.phAllocationList = &h;
@@ -90,10 +106,15 @@ static unsigned alloc(void *ptr, unsigned bytes)
    struct device *d = ptr;
    D3DKMT_CREATEALLOCATION ca = {0};
    D3DDDI_ALLOCATIONINFO ai = {0};
-   IGFX_ALLOCATION_PRIVDATA meta = {IGFX_ALLOC_PRIVDATA_MAGIC, 64, IGFX_RENDER_ALLOCATION/256,
-                                    256, 32, D3DDDIFMT_A8R8G8B8, IGFX_RENDER_ALLOCATION, 0};
+   IGFX_ALLOCATION_PRIVDATA meta = {IGFX_ALLOC_PRIVDATA_MAGIC, 1024, 0,
+                                    4096, 32, D3DDDIFMT_A8R8G8B8, 0, 0};
+   struct storage *bo = find_storage(d, 0);
    BYTE *data;
-   if (!bytes || bytes > IGFX_RENDER_BYTES || d->failed) return 0;
+   if (!bo || !bytes || bytes > IGFX_TARGET_MAX_BYTES || d->failed) return 0;
+   // Encode storage in page rows. Put the trailing sentinel immediately
+   // after the requested bytes, before any page-rounding slack.
+   meta.Size = ((bytes + 4095u) & ~4095u) + 2 * IGFX_RENDER_GUARD;
+   meta.Height = meta.Size / 4096;
    ai.pPrivateDriverData = &meta;
    ai.PrivateDriverDataSize = sizeof(meta);
    ca.hDevice = d->device;
@@ -103,9 +124,13 @@ static unsigned alloc(void *ptr, unsigned bytes)
    data = lock(d, ai.hAllocation, 1);
    if (data) {
       memset(data - IGFX_RENDER_GUARD, 0xa5, IGFX_RENDER_GUARD);
-      memset(data, 0, IGFX_RENDER_BYTES);
-      memset(data + IGFX_RENDER_BYTES, 0x5a, IGFX_RENDER_GUARD);
-      if (unlock(d, ai.hAllocation)) return ai.hAllocation;
+      memset(data, 0, bytes);
+      memset(data + bytes, 0x5a, IGFX_RENDER_GUARD);
+      if (unlock(d, ai.hAllocation)) {
+         bo->handle = ai.hAllocation;
+         bo->bytes = bytes;
+         return ai.hAllocation;
+      }
    }
    release(d, ai.hAllocation);
    return 0;
@@ -120,7 +145,8 @@ static int submit(void *ptr, unsigned h, const uint32_t *words, unsigned count,
    IGFX_BATCH_COMMAND cmd = {IGFX_RENDER_MAGIC, IGFX_BATCH_VERSION, IGFX_RENDER_SLOT};
    BYTE *data, *before, *after;
    unsigned i;
-   if (d->failed || !count || count > IGFX_BATCH_MAX_WORDS || reloc >= count ||
+   struct storage *bo = find_storage(d, h);
+   if (!h || !bo || d->failed || !count || count > IGFX_BATCH_MAX_WORDS || reloc >= count ||
        !ctx->pCommandBuffer || ctx->CommandBufferSize < sizeof(cmd) ||
        !ctx->pAllocationList || ctx->AllocationListSize < 2) return 0;
    cmd.Usage = usage;
@@ -134,8 +160,10 @@ static int submit(void *ptr, unsigned h, const uint32_t *words, unsigned count,
    r.hContext = ctx->hContext;
    r.CommandLength = sizeof(cmd);
    r.AllocationCount = 2;
-   printf("D3DKMTRender bo=%x words=%u reloc=%u\n", h, count, reloc);
-   fflush(stdout);
+   if (d->submissions++ < 4) {
+      printf("D3DKMTRender bo=%x words=%u reloc=%u\n", h, count, reloc);
+      fflush(stdout);
+   }
    if (!check(d, "Render", D3DKMTRender(&r))) return 0;
    ctx->pCommandBuffer = r.pNewCommandBuffer;
    ctx->CommandBufferSize = r.NewCommandBufferSize;
@@ -145,7 +173,7 @@ static int submit(void *ptr, unsigned h, const uint32_t *words, unsigned count,
    data = lock(d, h, 0);
    if (!data) return 0;
    before = data - IGFX_RENDER_GUARD;
-   after = data + IGFX_RENDER_BYTES;
+   after = data + bo->bytes;
    for (i = 0; i < IGFX_RENDER_GUARD; ++i) {
       if (before[i] != 0xa5 || after[i] != 0x5a) {
          fprintf(stderr, "Guard changed at %u\n", i);

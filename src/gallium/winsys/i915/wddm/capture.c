@@ -10,10 +10,15 @@
 static unsigned marked_alloc(void *device, unsigned bytes)
 {
    unsigned h = alloc_mem(device, bytes);
-   if (h && bytes == 64 * 64 * 4) {
+   if (h && bytes >= 4) {
+      printf("alloc bo=%u bytes=%u\n", h, bytes);
       uint32_t *p = memory[h];
       p[0] = 0xff123456;
-      p[63*64] = 0xffabcdef;
+      if (bytes == 64 * 64 * 4) p[63*64] = 0xffabcdef;
+      // Last visible pixel. The odd case has both row and height padding.
+      if (bytes == 320 * 240 * 4 || bytes == 640 * 480 * 4)
+         p[bytes/4-1] = 0xffabcdef;
+      if (bytes == 336 * 248 * 4) p[240*336+320] = 0xffabcdef;
    }
    return h;
 }

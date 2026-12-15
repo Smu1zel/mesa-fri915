@@ -30,7 +30,7 @@ static struct i915_winsys_buffer *
 create(struct i915_winsys *ws, unsigned size, enum i915_winsys_buffer_type type)
 {
    struct wddm *w = (struct wddm *)ws;
-   if (!size || size > 64u * 64u * 4u || w->failed) return NULL;
+   if (!size || size > 1024u * 1024u * 4u || w->failed) return NULL;
    struct i915_winsys_buffer *bo = calloc(1, sizeof(*bo));
    if (!bo) return NULL;
    bo->handle = w->io.alloc(w->io.device, size);

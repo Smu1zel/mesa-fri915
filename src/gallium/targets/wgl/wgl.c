@@ -85,22 +85,23 @@ create_i915(void)
 static void
 present_i915(struct pipe_context *ctx, struct pipe_resource *res, HDC dc)
 {
-   if (!ctx || !res || res->width0 != 64 || res->height0 != 64 ||
+   if (!ctx || !res || !res->width0 || !res->height0 ||
+       res->width0 > 1024 || res->height0 > 1024 ||
        (res->format != PIPE_FORMAT_B8G8R8A8_UNORM &&
         res->format != PIPE_FORMAT_B8G8R8X8_UNORM))
       return;
    struct pipe_transfer *transfer = NULL;
    void *pixels = pipe_texture_map(ctx, res, 0, 0, PIPE_MAP_READ,
-                                   0, 0, 64, 64, &transfer);
+                                   0, 0, res->width0, res->height0, &transfer);
    if (!pixels)
       return;
    BITMAPINFO info = {0};
    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
    info.bmiHeader.biWidth = transfer->stride / 4;
-   info.bmiHeader.biHeight = -64;
+   info.bmiHeader.biHeight = -(LONG)res->height0;
    info.bmiHeader.biPlanes = 1;
    info.bmiHeader.biBitCount = 32;
-   if (!SetDIBitsToDevice(dc, 0, 0, 64, 64, 0, 0, 0, 64, pixels, &info, DIB_RGB_COLORS))
+   if (!SetDIBitsToDevice(dc, 0, 0, res->width0, res->height0, 0, 0, 0, res->height0, pixels, &info, DIB_RGB_COLORS))
       fprintf(stderr, "i915 GDI present failed\n");
    pipe_texture_unmap(ctx, transfer);
 }
