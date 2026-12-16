@@ -7,8 +7,10 @@
 
 #include <math.h>
 #include <stdlib.h>
+#include "profile.h"
 
 static int running = 1;
+static int64_t read_ticks;
 
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -25,11 +27,12 @@ static void vertex(float x, float y, unsigned color)
     glVertex3f(x, y, -1);
 }
 
-static void draw(int quad, int animate, float angle, float aspect)
+static void draw(int quad, int animate, float angle, float aspect, int64_t *cleared)
 {
     glClearColor(16/255.f, 32/255.f, 48/255.f, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     glFinish(); // The clear and the draw each own a single relocation.
+    if (cleared) *cleared = fri915_now();
     glBegin(GL_TRIANGLES);
     if (quad) {
         vertex(-.75f, .75f, 0xff0000);
@@ -53,12 +56,16 @@ static void draw(int quad, int animate, float angle, float aspect)
 }
 
 static int check_frame(HDC dc, int width, int height, int quad, int animate, float angle,
-                       unsigned char (*pixels)[4])
+                       int present, unsigned char (*pixels)[4])
 {
+    int64_t start = fri915_now();
     glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    read_ticks += fri915_now()-start;
     if (glGetError()) return 0;
-    if (!SwapBuffers(dc)) return 0;
-    GdiFlush();
+    if (present) {
+        if (!SwapBuffers(dc)) return 0;
+        GdiFlush();
+    }
 #ifdef OFFLINE_CAPTURE
     (void)quad;
     (void)animate;
@@ -66,8 +73,8 @@ static int check_frame(HDC dc, int width, int height, int quad, int animate, flo
     // Marker in the first mapped DWORD must be at the top left in GDI.
     return !memcmp(pixels[(height-1)*width], "\x12\x34\x56", 3) &&
            !memcmp(pixels[width-1], "\xab\xcd\xef", 3) &&
-           GetPixel(dc, 0, 0) == RGB(0x12, 0x34, 0x56) &&
-           GetPixel(dc, width-1, height-1) == RGB(0xab, 0xcd, 0xef);
+           (!present || (GetPixel(dc, 0, 0) == RGB(0x12, 0x34, 0x56) &&
+           GetPixel(dc, width-1, height-1) == RGB(0xab, 0xcd, 0xef)));
 #else
     int changed = 0;
     for (int i = 0; i < width*height; ++i)
@@ -89,6 +96,7 @@ static int check_frame(HDC dc, int width, int height, int quad, int animate, flo
         int y = (int)(height*(.5f + .32f*cosf(angle)));
         if (pixels[y*width+x][0] < 195) return 0;
     }
+    if (!present) return 1;
     // Compare the displayed surface to the bottom-up GL readback off-center too.
     for (int y = 0; y < height; y += height/5)
         for (int x = 0; x < width; x += width/5) {
@@ -99,17 +107,138 @@ static int check_frame(HDC dc, int width, int height, int quad, int animate, flo
 #endif
 }
 
+static int pump(HWND window)
+{
+    MSG msg;
+    while (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessage(&msg);
+    return running && !IsIconic(window);
+}
+
+#ifndef OFFLINE_CAPTURE
+static void report_locks(const char *name, const struct fri915_lock_stats *s,
+                         double ms, int frames)
+{
+    if (!s->calls) return;
+    printf("  %s locks=%u avg=%.3f max=%.3f ms, retries=%u sleep=%.3f ms/frame\n",
+           name, s->calls, ms*s->total/s->calls, ms*s->longest,
+           s->retries, ms*s->sleep/frames);
+}
+#endif
+
+static int benchmark(HWND window, HDC dc, int width, int height, const char *mode,
+                     unsigned char (*pixels)[4], int64_t frequency)
+{
+    const int present = !strcmp(mode, "present");
+    const int noscan = !strcmp(mode, "noscan");
+    const int swap = present || !strcmp(mode, "full");
+    const float aspect = (float)height/width;
+    HMODULE dll = GetModuleHandleA("fri915-kmt.dll");
+    fri915_stats_fn get = dll ? (fri915_stats_fn)(void *)GetProcAddress(dll,"fri915_profile") : NULL;
+    struct fri915_stats *s = get ? get(sizeof(*s)) : NULL;
+    if (!s) {
+        puts("Missing profiling bridge. Use the matching DLLs.");
+        return 0;
+    }
+    char title[128];
+    snprintf(title,sizeof(title),"Fri915 | %dx%d | %s%s",width,height,mode,
+             swap ? "" : " (no display updates)");
+    SetWindowTextA(window,title);
+    puts(title);
+    // Seed both swap targets with the same image. Render-only never swaps.
+    for (int i=0; i<2; i++) {
+        draw(0,1,0,aspect,NULL);
+        if (!check_frame(dc,width,height,0,1,0,swap,pixels)) return 0;
+    }
+    if (!pump(window)) return 0;
+    memset(s,0,sizeof(*s));
+    s->skip_scan = noscan;
+    s->active = 1;
+    int frames = 0, ok = 1;
+    int64_t clear = 0, triangle = 0, swaps = 0;
+    int64_t start = fri915_now(), now = start;
+    float angle = 0;
+    do {
+        if (!pump(window)) { ok = 0; break; }
+        if (!present) {
+            int64_t before = fri915_now(), cleared;
+            angle = (float)((now-start)*1.8/frequency);
+            draw(0,1,angle,aspect,&cleared);
+            clear += cleared-before;
+            triangle += fri915_now()-cleared;
+        }
+        if (swap) {
+            int64_t before = fri915_now();
+            if (!SwapBuffers(dc)) { ok = 0; break; }
+            swaps += fri915_now()-before;
+        }
+        if (glGetError()) { ok = 0; break; }
+        frames++;
+        now = fri915_now();
+#ifdef OFFLINE_CAPTURE
+        if (frames == 4) break;
+#endif
+    } while (now-start < 5*frequency);
+    s->active = s->skip_scan = 0;
+    if (!ok || !frames || now <= start) return 0;
+    unsigned submissions = present ? 0 : 2u*frames;
+    printf("  frames=%d submissions=%u presents=%u scans=%u\n",
+           frames,s->submissions,s->presents,s->scans);
+    if (s->errors || s->submissions != submissions ||
+        s->presents != (swap ? (unsigned)frames : 0)) return 0;
+#ifndef OFFLINE_CAPTURE
+    if (s->scans != (noscan ? 0 : submissions) ||
+        s->clear.calls != submissions/2 || s->draw.calls != submissions/2) return 0;
+    double seconds = (double)(now-start)/frequency;
+    double ms = 1000.0/frequency, per = ms/frames;
+    printf("  %.3f s, %.2f FPS, %.3f ms/frame\n",seconds,frames/seconds,1000*seconds/frames);
+    printf("  ms/frame clear=%.3f draw=%.3f swap=%.3f (GDI=%.3f)\n",
+           clear*per,triangle*per,swaps*per,s->gdi*per);
+    printf("  nested ms/frame D3DKMTRender=%.3f locks=%.3f guards=%.3f unlock=%.3f\n",
+           s->render*per,(s->clear.total+s->draw.total+s->map.total)*per,
+           s->guards*per,s->unlock*per);
+    report_locks("clear",&s->clear,ms,frames);
+    report_locks("draw",&s->draw,ms,frames);
+    report_locks("map",&s->map,ms,frames);
+    if (swap) {
+        GdiFlush();
+        COLORREF c = GetPixel(dc,width/2,height/2);
+        if (abs((int)GetRValue(c)-85)>6 || abs((int)GetGValue(c)-85)>6 ||
+            abs((int)GetBValue(c)-85)>6) return 0;
+    }
+#else
+    (void)clear;
+    (void)triangle;
+    (void)swaps;
+#endif
+    // Verify the last render outside the timer. Recheck both guard regions
+    // with a normal synchronous submission after the scan-free pass.
+    if (!swap && !check_frame(dc,width,height,0,1,angle,0,pixels)) return 0;
+    if (noscan) {
+        draw(0,1,0,aspect,NULL);
+        if (!check_frame(dc,width,height,0,1,0,0,pixels)) return 0;
+    }
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     int width = 320, height = 240;
-    const char *mode = argc == 2 ? argv[1] : "";
+    const char *mode = argc >= 2 ? argv[1] : "";
+    const char *passes[] = {"full","render","noscan","present"};
+    int suite = !strcmp(mode,"bench");
+    int perf = suite;
+    for (unsigned i=0; i<4; ++i) perf |= !strcmp(mode,passes[i]);
+    if (argc > 2 && (!perf || argc != 3 || strcmp(argv[2],"small"))) return 1;
     int quad = !strcmp(mode, "quad");
     int stress = !strcmp(mode, "stress");
     int animate = stress || !strcmp(mode, "spin");
-    if (!strcmp(mode, "odd")) { width = 321; height = 241; }
+    if (perf) {
+        if (argc == 2) { width = 640; height = 480; }
+    } else if (!strcmp(mode, "odd")) { width = 321; height = 241; }
     else if (!strcmp(mode, "large") || animate) { width = 640; height = 480; }
     else if (!quad && strcmp(mode, "small")) {
         puts("frames small | odd | large | quad | spin | stress");
+        puts("frames bench | full | render | noscan | present [small]");
         return 1;
     }
     DWORD style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
@@ -162,23 +291,34 @@ int main(int argc, char **argv)
     glViewport(0, 0, width, height);
     glDisable(GL_DITHER);
     LARGE_INTEGER freq, start, now, last;
-    QueryPerformanceFrequency(&freq);
+    if (!QueryPerformanceFrequency(&freq) || !freq.QuadPart) return 1;
+    int ok = 1;
+    if (perf) {
+        for (unsigned i=0; ok && i<(suite ? 4u : 1u); i++)
+            ok = benchmark(window,dc,width,height,suite ? passes[i] : mode,pixels,freq.QuadPart);
+        goto cleanup;
+    }
     QueryPerformanceCounter(&start);
     last = start;
-    int frames = 0, previous = 0, ok = 1;
+    int frames = 0, previous = 0, checks = 0;
+    int64_t next_check = start.QuadPart + freq.QuadPart;
     double elapsed = 0;
     do {
-        MSG msg;
-        while (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessage(&msg);
-        if (!running || IsIconic(window)) { ok = 0; break; }
+        if (!pump(window)) { ok = 0; break; }
         float angle = (float)(elapsed * 1.8);
-        draw(quad, animate, angle, (float)height/width);
+        draw(quad, animate, angle, (float)height/width,NULL);
         QueryPerformanceCounter(&now);
-        int sample = frames < 2 || elapsed >= (stress ? 59.95 : 9.95) || now.QuadPart-last.QuadPart >= freq.QuadPart;
+        // A slow SwapBuffers can cross a deadline after this decision.
+        // Only a sample can advance this clock, never the FPS title update.
+        int sample = frames < 2 || now.QuadPart >= next_check;
+        if (sample) {
+            while (next_check <= now.QuadPart) next_check += freq.QuadPart;
+        }
 #ifdef OFFLINE_CAPTURE
         sample = 1;
 #endif
-        ok = !glGetError() && (sample ? check_frame(dc,width,height,quad,animate,angle,pixels) : SwapBuffers(dc));
+        checks += sample;
+        ok = !glGetError() && (sample ? check_frame(dc,width,height,quad,animate,angle,1,pixels) : SwapBuffers(dc));
         if (!ok) break;
         frames++;
         QueryPerformanceCounter(&now);
@@ -202,6 +342,9 @@ int main(int argc, char **argv)
         if (frames < 2) ok = 0;
     } else if (ok) Sleep(1500);
 #endif
+    if (checks) printf("Readback checks=%d glReadPixels avg=%.3f ms\n", checks,
+                       1000.0*read_ticks/freq.QuadPart/checks);
+cleanup:
     wglMakeCurrent(NULL, NULL);
     wglDeleteContext(ctx);
     ReleaseDC(window,dc);

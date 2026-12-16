@@ -47,8 +47,10 @@
 #include "i915/i915_public.h"
 #include "i915/i915_winsys.h"
 #include "i915/wddm/transport.h"
+#include "i915/wddm/profile.h"
 #include "util/u_inlines.h"
 static bool use_i915;
+static fri915_stats_fn i915_profile;
 
 static struct pipe_screen *
 create_i915(void)
@@ -71,6 +73,7 @@ create_i915(void)
    struct i915_transport io = {0};
    if (!open || !open(&io))
       return NULL;
+   i915_profile = (fri915_stats_fn)(void *)GetProcAddress(bridge, "fri915_profile");
    struct i915_winsys *ws = i915_wddm_create(&io);
    if (!ws) {
       io.close(io.device);
@@ -101,7 +104,16 @@ present_i915(struct pipe_context *ctx, struct pipe_resource *res, HDC dc)
    info.bmiHeader.biHeight = -(LONG)res->height0;
    info.bmiHeader.biPlanes = 1;
    info.bmiHeader.biBitCount = 32;
-   if (!SetDIBitsToDevice(dc, 0, 0, res->width0, res->height0, 0, 0, 0, res->height0, pixels, &info, DIB_RGB_COLORS))
+   struct fri915_stats *stats = i915_profile ? i915_profile(sizeof(*stats)) : NULL;
+   int64_t start = stats && stats->active ? fri915_now() : 0;
+   int lines = SetDIBitsToDevice(dc, 0, 0, res->width0, res->height0, 0, 0,
+                                 0, res->height0, pixels, &info, DIB_RGB_COLORS);
+   if (stats && stats->active) {
+      stats->gdi += fri915_now() - start;
+      stats->presents++;
+      if (!lines) stats->errors++;
+   }
+   if (!lines)
       fprintf(stderr, "i915 GDI present failed\n");
    pipe_texture_unmap(ctx, transfer);
 }

@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include "igfx_shared.h"
 #include "transport.h"
+#define FRI915_PROFILE_PROVIDER
+#include "profile.h"
 
 struct storage {
    unsigned handle, bytes;
@@ -73,18 +75,23 @@ static int unlock(void *ptr, unsigned h)
 {
    struct device *d = ptr;
    D3DKMT_UNLOCK u = {0};
+   NTSTATUS status;
+   int64_t start = stats.active ? fri915_now() : 0;
    u.hDevice = d->device;
    u.NumAllocations = 1;
    u.phAllocations = &h;
-   return check(d, "Unlock", D3DKMTUnlock(&u));
+   status = D3DKMTUnlock(&u);
+   if (stats.active) stats.unlock += fri915_now() - start;
+   return check(d, "Unlock", status);
 }
 
-static void *lock(void *ptr, unsigned h, int write)
+static void *lock_buffer(void *ptr, unsigned h, int write, struct fri915_lock_stats *sample)
 {
    struct device *d = ptr;
    D3DKMT_LOCK l = {0};
    NTSTATUS s;
    DWORD start = GetTickCount();
+   int64_t begin = stats.active ? fri915_now() : 0;
    if (d->failed) return NULL;
    l.hDevice = d->device;
    l.hAllocation = h;
@@ -94,11 +101,27 @@ static void *lock(void *ptr, unsigned h, int write)
    for (;;) {
       s = D3DKMTLock(&l);
       if ((ULONG)s != 0xc01e0102u || GetTickCount()-start >= 5000) break;
-      Sleep(1);
+      if (stats.active) {
+         int64_t sleep = fri915_now();
+         Sleep(1);
+         sample->sleep += fri915_now() - sleep;
+         sample->retries++;
+      } else Sleep(1);
+   }
+   if (stats.active) {
+      int64_t cost = fri915_now() - begin;
+      sample->calls++;
+      sample->total += cost;
+      if (cost > sample->longest) sample->longest = cost;
    }
    if (!check(d, "Lock", s)) return NULL;
    if (!l.pData) { unlock(d,h); return NULL; }
    return (BYTE *)l.pData + IGFX_RENDER_GUARD;
+}
+
+static void *lock(void *ptr, unsigned h, int write)
+{
+   return lock_buffer(ptr, h, write, &stats.map);
 }
 
 static unsigned alloc(void *ptr, unsigned bytes)
@@ -144,6 +167,8 @@ static int submit(void *ptr, unsigned h, const uint32_t *words, unsigned count,
    D3DKMT_RENDER r = {0};
    IGFX_BATCH_COMMAND cmd = {IGFX_RENDER_MAGIC, IGFX_BATCH_VERSION, IGFX_RENDER_SLOT};
    BYTE *data, *before, *after;
+   int64_t begin;
+   NTSTATUS status;
    unsigned i;
    struct storage *bo = find_storage(d, h);
    if (!h || !bo || d->failed || !count || count > IGFX_BATCH_MAX_WORDS || reloc >= count ||
@@ -164,14 +189,24 @@ static int submit(void *ptr, unsigned h, const uint32_t *words, unsigned count,
       printf("D3DKMTRender bo=%x words=%u reloc=%u\n", h, count, reloc);
       fflush(stdout);
    }
-   if (!check(d, "Render", D3DKMTRender(&r))) return 0;
+   begin = stats.active ? fri915_now() : 0;
+   status = D3DKMTRender(&r);
+   if (stats.active) {
+      stats.render += fri915_now() - begin;
+      stats.submissions++;
+   }
+   if (!check(d, "Render", status)) return 0;
    ctx->pCommandBuffer = r.pNewCommandBuffer;
    ctx->CommandBufferSize = r.NewCommandBufferSize;
    ctx->pAllocationList = r.pNewAllocationList;
    ctx->AllocationListSize = r.NewAllocationListSize;
    // Synchronized lock waits for this allocation's VidSch write fence.
-   data = lock(d, h, 0);
+   data = lock_buffer(d, h, 0, usage == IGFX_BATCH_FILL ? &stats.clear : &stats.draw);
    if (!data) return 0;
+   // Only skip the CPU sentinel comparison. Both fence waits and all guard
+   // allocations stay in place. The probe rechecks the BO after timing.
+   if (stats.active && stats.skip_scan) return unlock(d, h) && !d->failed;
+   begin = stats.active ? fri915_now() : 0;
    before = data - IGFX_RENDER_GUARD;
    after = data + bo->bytes;
    for (i = 0; i < IGFX_RENDER_GUARD; ++i) {
@@ -180,6 +215,10 @@ static int submit(void *ptr, unsigned h, const uint32_t *words, unsigned count,
          d->failed = 1;
          break;
       }
+   }
+   if (stats.active) {
+      stats.scans++;
+      stats.guards += fri915_now() - begin;
    }
    return unlock(d, h) && !d->failed;
 }

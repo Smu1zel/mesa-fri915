@@ -83,6 +83,7 @@ struct i915_winsys_batchbuffer {
 struct i915_winsys {
 
    unsigned pci_id; /**< PCI ID for the device */
+   bool require_draw_flush; /**< Start each new 3D batch with a cache flush. */
 
    /**
     * Batchbuffer functions.

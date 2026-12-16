@@ -17,7 +17,7 @@ New-Item -ItemType Directory -Force $out,$offline | Out-Null
 Copy-Item "build-i915/$target" $out
 Copy-Item build-i915/src/gallium/targets/wgl/libgallium_wgl.dll $out
 Copy-Item build-i915/wddm-x86/fri915-kmt.dll $out
-Copy-Item "$PSScriptRoot\WGL.md" $out
+Copy-Item "$PSScriptRoot\WGL.md","$PSScriptRoot\bench.cmd" $out
 gcc -Wall -Wextra -Werror -O2 -static "$PSScriptRoot\triangle.c" -o "$out\triangle.exe" -lopengl32 -lgdi32
 if ($LASTEXITCODE) { throw 'Triangle build failed' }
 gcc -Wall -Wextra -Werror -O2 -static "$PSScriptRoot\frames.c" -o "$out\frames.exe" -lopengl32 -lgdi32
@@ -100,5 +100,20 @@ foreach ($mode in 'small','odd','large','quad','spin') {
     if ($LASTEXITCODE) { throw "KMD rejected $mode" }
     Write-Host "PASS $mode"
 }
+foreach ($size in 'small','large') {
+    $argsForSize = @('bench')
+    if ($size -eq 'small') { $argsForSize += 'small' }
+    $file = "$offline\bench-$size.txt"
+    & "$offline\frames.exe" @argsForSize | Set-Content $file -Encoding ascii
+    if ($LASTEXITCODE) { throw "Offline benchmark failed at $size" }
+    $counts = @(Get-Content $file | Select-String 'frames=4 submissions=')
+    if ($counts.Count -ne 4 -or $counts[0] -notmatch 'submissions=8 presents=4' -or
+        $counts[1] -notmatch 'submissions=8 presents=0' -or
+        $counts[2] -notmatch 'submissions=8 presents=0' -or
+        $counts[3] -notmatch 'submissions=0 presents=4') { throw "Unexpected $size pass counts" }
+    & src\kmd\build\Win32\Debug\render-test.exe $file
+    if ($LASTEXITCODE) { throw "KMD rejected $size benchmark" }
+    Write-Host "PASS benchmark $size"
+}
 Copy-Item "$offline\wgl.txt" $out
-Compress-Archive "$out\*" -DestinationPath build-i915\Mesa-3.3bc-SX280.zip -Force
+Compress-Archive "$out\*" -DestinationPath build-i915\Fri915-3.3c-perf-SX280.zip -Force

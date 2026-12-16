@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include "transport.h"
 #include "capture.h"
+#define FRI915_PROFILE_PROVIDER
+#include "profile.h"
 
 // Mark two rows before GL runs. Capturing never changes these bytes.
 // This checks readback orientation and GDI presentation independently of GPU work.
@@ -23,9 +25,16 @@ static unsigned marked_alloc(void *device, unsigned bytes)
    return h;
 }
 
+static int capture_submit(void *d, unsigned h, const uint32_t *words,
+                          unsigned n, unsigned index, unsigned usage)
+{
+   if (stats.active) stats.submissions++;
+   return capture(d, h, words, n, index, usage);
+}
+
 __declspec(dllexport) int fri915_open(struct i915_transport *io)
 {
    *io = (struct i915_transport){NULL, 0x2582, 247, marked_alloc, free_mem,
-                                 lock_mem, unlock_mem, capture, close_mem};
+                                 lock_mem, unlock_mem, capture_submit, close_mem};
    return 1;
 }

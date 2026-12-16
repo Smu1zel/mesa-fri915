@@ -216,6 +216,7 @@ struct i915_winsys *i915_wddm_create(const struct i915_transport *io)
    if (!w) return NULL;
    w->io = *io;
    w->base = (struct i915_winsys){
+      .require_draw_flush = true,
       .pci_id = io->pci_id, .aperture_size = aperture, .get_fd = fd, .destroy = destroy,
       .buffer_create = create, .buffer_create_tiled = linear, .buffer_map = map,
       .buffer_unmap = unmap, .buffer_write = write_bo, .buffer_destroy = release,
