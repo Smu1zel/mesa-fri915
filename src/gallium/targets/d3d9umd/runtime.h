@@ -39,4 +39,11 @@ bool umd_runtime_passed(struct umd_runtime *, unsigned sequence);
  * and FRI915_UMD_TRACE adds every call. */
 void umd_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
 extern bool umd_trace;
+
+/* Where the time goes, reported once per second when FRI915_UMD_STATS is set */
+enum umd_step { UMD_DRAW, UMD_UPLOAD, UMD_LOCK, UMD_SUBMIT, UMD_ALLOC, UMD_COPY, UMD_PRESENT, UMD_STEPS };
+extern bool umd_stats;
+int64_t umd_begin(void);
+void umd_end(enum umd_step step, int64_t begin);
+void umd_frame(void);
 #define TRACE(...) do { if (umd_trace) umd_log(__VA_ARGS__); } while (0)

@@ -731,8 +731,8 @@ static HRESULT create_texture(struct device *d, struct resource *r, unsigned ind
    const unsigned bpp = util_format_get_blocksizebits(r->pf);
    const struct umd_surface desc = {
       .resource = r->attached ? r->runtime : NULL,
-      .width = s->Width, .height = s->Height, .pitch = align(s->Width * bpp / 8, 64),
-      .bytes = align(s->Width * bpp / 8, 64) * align(s->Height, 8),
+      .width = s->Width, .height = s->Height, .pitch = IgfxPitch(s->Width * bpp / 8),
+      .bytes = IgfxPitch(s->Width * bpp / 8) * align(s->Height, 8),
       .bpp = bpp, .format = r->format, .primary = r->flags.Primary,
       .source = arg->VidPnSourceId, .refresh = {arg->RefreshRate.Numerator, arg->RefreshRate.Denominator},
    };
@@ -1005,13 +1005,17 @@ static HRESULT copy(struct device *d, struct resource *dst, unsigned dst_sub, in
       const uint8_t *data = (const uint8_t *)si->pSysMem +
          offset_of(src->pf, from->x, from->y, from->z, si->SysMemPitch, si->SysMemSlicePitch);
       u_box_3d(x, y, z + dst_layer, from->width, from->height, from->depth, &box);
+      const int64_t begin = umd_begin();
       d->pipe->texture_subdata(d->pipe, to, dst_level, PIPE_MAP_WRITE, &box, data,
                                si->SysMemPitch, si->SysMemSlicePitch);
+      umd_end(UMD_UPLOAD, begin);
       return S_OK;
    }
    if (to && res) {
       box.z += src_layer;
+      const int64_t begin = umd_begin();
       d->pipe->resource_copy_region(d->pipe, to, dst_level, x, y, z + dst_layer, res, src_level, &box);
+      umd_end(UMD_COPY, begin);
       return S_OK;
    }
    for (int i = 0; i < from->depth; i++) {
@@ -1689,16 +1693,19 @@ static HRESULT APIENTRY draw_primitive(HANDLE h, const D3DDDIARG_DRAWPRIMITIVE *
 {
    struct device *d = h;
    TRACE("DrawPrimitive type %d start %u count %u", arg->PrimitiveType, arg->VStart, arg->PrimitiveCount);
+   const int64_t begin = umd_begin();
    HRESULT hr = attach_streams(d, arg->VStart + corners(arg->PrimitiveType, arg->PrimitiveCount));
    if (SUCCEEDED(hr))
       hr = NineDevice9_DrawPrimitive(d->nine, arg->PrimitiveType, arg->VStart, arg->PrimitiveCount);
    detach(d, false);
+   umd_end(UMD_DRAW, begin);
    return failed("DrawPrimitive", hr);
 }
 
 static HRESULT draw_indexed(struct device *d, const D3DDDIARG_DRAWINDEXEDPRIMITIVE *arg,
                             const void *indices, unsigned size)
 {
+   const int64_t begin = umd_begin();
    HRESULT hr = attach_streams(d, arg->BaseVertexIndex + arg->MinIndex + arg->NumVertices);
    if (SUCCEEDED(hr) && indices)
       hr = attach_indices(d, indices, size, arg->StartIndex + corners(arg->PrimitiveType, arg->PrimitiveCount));
@@ -1707,6 +1714,7 @@ static HRESULT draw_indexed(struct device *d, const D3DDDIARG_DRAWINDEXEDPRIMITI
                                             arg->MinIndex, arg->NumVertices, arg->StartIndex,
                                             arg->PrimitiveCount);
    detach(d, indices != NULL);
+   umd_end(UMD_DRAW, begin);
    return failed("DrawIndexedPrimitive", hr);
 }
 
@@ -1718,34 +1726,74 @@ static HRESULT APIENTRY draw_indexed_primitive(HANDLE h, const D3DDDIARG_DRAWIND
    return draw_indexed(d, arg, d->um_index, d->um_index_size);
 }
 
-/* The older interfaces give byte offsets into stream 0. */
-static HRESULT shift_stream(struct device *d, int bytes, unsigned *stride)
+/* These two give byte offsets into stream 0. The runtime also uses them for vertices
+ * that it collects in a buffer of its own, one draw behind the other whatever their
+ * size. So the offset need not be a multiple of the stride. The rest goes into the
+ * offset of the stream for the length of the draw. */
+struct shifted {
+   int base;           /* In vertices */
+   const void *um;
+   struct NineVertexBuffer9 *buffer;
+   unsigned offset, stride;
+   bool moved;
+};
+
+static HRESULT shift_stream(struct device *d, int bytes, struct shifted *s)
 {
-   *stride = d->um[0].data ? d->um[0].stride : d->nine->state.vtxstride[0];
-   return *stride && bytes % (int)*stride == 0 ? S_OK : E_NOTIMPL;
+   const struct nine_state *n = &d->nine->state;
+   *s = (struct shifted){.um = d->um[0].data};
+   s->stride = s->um ? d->um[0].stride : n->vtxstride[0];
+   if (!s->stride) {
+      if (!bytes) return S_OK;
+      umd_log("Offset %d into a stream without a stride", bytes);
+      return E_INVALIDARG;
+   }
+   int rest = bytes % (int)s->stride;
+   if (rest < 0) rest += s->stride;
+   s->base = (bytes - rest) / (int)s->stride;
+   if (!rest) return S_OK;
+   s->moved = true;
+   if (s->um) {
+      d->um[0].data = (const uint8_t *)s->um + rest;
+      return S_OK;
+   }
+   s->buffer = n->stream[0];
+   s->offset = n->vtxbuf[0].buffer_offset;
+   return NineDevice9_SetStreamSource(d->nine, 0, (IDirect3DVertexBuffer9 *)s->buffer, s->offset + rest, s->stride);
+}
+
+static void shift_back(struct device *d, const struct shifted *s)
+{
+   if (!s->moved) return;
+   if (s->um) d->um[0].data = s->um;
+   else NineDevice9_SetStreamSource(d->nine, 0, (IDirect3DVertexBuffer9 *)s->buffer, s->offset, s->stride);
 }
 
 static HRESULT APIENTRY draw_primitive2(HANDLE h, const D3DDDIARG_DRAWPRIMITIVE2 *arg)
 {
-   unsigned stride;
-   const HRESULT hr = shift_stream(h, arg->FirstVertexOffset, &stride);
+   struct shifted s;
+   HRESULT hr = shift_stream(h, arg->FirstVertexOffset, &s);
    if (FAILED(failed("DrawPrimitive2", hr))) return hr;
-   const D3DDDIARG_DRAWPRIMITIVE a = {arg->PrimitiveType, arg->FirstVertexOffset / stride, arg->PrimitiveCount};
-   return draw_primitive(h, &a, NULL);
+   const D3DDDIARG_DRAWPRIMITIVE a = {arg->PrimitiveType, s.base, arg->PrimitiveCount};
+   hr = draw_primitive(h, &a, NULL);
+   shift_back(h, &s);
+   return hr;
 }
 
 static HRESULT APIENTRY draw_indexed_primitive2(HANDLE h, const D3DDDIARG_DRAWINDEXEDPRIMITIVE2 *arg,
                                                 UINT size, const void *indices, const UINT *flags)
 {
-   unsigned stride;
-   const HRESULT hr = shift_stream(h, arg->BaseVertexOffset, &stride);
-   if (FAILED(failed("DrawIndexedPrimitive2", hr))) return hr;
+   struct shifted s;
    if (size != 2 && size != 4) return E_INVALIDARG;
+   HRESULT hr = shift_stream(h, arg->BaseVertexOffset, &s);
+   if (FAILED(failed("DrawIndexedPrimitive2", hr))) return hr;
    const D3DDDIARG_DRAWINDEXEDPRIMITIVE a = {
-      arg->PrimitiveType, arg->BaseVertexOffset / (int)stride, arg->MinIndex, arg->NumVertices,
+      arg->PrimitiveType, s.base, arg->MinIndex, arg->NumVertices,
       arg->StartIndexOffset / size, arg->PrimitiveCount,
    };
-   return draw_indexed(h, &a, indices, size);
+   hr = draw_indexed(h, &a, indices, size);
+   shift_back(h, &s);
+   return hr;
 }
 
 /* ---- Submission --------------------------------------------------------- */
@@ -1775,7 +1823,11 @@ static HRESULT APIENTRY present(HANDLE h, const D3DDDIARG_PRESENT *arg)
    p.hSrcAllocation = allocation(arg->hSrcResource, arg->SrcSubResourceIndex);
    p.hDstAllocation = allocation(arg->hDstResource, arg->DstSubResourceIndex);
    p.hContext = umd_runtime_context(d->rt);
-   return failed("Present", d->cb.pfnPresentCb(d->runtime, &p));
+   const int64_t begin = umd_begin();
+   const HRESULT hr = d->cb.pfnPresentCb(d->runtime, &p);
+   umd_end(UMD_PRESENT, begin);
+   umd_frame();
+   return failed("Present", hr);
 }
 
 static HRESULT APIENTRY set_display_mode(HANDLE h, const D3DDDIARG_SETDISPLAYMODE *arg)
@@ -1982,6 +2034,7 @@ HRESULT APIENTRY OpenAdapter(D3DDDIARG_OPENADAPTER *arg)
 {
    char text[16];
    umd_trace = GetEnvironmentVariableA("FRI915_UMD_TRACE", text, sizeof(text)) != 0;
+   umd_stats = GetEnvironmentVariableA("FRI915_UMD_STATS", text, sizeof(text)) != 0;
    TRACE("OpenAdapter interface %u version %x", arg->Interface, arg->Version);
    struct adapter *a = calloc(1, sizeof(*a));
    if (!a) return E_OUTOFMEMORY;

@@ -39,7 +39,57 @@ struct umd_runtime {
    unsigned reports;
 };
 
-bool umd_trace;
+bool umd_trace, umd_stats;
+
+static struct { unsigned calls; int64_t time, longest; } steps[UMD_STEPS];
+static unsigned words_sent;
+
+static int64_t ticks(void)
+{
+   LARGE_INTEGER t;
+   QueryPerformanceCounter(&t);
+   return t.QuadPart;
+}
+
+int64_t umd_begin(void) { return umd_stats ? ticks() : 0; }
+
+void umd_end(enum umd_step step, int64_t begin)
+{
+   if (!umd_stats) return;
+   const int64_t cost = ticks() - begin;
+   steps[step].calls++;
+   steps[step].time += cost;
+   if (cost > steps[step].longest) steps[step].longest = cost;
+}
+
+void umd_frame(void)
+{
+   static const char *const names[UMD_STEPS] = {"draw", "upload", "lock", "submit", "alloc", "copy", "present"};
+   static int64_t start, last, worst;
+   static unsigned frames;
+   LARGE_INTEGER f;
+   if (!umd_stats) return;
+   const int64_t now = ticks();
+   QueryPerformanceFrequency(&f);
+   if (last && now - last > worst) worst = now - last;
+   last = now;
+   frames++;
+   if (!start) start = now;
+   if (now - start < f.QuadPart) return;
+   char text[500];
+   int n = snprintf(text, sizeof(text), "%.1f frames/s, worst %.1f ms; per frame",
+                    frames * (double)f.QuadPart / (now - start), worst * 1e3 / f.QuadPart);
+   for (unsigned i = 0; i < UMD_STEPS && n < (int)sizeof(text); i++)
+      n += snprintf(text + n, sizeof(text) - n, ", %s %.1fx %.2f ms (max %.1f)", names[i],
+                    (double)steps[i].calls / frames, steps[i].time * 1e3 / f.QuadPart / frames,
+                    steps[i].longest * 1e3 / f.QuadPart);
+   umd_log("%s, %u words per stream", text,
+           steps[UMD_SUBMIT].calls ? words_sent / steps[UMD_SUBMIT].calls : 0);
+   words_sent = 0;
+   memset(steps, 0, sizeof(steps));
+   start = now;
+   worst = frames = 0;
+}
 
 void umd_log(const char *format, ...)
 {
@@ -119,7 +169,10 @@ D3DKMT_HANDLE umd_runtime_create(struct umd_runtime *r, const struct umd_surface
    info[0].PrivateDriverDataSize = sizeof(meta);
    a.NumAllocations = 1;
    a.pAllocationInfo = info;
-   if (!check(r, "Allocate", r->cb.pfnAllocateCb(r->device, &a))) return 0;
+   const int64_t begin = umd_begin();
+   const HRESULT hr = r->cb.pfnAllocateCb(r->device, &a);
+   umd_end(UMD_ALLOC, begin);
+   if (!check(r, "Allocate", hr)) return 0;
    struct attached *old = find(r, info[0].hAllocation);
    if (old) forget(r, old); /* Windows has reused the handle of a dead one */
    if (a.hResource) umd_runtime_adopt(r, info[0].hAllocation, a.hResource);
@@ -192,9 +245,11 @@ static void *lock(void *ptr, unsigned handle, int mode)
    const DWORD start = GetTickCount();
    void *data = NULL;
    HRESULT hr;
+   const int64_t begin = umd_begin();
    while ((hr = try_lock(r, handle, mode == I915_LOCK_READ, true, &data)) == STILL_DRAWING &&
           GetTickCount() - start < 5000)
       Sleep(1);
+   umd_end(UMD_LOCK, begin);
    return check(r, "Lock", hr) ? data : NULL;
 }
 
@@ -237,7 +292,11 @@ static int submit(void *ptr, const uint32_t *words, unsigned count,
    }
    ctx->pAllocationList[nr_handles].hAllocation = r->fence[(r->submitted + 1) % FENCES];
    ctx->pAllocationList[nr_handles].WriteOperation = 1;
-   if (!check(r, "Render", r->cb.pfnRenderCb(r->device, &a))) return 0;
+   const int64_t begin = umd_begin();
+   const HRESULT hr = r->cb.pfnRenderCb(r->device, &a);
+   umd_end(UMD_SUBMIT, begin);
+   words_sent += count;
+   if (!check(r, "Render", hr)) return 0;
    r->submitted++;
    ctx->pCommandBuffer = a.pNewCommandBuffer;
    ctx->CommandBufferSize = a.NewCommandBufferSize;
