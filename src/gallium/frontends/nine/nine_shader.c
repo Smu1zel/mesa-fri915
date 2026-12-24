@@ -1336,7 +1336,7 @@ _tx_dst_param(struct shader_translator *tx, const struct sm1_dst_param *param)
         case 1:
             if (ureg_dst_is_undef(tx->regs.oFog))
                 tx->regs.oFog =
-                    ureg_saturate(ureg_DECL_output(tx->ureg, TGSI_SEMANTIC_GENERIC, 16));
+                    ureg_saturate(ureg_DECL_output(tx->ureg, TGSI_SEMANTIC_FOG, 0));
             dst = tx->regs.oFog;
             break;
         case 2:
@@ -2091,7 +2091,6 @@ sm1_declusage_to_tgsi(struct tgsi_declaration_semantic *sem,
      *
      * POSITION >= 1: 10 * index + 7
      * COLOR >= 2: 10 * (index-1) + 8
-     * FOG: 16
      * TEXCOORD[0..15]: index
      * BLENDWEIGHT: 10 * index + 19
      * BLENDINDICES: 10 * index + 20
@@ -2124,8 +2123,8 @@ sm1_declusage_to_tgsi(struct tgsi_declaration_semantic *sem,
         break;
     case D3DDECLUSAGE_FOG:
         assert(index == 0);
-        sem->Name = TGSI_SEMANTIC_GENERIC;
-        sem->Index = 16;
+        sem->Name = TGSI_SEMANTIC_FOG;
+        sem->Index = 0;
         break;
     case D3DDECLUSAGE_PSIZE:
         assert(index == 0);
@@ -3818,7 +3817,7 @@ shader_add_ps_fog_stage(struct shader_translator *tx, struct ureg_dst dst_col, s
         ureg_MUL(ureg, fog_factor, tx_src_scalar(fog_factor), ureg_imm1f(ureg, -1.442695f));
         ureg_EX2(ureg, fog_factor, tx_src_scalar(fog_factor));
     } else {
-        fog_vs = ureg_scalar(ureg_DECL_fs_input(ureg, TGSI_SEMANTIC_GENERIC, 16,
+        fog_vs = ureg_scalar(ureg_DECL_fs_input(ureg, TGSI_SEMANTIC_FOG, 0,
                                             TGSI_INTERPOLATE_PERSPECTIVE),
                                             TGSI_SWIZZLE_X);
         ureg_MOV(ureg, fog_factor, fog_vs);
@@ -3881,7 +3880,7 @@ static void parse_shader(struct shader_translator *tx)
     }
 
     if (IS_VS && tx->version.major < 3 && ureg_dst_is_undef(tx->regs.oFog) && info->fog_enable) {
-        tx->regs.oFog = ureg_DECL_output(tx->ureg, TGSI_SEMANTIC_GENERIC, 16);
+        tx->regs.oFog = ureg_DECL_output(tx->ureg, TGSI_SEMANTIC_FOG, 0);
         ureg_MOV(tx->ureg, ureg_writemask(tx->regs.oFog, TGSI_WRITEMASK_X), ureg_imm1f(tx->ureg, 0.0f));
     }
 
