@@ -471,6 +471,21 @@ emit_memcpy(struct translate_sse *p, struct x86_reg dst, struct x86_reg src,
    }
 }
 
+/* Channels of one format differ in where they are, which does not matter here. */
+static bool
+same_channels(const struct util_format_description *desc)
+{
+   for (unsigned i = 1; i < desc->nr_channels; ++i) {
+      const struct util_format_channel_description *a = &desc->channel[0];
+      const struct util_format_channel_description *b = &desc->channel[i];
+      if (a->type != b->type || a->normalized != b->normalized ||
+          a->pure_integer != b->pure_integer || a->size != b->size)
+         return false;
+   }
+   return true;
+}
+
+
 static bool
 translate_attr_convert(struct translate_sse *p,
                        const struct translate_element *a,
@@ -498,20 +513,8 @@ translate_attr_convert(struct translate_sse *p,
    if (input_desc->colorspace != output_desc->colorspace)
       return false;
 
-   for (i = 1; i < input_desc->nr_channels; ++i) {
-      if (memcmp
-          (&input_desc->channel[i], &input_desc->channel[0],
-           sizeof(input_desc->channel[0])))
-         return false;
-   }
-
-   for (i = 1; i < output_desc->nr_channels; ++i) {
-      if (memcmp
-          (&output_desc->channel[i], &output_desc->channel[0],
-           sizeof(output_desc->channel[0]))) {
-         return false;
-      }
-   }
+   if (!same_channels(input_desc) || !same_channels(output_desc))
+      return false;
 
    for (i = 0; i < output_desc->nr_channels; ++i) {
       if (output_desc->swizzle[i] < 4)

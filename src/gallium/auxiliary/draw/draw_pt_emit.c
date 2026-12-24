@@ -124,8 +124,9 @@ draw_pt_emit_prepare(struct pt_emit *emit,
    if (!vinfo->size)
       *max_vertices = 0;
    else
-      *max_vertices = (draw->render->max_vertex_buffer_bytes /
-                       (vinfo->size * 4));
+      *max_vertices = MIN2(draw->render->max_vertex_buffer_bytes /
+                           (vinfo->size * 4),
+                           draw->render->max_indices / 2);
 }
 
 

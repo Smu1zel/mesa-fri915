@@ -237,6 +237,7 @@ vsplit_segment_loop_linear(struct vsplit_frontend *vsplit, unsigned flags,
    flags |= DRAW_LINE_LOOP_AS_STRIP;
 
    if (close_loop) {
+      vsplit_clear_cache(vsplit); /* It relies on fetch_elts */
       for (nr = 0; nr < icount; nr++)
          vsplit->fetch_elts[nr] = istart + nr;
       vsplit->fetch_elts[nr++] = i0;
@@ -260,6 +261,7 @@ vsplit_segment_fan_linear(struct vsplit_frontend *vsplit, unsigned flags,
 
    if (use_spoken) {
       /* replace istart by i0 */
+      vsplit_clear_cache(vsplit); /* It relies on fetch_elts */
       vsplit->fetch_elts[nr++] = i0;
       for (unsigned i = 1 ; i < icount; i++)
          vsplit->fetch_elts[nr++] = istart + i;

@@ -33,8 +33,11 @@
 #include "draw/draw_private.h"
 #include "draw/draw_pt.h"
 
-#define SEGMENT_SIZE 1024
-#define MAP_SIZE     256
+/* Large enough that a mesh is shaded about once per vertex. Line loops take
+ * two indices per vertex, which still have to fit into a hardware batch.
+ */
+#define SEGMENT_SIZE 6144
+#define MAP_SIZE     4096
 
 struct vsplit_frontend {
    struct draw_pt_front_end base;
@@ -67,7 +70,9 @@ struct vsplit_frontend {
 static void
 vsplit_clear_cache(struct vsplit_frontend *vsplit)
 {
-   memset(vsplit->cache.fetches, 0xff, sizeof(vsplit->cache.fetches));
+   /* Only the entries that the last segment used, small draws are common */
+   for (unsigned i = 0; i < vsplit->cache.num_fetch_elts; i++)
+      vsplit->cache.fetches[vsplit->fetch_elts[i] % MAP_SIZE] = ~0;
    vsplit->cache.has_max_fetch = false;
    vsplit->cache.num_fetch_elts = 0;
    vsplit->cache.num_draw_elts = 0;
@@ -272,6 +277,7 @@ draw_pt_vsplit(struct draw_context *draw)
 
    for (unsigned i = 0; i < SEGMENT_SIZE; i++)
       vsplit->identity_draw_elts[i] = i;
+   memset(vsplit->cache.fetches, 0xff, sizeof(vsplit->cache.fetches));
 
    return &vsplit->base;
 }
