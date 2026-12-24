@@ -245,10 +245,9 @@ add_color_format_variants(const struct stw_pf_color_info *color_formats,
    unsigned bind_flags = PIPE_BIND_RENDER_TARGET;
    unsigned num_added = 0;
    int force_samples = 0;
-   /* The initial i915 WDDM transport accepts one color relocation only. */
-   static const struct stw_pf_depth_info no_depth = { PIPE_FORMAT_NONE, {0, 0} };
+   /* The i915 WDDM present path copies 32-bit BGRA surfaces only. */
    const char *driver = stw_dev->stw_winsys->get_name ? stw_dev->stw_winsys->get_name() : NULL;
-   bool color_only = driver && !strcmp(driver, "i915");
+   bool bgra_only = driver && !strcmp(driver, "i915");
 
    /* Since GLUT for Windows doesn't support MSAA we have an env var
     * to force all pixel formats to have a particular number of samples.
@@ -280,7 +279,8 @@ add_color_format_variants(const struct stw_pf_color_info *color_formats,
          continue;
 
       for (cfmt = 0; cfmt < num_color_formats; cfmt++) {
-         if (color_only && color_formats[cfmt].format != PIPE_FORMAT_B8G8R8A8_UNORM)
+         if (bgra_only && color_formats[cfmt].format != PIPE_FORMAT_B8G8R8A8_UNORM &&
+             color_formats[cfmt].format != PIPE_FORMAT_B8G8R8X8_UNORM)
             continue;
          if (!screen->is_format_supported(screen, color_formats[cfmt].format,
                                           PIPE_TEXTURE_2D, samples, samples,
@@ -291,11 +291,7 @@ add_color_format_variants(const struct stw_pf_color_info *color_formats,
          for (ds = 0; ds < ARRAY_SIZE(stw_pf_depth_stencil); ds++) {
             const struct stw_pf_depth_info *depth = &stw_pf_depth_stencil[ds];
 
-            if (color_only) {
-               if (ds)
-                  break;
-               depth = &no_depth;
-            } else if (!screen->is_format_supported(screen, depth->format,
+            if (!screen->is_format_supported(screen, depth->format,
                                              PIPE_TEXTURE_2D, samples,
                                              samples,
                                              PIPE_BIND_DEPTH_STENCIL)) {

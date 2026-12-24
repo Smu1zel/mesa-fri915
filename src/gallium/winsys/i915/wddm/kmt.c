@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <winternl.h>
 #include <d3dkmthk.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include "igfx_shared.h"
@@ -13,23 +14,25 @@
 #define FRI915_PROFILE_PROVIDER
 #include "profile.h"
 
-struct storage {
-   unsigned handle, bytes;
-};
+C_ASSERT(sizeof(struct i915_reloc) == sizeof(IGFX_EXEC_RELOC));
+C_ASSERT(I915_MAX_WORDS == IGFX_EXEC_MAX_WORDS && I915_MAX_RELOCS == IGFX_EXEC_MAX_RELOCS &&
+         I915_MAX_BUFFERS == IGFX_EXEC_MAX_BUFFERS);
+
+#define STATUS_REFUSED 0xc000000du // The kernel did not accept the stream
+#define STATUS_BUSY 0xc01e0102u    // STATUS_GRAPHICS_ALLOCATION_BUSY
 
 struct device {
-   struct storage buffers[64];
-   unsigned submissions;
    D3DKMT_HANDLE adapter, device;
-   D3DKMT_CREATECONTEXT ctx;
-   int failed;
+   D3DKMT_CREATECONTEXT ctx; // Holds the current command buffer
+   CRITICAL_SECTION guard;   // Protects ctx
+   volatile LONG reports;
 };
 
 static int check(struct device *d, const char *step, NTSTATUS status)
 {
-   if (!status) return 1;
-   fprintf(stderr, "%s failed: NTSTATUS %08lx\n", step, (ULONG)status);
-   d->failed = 1;
+   if (status >= 0) return 1;
+   if (InterlockedIncrement(&d->reports) <= 16)
+      fprintf(stderr, "%s failed: NTSTATUS %08lx\n", step, (ULONG)status);
    return 0;
 }
 
@@ -48,23 +51,14 @@ static void close_device(void *ptr)
       D3DKMT_CLOSEADAPTER a = {d->adapter};
       check(d, "CloseAdapter", D3DKMTCloseAdapter(&a));
    }
+   DeleteCriticalSection(&d->guard);
    free(d);
-}
-
-static struct storage *find_storage(struct device *d, unsigned h)
-{
-   unsigned i;
-   for (i = 0; i < 64; ++i)
-      if (d->buffers[i].handle == h) return &d->buffers[i];
-   return NULL;
 }
 
 static void release(void *ptr, unsigned h)
 {
    struct device *d = ptr;
    D3DKMT_DESTROYALLOCATION a = {0};
-   struct storage *bo = find_storage(d, h);
-   if (bo) bo->handle = 0;
    a.hDevice = d->device;
    a.AllocationCount = 1;
    a.phAllocationList = &h;
@@ -75,174 +69,263 @@ static int unlock(void *ptr, unsigned h)
 {
    struct device *d = ptr;
    D3DKMT_UNLOCK u = {0};
-   NTSTATUS status;
-   int64_t start = stats.active ? fri915_now() : 0;
+   const int64_t start = stats.active ? fri915_now() : 0;
+   int ok;
    u.hDevice = d->device;
    u.NumAllocations = 1;
    u.phAllocations = &h;
-   status = D3DKMTUnlock(&u);
+   ok = check(d, "Unlock", D3DKMTUnlock(&u));
    if (stats.active) stats.unlock += fri915_now() - start;
-   return check(d, "Unlock", status);
+   return ok;
 }
 
-static void *lock_buffer(void *ptr, unsigned h, int write, struct fri915_lock_stats *sample)
+static void *lock(void *ptr, unsigned h, int mode)
 {
    struct device *d = ptr;
    D3DKMT_LOCK l = {0};
    NTSTATUS s;
-   DWORD start = GetTickCount();
-   int64_t begin = stats.active ? fri915_now() : 0;
-   if (d->failed) return NULL;
+   const DWORD start = GetTickCount();
+   const int64_t begin = stats.active ? fri915_now() : 0;
+   l.hDevice = d->device;
+   l.hAllocation = h;
+   l.Flags.LockEntire = 1;
+   l.Flags.ReadOnly = mode == I915_LOCK_READ;
+   // The kernel normally waits for the GPU itself.
+   while ((ULONG)(s = D3DKMTLock(&l)) == STATUS_BUSY && GetTickCount() - start < 5000) {
+      if (stats.active) stats.map.retries++;
+      Sleep(1);
+   }
+   if (stats.active) {
+      const int64_t cost = fri915_now() - begin;
+      stats.map.calls++;
+      stats.map.total += cost;
+      if (cost > stats.map.longest) stats.map.longest = cost;
+   }
+   return check(d, "Lock", s) ? l.pData : NULL;
+}
+
+static int idle(void *ptr, unsigned h)
+{
+   struct device *d = ptr;
+   D3DKMT_LOCK l = {0};
+   NTSTATUS s;
    l.hDevice = d->device;
    l.hAllocation = h;
    l.Flags.LockEntire = 1;
    l.Flags.DonotWait = 1;
-   if (!write) l.Flags.ReadOnly = 1;
-   for (;;) {
-      s = D3DKMTLock(&l);
-      if ((ULONG)s != 0xc01e0102u || GetTickCount()-start >= 5000) break;
-      if (stats.active) {
-         int64_t sleep = fri915_now();
-         Sleep(1);
-         sample->sleep += fri915_now() - sleep;
-         sample->retries++;
-      } else Sleep(1);
-   }
-   if (stats.active) {
-      int64_t cost = fri915_now() - begin;
-      sample->calls++;
-      sample->total += cost;
-      if (cost > sample->longest) sample->longest = cost;
-   }
-   if (!check(d, "Lock", s)) return NULL;
-   if (!l.pData) { unlock(d,h); return NULL; }
-   return (BYTE *)l.pData + IGFX_RENDER_GUARD;
+   s = D3DKMTLock(&l);
+   if ((ULONG)s == STATUS_BUSY || !check(d, "Lock", s)) return 0;
+   return unlock(d, h);
 }
 
-static void *lock(void *ptr, unsigned h, int write)
-{
-   return lock_buffer(ptr, h, write, &stats.map);
-}
-
-static unsigned alloc(void *ptr, unsigned bytes)
+static unsigned alloc(void *ptr, unsigned bytes, unsigned stride)
 {
    struct device *d = ptr;
    D3DKMT_CREATEALLOCATION ca = {0};
    D3DDDI_ALLOCATIONINFO ai = {0};
-   IGFX_ALLOCATION_PRIVDATA meta = {IGFX_ALLOC_PRIVDATA_MAGIC, 1024, 0,
-                                    4096, 32, D3DDDIFMT_A8R8G8B8, 0, 0};
-   struct storage *bo = find_storage(d, 0);
-   BYTE *data;
-   if (!bo || !bytes || bytes > IGFX_TARGET_MAX_BYTES || d->failed) return 0;
-   // Encode storage in page rows. Put the trailing sentinel immediately
-   // after the requested bytes, before any page-rounding slack.
-   meta.Size = ((bytes + 4095u) & ~4095u) + 2 * IGFX_RENDER_GUARD;
-   meta.Height = meta.Size / 4096;
+   IGFX_ALLOCATION_PRIVDATA meta = {IGFX_ALLOC_PRIVDATA_MAGIC, 0, 0, 0, 32, D3DDDIFMT_A8R8G8B8};
+   if (!bytes || bytes > UINT_MAX - 4095 || stride < 4) return 0;
+   meta.Pitch = stride;
+   meta.Width = stride / 4;
+   meta.Height = bytes / stride;
+   meta.Size = (bytes + 4095u) & ~4095u;
    ai.pPrivateDriverData = &meta;
    ai.PrivateDriverDataSize = sizeof(meta);
    ca.hDevice = d->device;
    ca.NumAllocations = 1;
    ca.pAllocationInfo = &ai;
-   if (!check(d, "CreateAllocation", D3DKMTCreateAllocation(&ca))) return 0;
-   data = lock(d, ai.hAllocation, 1);
-   if (data) {
-      memset(data - IGFX_RENDER_GUARD, 0xa5, IGFX_RENDER_GUARD);
-      memset(data, 0, bytes);
-      memset(data + bytes, 0x5a, IGFX_RENDER_GUARD);
-      if (unlock(d, ai.hAllocation)) {
-         bo->handle = ai.hAllocation;
-         bo->bytes = bytes;
-         return ai.hAllocation;
-      }
-   }
-   release(d, ai.hAllocation);
-   return 0;
+   return check(d, "CreateAllocation", D3DKMTCreateAllocation(&ca)) ? ai.hAllocation : 0;
 }
 
-static int submit(void *ptr, unsigned h, const uint32_t *words, unsigned count,
-                  unsigned reloc, unsigned usage)
+static int render(struct device *d, const uint32_t *words, unsigned count,
+                  const struct i915_reloc *relocs, unsigned nr_relocs,
+                  const unsigned *handles, const uint8_t *written, unsigned nr_handles,
+                  const uint64_t *token)
 {
-   struct device *d = ptr;
    D3DKMT_CREATECONTEXT *ctx = &d->ctx;
+   IGFX_EXEC_COMMAND head = {IGFX_RENDER_MAGIC, IGFX_EXEC_VERSION};
    D3DKMT_RENDER r = {0};
-   IGFX_BATCH_COMMAND cmd = {IGFX_RENDER_MAGIC, IGFX_BATCH_VERSION, IGFX_RENDER_SLOT};
-   BYTE *data, *before, *after;
-   int64_t begin;
-   NTSTATUS status;
+   NTSTATUS status = (NTSTATUS)STATUS_REFUSED;
+   const int64_t begin = stats.active ? fri915_now() : 0;
    unsigned i;
-   struct storage *bo = find_storage(d, h);
-   if (!h || !bo || d->failed || !count || count > IGFX_BATCH_MAX_WORDS || reloc >= count ||
-       !ctx->pCommandBuffer || ctx->CommandBufferSize < sizeof(cmd) ||
-       !ctx->pAllocationList || ctx->AllocationListSize < 2) return 0;
-   cmd.Usage = usage;
-   cmd.Count = count;
-   cmd.RelocWord = reloc;
-   memcpy(cmd.Words, words, count * sizeof(*words));
-   memcpy(ctx->pCommandBuffer, &cmd, sizeof(cmd));
-   memset(ctx->pAllocationList, 0, 2 * sizeof(*ctx->pAllocationList));
-   ctx->pAllocationList[IGFX_RENDER_SLOT].hAllocation = h;
-   ctx->pAllocationList[IGFX_RENDER_SLOT].WriteOperation = 1;
-   r.hContext = ctx->hContext;
-   r.CommandLength = sizeof(cmd);
-   r.AllocationCount = 2;
-   if (d->submissions++ < 4) {
-      printf("D3DKMTRender bo=%x words=%u reloc=%u\n", h, count, reloc);
-      fflush(stdout);
+   head.WordCount = count;
+   head.RelocCount = nr_relocs;
+   r.CommandLength = sizeof(head) + count * sizeof(*words) + nr_relocs * sizeof(*relocs);
+   // The kernel wants at least one entry, even for a stream without buffers.
+   r.AllocationCount = nr_handles ? nr_handles : 1;
+   if (token) {
+      r.Flags.PresentRedirected = 1;
+      r.PresentHistoryToken = *token;
    }
-   begin = stats.active ? fri915_now() : 0;
-   status = D3DKMTRender(&r);
+   EnterCriticalSection(&d->guard);
+   if (count && count <= I915_MAX_WORDS && nr_relocs <= I915_MAX_RELOCS &&
+       r.CommandLength <= ctx->CommandBufferSize && r.AllocationCount <= ctx->AllocationListSize) {
+      BYTE *out = ctx->pCommandBuffer;
+      memcpy(out, &head, sizeof(head));
+      out += sizeof(head);
+      memcpy(out, words, count * sizeof(*words));
+      out += count * sizeof(*words);
+      memcpy(out, relocs, nr_relocs * sizeof(*relocs));
+      memset(ctx->pAllocationList, 0, r.AllocationCount * sizeof(*ctx->pAllocationList));
+      for (i = 0; i < nr_handles; ++i) {
+         ctx->pAllocationList[i].hAllocation = handles[i];
+         ctx->pAllocationList[i].WriteOperation = written[i] != 0;
+      }
+      r.hContext = ctx->hContext;
+      status = D3DKMTRender(&r);
+      if (status >= 0) {
+         ctx->pCommandBuffer = r.pNewCommandBuffer;
+         ctx->CommandBufferSize = r.NewCommandBufferSize;
+         ctx->pAllocationList = r.pNewAllocationList;
+         ctx->AllocationListSize = r.NewAllocationListSize;
+      }
+   }
+   LeaveCriticalSection(&d->guard);
    if (stats.active) {
       stats.render += fri915_now() - begin;
       stats.submissions++;
    }
-   if (!check(d, "Render", status)) return 0;
-   ctx->pCommandBuffer = r.pNewCommandBuffer;
-   ctx->CommandBufferSize = r.NewCommandBufferSize;
-   ctx->pAllocationList = r.pNewAllocationList;
-   ctx->AllocationListSize = r.NewAllocationListSize;
-   // Synchronized lock waits for this allocation's VidSch write fence.
-   data = lock_buffer(d, h, 0, usage == IGFX_BATCH_FILL ? &stats.clear : &stats.draw);
-   if (!data) return 0;
-   // Only skip the CPU sentinel comparison. Both fence waits and all guard
-   // allocations stay in place. The probe rechecks the BO after timing.
-   if (stats.active && stats.skip_scan) return unlock(d, h) && !d->failed;
-   begin = stats.active ? fri915_now() : 0;
-   before = data - IGFX_RENDER_GUARD;
-   after = data + bo->bytes;
-   for (i = 0; i < IGFX_RENDER_GUARD; ++i) {
-      if (before[i] != 0xa5 || after[i] != 0x5a) {
-         fprintf(stderr, "Guard changed at %u\n", i);
-         d->failed = 1;
-         break;
-      }
+   return check(d, "Render", status);
+}
+
+static int submit(void *ptr, const uint32_t *words, unsigned count,
+                  const struct i915_reloc *relocs, unsigned nr_relocs,
+                  const unsigned *handles, const uint8_t *written, unsigned nr_handles)
+{
+   return render(ptr, words, count, relocs, nr_relocs, handles, written, nr_handles, NULL);
+}
+
+static void close_shared(void *ptr, const struct i915_shared *s)
+{
+   struct device *d = ptr;
+   D3DKMT_DESTROYALLOCATION a = {0};
+   if (!s->resource) return;
+   a.hDevice = d->device;
+   a.hResource = s->resource;
+   check(d, "DestroyAllocation of a shared surface", D3DKMTDestroyAllocation(&a));
+}
+
+static int open_shared(void *ptr, void *share, struct i915_shared *out)
+{
+   struct device *d = ptr;
+   D3DKMT_QUERYRESOURCEINFO q = {0};
+   D3DKMT_OPENRESOURCE o = {0};
+   D3DDDI_OPENALLOCATIONINFO info = {0};
+   BYTE runtime[1024], resource[256], driver[256];
+   IGFX_ALLOCATION_PRIVDATA meta = {0};
+   memset(out, 0, sizeof(*out));
+   q.hDevice = o.hDevice = d->device;
+   q.hGlobalShare = o.hGlobalShare = (D3DKMT_HANDLE)(ULONG_PTR)share;
+   if (!check(d, "QueryResourceInfo", D3DKMTQueryResourceInfo(&q)) || q.NumAllocations != 1 ||
+       q.PrivateRuntimeDataSize > sizeof(runtime) || q.ResourcePrivateDriverDataSize > sizeof(resource) ||
+       q.TotalPrivateDriverDataSize > sizeof(driver))
+      return 0;
+   o.NumAllocations = 1;
+   o.pOpenAllocationInfo = &info;
+   o.pPrivateRuntimeData = runtime;
+   o.PrivateRuntimeDataSize = q.PrivateRuntimeDataSize;
+   o.pResourcePrivateDriverData = resource;
+   o.ResourcePrivateDriverDataSize = q.ResourcePrivateDriverDataSize;
+   o.pTotalPrivateDriverDataBuffer = driver;
+   o.TotalPrivateDriverDataBufferSize = q.TotalPrivateDriverDataSize;
+   if (!check(d, "OpenResource", D3DKMTOpenResource(&o))) return 0;
+   out->resource = o.hResource;
+   if (info.pPrivateDriverData && info.PrivateDriverDataSize >= IGFX_ALLOC_PRIVDATA_MIN_SIZE)
+      memcpy(&meta, info.pPrivateDriverData, min(info.PrivateDriverDataSize, sizeof(meta)));
+   if (meta.Magic != IGFX_ALLOC_PRIVDATA_MAGIC || meta.BitsPerPixel != 32 || !meta.Width || !meta.Height ||
+       meta.Pitch < meta.Width * 4 || meta.Pitch > 32764 || meta.Height > 32767) {
+      check(d, "Shared surface layout", (NTSTATUS)STATUS_REFUSED);
+      close_shared(d, out);
+      memset(out, 0, sizeof(*out));
+      return 0;
    }
-   if (stats.active) {
-      stats.scans++;
-      stats.guards += fri915_now() - begin;
+   out->handle = info.hAllocation;
+   out->pitch = meta.Pitch;
+   out->width = meta.Width;
+   out->height = meta.Height;
+   return 1;
+}
+
+// Copies a frame to where the compositor picks it up.
+static int compose(void *ptr, const struct i915_frame *f, const struct i915_shared *s)
+{
+   struct device *d = ptr;
+   static const uint32_t nothing[2] = {0, 0};
+   const unsigned handles[2] = {s->handle, f->handle};
+   static const uint8_t written[2] = {1, 0};
+   const struct i915_reloc relocs[2] = {{4, 0, 0, 1}, {7, 1, 0, 0}};
+   const int right = min(f->x + (int)f->width, (int)s->width);
+   const int bottom = min(f->y + (int)f->height, (int)s->height);
+   if (s->handle && f->x >= 0 && f->y >= 0 && right > f->x && bottom > f->y && f->pitch <= 32764) {
+      const uint32_t copy[8] = {
+         0x54f00006, 0x03cc0000 | s->pitch, (uint32_t)f->y << 16 | f->x,
+         (uint32_t)bottom << 16 | right, 0, 0, f->pitch, 0,
+      };
+      if (render(d, copy, 8, relocs, 2, handles, written, 2, &f->token)) return 1;
    }
-   return unlock(d, h) && !d->failed;
+   render(d, nothing, 2, NULL, 0, NULL, NULL, 0, &f->token);
+   return 0;
+}
+
+static int wait(void *ptr)
+{
+   struct device *d = ptr;
+   D3DKMT_WAITFORIDLE w = {0};
+   w.hDevice = d->device;
+   return check(d, "WaitForIdle", D3DKMTWaitForIdle(&w));
+}
+
+// GPU copy to the window. Win32k supplies the clip list.
+static int present(void *ptr, unsigned h, void *window, unsigned width, unsigned height)
+{
+   struct device *d = ptr;
+   D3DKMT_PRESENT p = {0};
+   RECT client;
+   NTSTATUS status;
+   if (!window || !GetClientRect(window, &client)) return 0;
+   if (client.right > (LONG)width) client.right = width;
+   if (client.bottom > (LONG)height) client.bottom = height;
+   if (client.right <= 0 || client.bottom <= 0) return 1; // Minimised
+   p.hContext = d->ctx.hContext;
+   p.hWindow = window;
+   p.hSource = h;
+   p.SrcRect = p.DstRect = client; // Both relative to the window
+   p.SubRectCnt = 1; // Zero is refused
+   p.pSrcSubRects = &client;
+   p.Flags.Blt = 1;
+   p.Flags.SrcRectValid = 1;
+   p.Flags.DstRectValid = 1;
+   EnterCriticalSection(&d->guard);
+   status = D3DKMTPresent(&p);
+   LeaveCriticalSection(&d->guard);
+   return check(d, "Present", status);
 }
 
 __declspec(dllexport) int __cdecl fri915_open(struct i915_transport *io)
 {
-   struct device *d = calloc(1, sizeof(*d));
+   struct device *d;
    D3DKMT_OPENADAPTERFROMHDC a = {0};
    D3DKMT_QUERYADAPTERINFO q = {0};
    IGFX_ADAPTER_INFO info = {0};
    D3DKMT_CREATEDEVICE dev = {0};
    NTSTATUS status;
+   if (io->version != I915_TRANSPORT_VERSION) return 0;
+   d = calloc(1, sizeof(*d));
    if (!d) return 0;
+   InitializeCriticalSection(&d->guard);
    a.hDc = CreateDCA("DISPLAY", NULL, NULL, NULL);
    if (!a.hDc) goto fail;
    status = D3DKMTOpenAdapterFromHdc(&a);
    DeleteDC(a.hDc);
    if (!check(d, "OpenAdapter", status)) goto fail;
    d->adapter = q.hAdapter = a.hAdapter;
+   io->luid[0] = a.AdapterLuid.LowPart;
+   io->luid[1] = (uint32_t)a.AdapterLuid.HighPart;
    q.Type = KMTQAITYPE_UMDRIVERPRIVATE;
    q.pPrivateDriverData = &info;
    q.PrivateDriverDataSize = sizeof(info);
    if (!check(d, "QueryAdapterInfo", D3DKMTQueryAdapterInfo(&q)) ||
-       info.VendorId != 0x8086 || info.DeviceId != 0x2582 || info.Generation != 3) goto fail;
+       info.VendorId != 0x8086 || info.Generation != 3) goto fail;
    dev.hAdapter = d->adapter;
    if (!check(d, "CreateDevice", D3DKMTCreateDevice(&dev))) goto fail;
    d->device = d->ctx.hDevice = dev.hDevice;
@@ -256,7 +339,13 @@ __declspec(dllexport) int __cdecl fri915_open(struct i915_transport *io)
    io->release = release;
    io->lock = lock;
    io->unlock = unlock;
+   io->idle = idle;
    io->submit = submit;
+   io->wait = wait;
+   io->present = present;
+   io->open_shared = open_shared;
+   io->close_shared = close_shared;
+   io->compose = compose;
    io->close = close_device;
    return 1;
 fail:

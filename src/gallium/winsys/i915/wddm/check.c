@@ -140,7 +140,8 @@ int main(int argc, char **argv)
       return 2;
    }
    bool offline = !strcmp(argv[1], "capture");
-   struct i915_transport io = {NULL, 0x2582, 247, alloc_mem, free_mem, lock_mem, unlock_mem, capture, close_mem};
+   struct i915_transport io = {I915_TRANSPORT_VERSION, NULL, 0x2582, 247, alloc_mem, free_mem, lock_mem,
+                               unlock_mem, idle_mem, capture, wait_mem, NULL, close_mem};
    HMODULE dll = NULL;
    if (!offline) {
       dll = LoadLibraryA("fri915-kmt.dll");
