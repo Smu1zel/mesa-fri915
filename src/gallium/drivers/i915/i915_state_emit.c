@@ -333,7 +333,8 @@ emit_constants(struct i915_context *i915)
 
       for (i = 0; i < nr; i++) {
          const uint32_t *c;
-         if (i915->fs->constant_flags[i] == I915_CONSTFLAG_USER) {
+         if (i915->fs->constant_flags[i] == I915_CONSTFLAG_USER &&
+             i915->constants[PIPE_SHADER_FRAGMENT]) {
             /* grab user-defined constant */
             c = (uint32_t *)(i915_buffer(i915->constants[PIPE_SHADER_FRAGMENT])
                                 ->data +
@@ -413,6 +414,10 @@ static bool
 i915_validate_state(struct i915_context *i915, unsigned *batch_space)
 {
    unsigned tmp;
+
+   /* Buffers can be cleared before the first shader is bound. */
+   if (!i915->fs)
+      i915->hardware_dirty &= ~(I915_HW_PROGRAM | I915_HW_CONSTANTS);
 
    i915->num_validation_buffers = 0;
    if (i915->hardware_dirty & I915_HW_INVARIANT)
