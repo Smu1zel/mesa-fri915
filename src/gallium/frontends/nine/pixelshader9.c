@@ -45,7 +45,7 @@ NinePixelShader9_ctor( struct NinePixelShader9 *This,
     info.sampler_ps1xtypes = 0x0;
     info.fog_enable = 0;
     info.projected = 0;
-    info.alpha_test_emulation = 0;
+    info.alpha_test_emulation = 7; /* ALWAYS pass, like most draws */
     info.color_flatshade = 0;
     info.add_constants_defs.c_combination = NULL;
     info.add_constants_defs.int_const_added = NULL;
@@ -71,7 +71,10 @@ NinePixelShader9_ctor( struct NinePixelShader9 *This,
     This->last_cso = info.cso;
     This->last_const_ranges = info.const_ranges;
     This->last_const_used_size = info.const_used_size;
-    This->last_key = 0;
+    /* The key that NinePixelShader9_UpdateKey computes for this variant */
+    This->last_key = (uint64_t)7 << 49;
+    This->next_key = This->last_key;
+    This->variant.key = This->last_key;
 
     This->sampler_mask = info.sampler_mask;
     This->rt_mask = info.rt_mask;
