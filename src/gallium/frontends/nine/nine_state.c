@@ -2381,6 +2381,7 @@ CSMT_ITEM_NO_WAIT(nine_context_clear_fb,
             y1 = MAX2(y1, rect.y1);
             x2 = MIN3(x2, rect.x2, rt->desc.Width);
             y2 = MIN3(y2, rect.y2, rt->desc.Height);
+            if (x1 >= x2 || y1 >= y2) continue;
 
             DBG("Clearing (%u..%u)x(%u..%u)\n", x1, x2, y1, y2);
             pipe->clear_render_target(pipe, cbuf, &rgba,
@@ -2403,10 +2404,11 @@ CSMT_ITEM_NO_WAIT(nine_context_clear_fb,
         if (pRects[r].y1 > pRects[r].y2) continue;
 #endif
 
-        x1 = MIN2(x1, rect.x1);
-        y1 = MIN2(y1, rect.y1);
+        x1 = MAX2(x1, rect.x1);
+        y1 = MAX2(y1, rect.y1);
         x2 = MIN3(x2, rect.x2, zsbuf_surf->desc.Width);
         y2 = MIN3(y2, rect.y2, zsbuf_surf->desc.Height);
+        if (x1 >= x2 || y1 >= y2) continue;
 
         zsbuf = NineSurface9_GetSurface(zsbuf_surf, 0);
         assert(zsbuf);
