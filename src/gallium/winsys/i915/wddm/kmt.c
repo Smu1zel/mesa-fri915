@@ -346,6 +346,7 @@ __declspec(dllexport) int __cdecl fri915_open(struct i915_transport *io)
    io->device = d;
    io->pci_id = info.DeviceId;
    io->aperture_mb = info.ApertureSize >> 20;
+   io->tiles = (info.Features & IGFX_FEATURE_TILES) != 0;
    io->alloc = alloc;
    io->release = release;
    io->lock = lock;

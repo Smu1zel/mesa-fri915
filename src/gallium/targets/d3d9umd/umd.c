@@ -254,7 +254,8 @@ static struct pipe_screen *open_screen(const struct adapter *a, struct i915_tran
       return NULL;
    }
    struct pipe_screen *screen = i915_screen_create(ws);
-   if (!screen) ws->destroy(ws);
+   if (screen) i915_screen(screen)->exact_binds = true;
+   else ws->destroy(ws);
    return screen;
 }
 
@@ -722,30 +723,45 @@ static HRESULT wrap_texture(struct device *d, const struct resource *r, struct N
    return hr;
 }
 
-static HRESULT create_texture(struct device *d, struct resource *r, unsigned index,
-                              const D3DDDIARG_CREATERESOURCE *arg)
+/* Windows and the CPU can't read the pixels of a tiled one */
+static bool unfenced(struct NineUnknown *n)
+{
+   return n && i915_texture(NineResource9(n)->resource)->unfenced;
+}
+
+/* Linear, and with an exact description, because Windows may present or share it */
+static HRESULT create_linear(struct device *d, const struct resource *r, unsigned index,
+                             const D3DDDIARG_CREATERESOURCE *arg, struct NineUnknown **out)
 {
    const D3DDDI_SURFACEINFO *s = &r->info[index * r->mips];
-   if (!d->rt || r->mips > 1 || r->flags.AutogenMipmap || !(r->flags.RenderTarget || r->attached)) {
-      if (r->attached && d->rt) return E_NOTIMPL;
-      return NineTexture9_new(d->nine, s->Width, s->Height, r->flags.AutogenMipmap ? 0 : r->mips,
-                              nine_usage(r), r->format, D3DPOOL_DEFAULT,
-                              (struct NineTexture9 **)&r->nine[index], NULL);
-   }
-   /* Windows may present or share this one, so its description must be exact. */
    const unsigned bpp = util_format_get_blocksizebits(r->pf);
    const struct umd_surface desc = {
       .resource = r->attached ? r->runtime : NULL,
       .width = s->Width, .height = s->Height, .pitch = IgfxPitch(s->Width * bpp / 8),
       .bytes = IgfxPitch(s->Width * bpp / 8) * align(s->Height, 8),
       .bpp = bpp, .format = r->format, .primary = r->flags.Primary,
-      .source = arg->VidPnSourceId, .refresh = {arg->RefreshRate.Numerator, arg->RefreshRate.Denominator},
+      .source = arg ? arg->VidPnSourceId : 0,
+      .refresh = {arg ? arg->RefreshRate.Numerator : 0, arg ? arg->RefreshRate.Denominator : 0},
    };
    const D3DKMT_HANDLE handle = umd_runtime_create(d->rt, &desc);
    if (!handle) return D3DERR_OUTOFVIDEOMEMORY;
    struct pipe_resource *res = import(d, r, handle, s->Width, s->Height, desc.pitch);
    if (!res) umd_runtime_release(d->rt, handle);
-   return wrap_texture(d, r, &r->nine[index], res);
+   return wrap_texture(d, r, out, res);
+}
+
+static HRESULT create_texture(struct device *d, struct resource *r, unsigned index,
+                              const D3DDDIARG_CREATERESOURCE *arg)
+{
+   const D3DDDI_SURFACEINFO *s = &r->info[index * r->mips];
+   if (!d->rt || r->mips > 1 || r->flags.AutogenMipmap || !(r->flags.RenderTarget || r->attached) ||
+       (r->flags.Texture && !r->attached && r->nr_info == 1)) {
+      if (r->attached && d->rt) return E_NOTIMPL;
+      return NineTexture9_new(d->nine, s->Width, s->Height, r->flags.AutogenMipmap ? 0 : r->mips,
+                              nine_usage(r), r->format, D3DPOOL_DEFAULT,
+                              (struct NineTexture9 **)&r->nine[index], NULL);
+   }
+   return create_linear(d, r, index, arg, &r->nine[index]);
 }
 
 /* Gen 3 shows a flipped surface at the next vertical blank, and with one back buffer
@@ -756,19 +772,12 @@ static HRESULT create_texture(struct device *d, struct resource *r, unsigned ind
 static void hide_buffer(struct device *d, struct resource *r)
 {
    const D3DDDI_SURFACEINFO *s = &r->info[0];
-   const unsigned bpp = util_format_get_blocksizebits(r->pf);
-   const struct umd_surface desc = {
-      .width = s->Width, .height = s->Height, .pitch = IgfxPitch(s->Width * bpp / 8),
-      .bytes = IgfxPitch(s->Width * bpp / 8) * align(s->Height, 8), .bpp = bpp, .format = r->format,
-   };
    struct NineUnknown *twin = NULL;
    r->looked = true;
    if (r->locks[0].transfer || r->locks[0].copy) return;
-   const D3DKMT_HANDLE handle = umd_runtime_create(d->rt, &desc);
-   if (!handle) return;
-   struct pipe_resource *res = import(d, r, handle, s->Width, s->Height, desc.pitch);
-   if (!res) umd_runtime_release(d->rt, handle);
-   if (FAILED(failed("Hidden buffer", wrap_texture(d, r, &twin, res)))) {
+   if (FAILED(failed("Hidden buffer", NineTexture9_new(d->nine, s->Width, s->Height, 1, nine_usage(r),
+                                                       r->format, D3DPOOL_DEFAULT,
+                                                       (struct NineTexture9 **)&twin, NULL)))) {
       if (twin) NineUnknown_Release(twin);
       return;
    }
@@ -1861,6 +1870,8 @@ static HRESULT APIENTRY present(HANDLE h, const D3DDDIARG_PRESENT *arg)
    struct resource *src = arg->hSrcResource;
    TRACE("Present %p.%u -> %p.%u flags %x interval %d", src, arg->SrcSubResourceIndex,
          arg->hDstResource, arg->DstSubResourceIndex, arg->Flags.Value, arg->FlipInterval);
+   if (src && !src->shown && d->rt && video(src) && src->nr_info == 1 && unfenced(src->nine[0]))
+      failed("Linear copy", create_linear(d, src, 0, NULL, &src->shown));
    if (src && src->shown) {
       struct pipe_box box;
       u_box_2d(0, 0, src->info[0].Width, src->info[0].Height, &box);

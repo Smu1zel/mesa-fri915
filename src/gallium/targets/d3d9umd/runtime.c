@@ -365,7 +365,8 @@ umd_runtime_open(HANDLE device, const D3DDDI_DEVICECALLBACKS *cb,
       }
    *io = (struct i915_transport){
       .version = I915_TRANSPORT_VERSION, .device = r, .pci_id = info->DeviceId,
-      .aperture_mb = info->ApertureSize >> 20, .alloc = alloc, .release = release,
+      .aperture_mb = info->ApertureSize >> 20,
+      .tiles = (info->Features & IGFX_FEATURE_TILES) != 0, .alloc = alloc, .release = release,
       .lock = lock, .unlock = unlock, .idle = idle, .submit = submit, .wait = wait,
       .close = close_device,
    };

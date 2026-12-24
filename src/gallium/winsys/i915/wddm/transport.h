@@ -4,7 +4,7 @@
 
 // Plain C boundary between MinGW Gallium and the SDK-built D3DKMT bridge.
 // No cross-runtime allocation ownership. Every callback is thread safe.
-#define I915_TRANSPORT_VERSION 6u
+#define I915_TRANSPORT_VERSION 7u
 
 enum { I915_MAX_WORDS = 8192, I915_MAX_RELOCS = 512, I915_MAX_BUFFERS = 256 };
 enum { I915_LOCK_READ, I915_LOCK_WRITE };
@@ -30,6 +30,7 @@ struct i915_transport {
    unsigned version; // Set by the caller, checked by the bridge
    void *device;
    unsigned pci_id, aperture_mb;
+   unsigned tiles; // Streams may name tiled surfaces
    uint32_t luid[2];
    // Stride describes the rows of a surface. Presentation relies on it.
    unsigned (*alloc)(void *, unsigned bytes, unsigned stride);

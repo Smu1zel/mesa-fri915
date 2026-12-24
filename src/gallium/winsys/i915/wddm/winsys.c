@@ -79,10 +79,20 @@ create(struct i915_winsys *ws, unsigned size, enum i915_winsys_buffer_type type)
 }
 
 static struct i915_winsys_buffer *
-linear(struct i915_winsys *ws, unsigned *stride, unsigned height,
-       enum i915_winsys_buffer_tile *tile, enum i915_winsys_buffer_type type)
+surface(struct i915_winsys *ws, unsigned *stride, unsigned height,
+        enum i915_winsys_buffer_tile *tile, enum i915_winsys_buffer_type type)
 {
    if (!*stride || *stride > UINT32_MAX - 63 || !height) return NULL;
+   if (*tile != I915_TILE_NONE && ws->unfenced_tiles && *stride <= 8192 && height <= 8192) {
+      // A page is 512 bytes by 8 rows, or 128 bytes by 32 rows on the G33 class. The 3D
+      // engine hangs if the pitch is not a power of two.
+      const unsigned width = *tile == I915_TILE_Y ? 128 : 512;
+      unsigned pitch = width;
+      while (pitch < *stride) pitch *= 2;
+      *stride = pitch;
+      height = (height + 4096 / width - 1) & ~(4096 / width - 1);
+      return new_buffer(wddm(ws), height * *stride, *stride, false);
+   }
    *tile = I915_TILE_NONE;
    *stride = (*stride + 63) & ~63u;
    // Rows 2048 bytes apart fight for the same cache lines, see IgfxPitch.
@@ -192,7 +202,7 @@ static int reloc(struct i915_winsys_batchbuffer *bb, struct i915_winsys_buffer *
       b->bytes += bo->size;
    }
    b->written[slot] |= write;
-   // Everything is linear, so a fenced relocation needs nothing more.
+   // Nothing has a fence, so a fenced relocation needs nothing more.
    b->relocs[bb->relocs++] = (struct i915_reloc){(bb->ptr - bb->map) / 4, slot, off, write};
    memset(bb->ptr, 0, 4);
    bb->ptr += 4;
@@ -333,9 +343,9 @@ struct i915_winsys *i915_wddm_create(const struct i915_transport *io)
    i915_wddm_open_shaders();
    w->io = *io;
    w->base = (struct i915_winsys){
-      .require_draw_flush = true, .append_vertices = true,
+      .require_draw_flush = true, .append_vertices = true, .unfenced_tiles = io->tiles != 0,
       .pci_id = io->pci_id, .aperture_size = aperture, .get_fd = fd, .destroy = destroy,
-      .buffer_create = create, .buffer_create_tiled = linear, .buffer_map = map,
+      .buffer_create = create, .buffer_create_tiled = surface, .buffer_map = map,
       .buffer_unmap = unmap, .buffer_write = write_bo, .buffer_destroy = release,
       .buffer_is_busy = busy, .buffer_from_handle = import_bo, .buffer_get_handle = export_bo,
       .batchbuffer_create = new_batch, .batchbuffer_destroy = destroy_batch,
