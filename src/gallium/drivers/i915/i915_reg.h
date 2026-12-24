@@ -497,7 +497,7 @@
                          */
 #define REG_TYPE_U    6 /* unpreserved temporaries */
 #define REG_TYPE_MASK 0x7
-#define REG_NR_MASK   0xf
+#define REG_NR_MASK   0x1f /* 32 constants */
 
 /* REG_TYPE_T:
  */

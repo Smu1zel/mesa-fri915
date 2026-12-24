@@ -541,6 +541,14 @@ static const struct nir_to_tgsi_options ntt_options = {
    .lower_fabs = true,
 };
 
+/* Each phase of computing coordinates and then sampling with them counts
+ * against I915_MAX_TEX_INDIRECT. This needs fewer phases and more temporaries.
+ */
+static const struct nir_to_tgsi_options ntt_group_tex_options = {
+   .lower_fabs = true,
+   .group_tex = true,
+};
+
 static char *
 i915_check_control_flow(nir_shader *s)
 {
@@ -575,6 +583,7 @@ i915_create_fs_state(struct pipe_context *pipe,
 
    ifs->draw_data = draw_create_fragment_shader(i915->draw, templ);
 
+   nir_shader *retry = NULL;
    if (templ->type == PIPE_SHADER_IR_NIR) {
       nir_shader *s = templ->ir.nir;
       ifs->internal = s->info.internal;
@@ -594,6 +603,7 @@ i915_create_fs_state(struct pipe_context *pipe,
          }
       }
 
+      retry = nir_shader_clone(NULL, s);
       ifs->state.tokens = nir_to_tgsi_options(s, pipe->screen, &ntt_options);
    } else {
       assert(templ->type == PIPE_SHADER_IR_TGSI);
@@ -608,6 +618,22 @@ i915_create_fs_state(struct pipe_context *pipe,
 
    /* The shader's compiled to i915 instructions here */
    i915_translate_fragment_program(i915, ifs);
+   if (ifs->error && retry && ifs->info.num_instructions > 1) {
+      ralloc_free(ifs->error);
+      ifs->error = NULL;
+      FREE(ifs->program);
+      ifs->program = NULL;
+      FREE((struct tgsi_token *)ifs->state.tokens);
+      ifs->state.tokens =
+         nir_to_tgsi_options(retry, pipe->screen, &ntt_group_tex_options);
+      retry = NULL;
+      tgsi_scan_shader(ifs->state.tokens, &ifs->info);
+      i915_translate_fragment_program(i915, ifs);
+      if (ifs->error && !ifs->internal)
+         mesa_loge("i915: drawing red, pixel shader does not fit: %s",
+                   ifs->error);
+   }
+   ralloc_free(retry);
    if (ifs->error && templ->report_compile_error) {
       ((struct pipe_shader_state *)templ)->error_message = strdup(ifs->error);
       i915_delete_fs_state(NULL, ifs);
@@ -767,6 +793,8 @@ i915_set_constant_buffer(struct pipe_context *pipe,
       pipe_resource_reference(&i915->constants[shader], buf);
    }
    i915->current.num_user_constants[shader] = new_num;
+   i915->constants_offset[shader] =
+      cb && !cb->user_buffer ? cb->buffer_offset : 0;
 
    if (diff)
       i915->dirty |= shader == PIPE_SHADER_VERTEX ? I915_NEW_VS_CONSTANTS
@@ -867,8 +895,15 @@ i915_set_framebuffer_state(struct pipe_context *pipe,
 {
    struct i915_context *i915 = i915_context(pipe);
 
+   /* The WDDM kernel checks every bound buffer against the drawing rectangle.
+    * There is no packet to unbind one, so start a new batch instead. */
+   if (i915->iws->require_draw_flush &&
+       ((i915->framebuffer.cbufs[0] && !(fb->nr_cbufs && fb->cbufs[0])) ||
+        (i915->framebuffer.zsbuf && !fb->zsbuf)))
+      pipe->flush(pipe, NULL, 0);
+
    util_copy_framebuffer_state(&i915->framebuffer, fb);
-   if (fb->nr_cbufs) {
+   if (fb->nr_cbufs && fb->cbufs[0]) {
       struct i915_surface *surf = i915_surface(i915->framebuffer.cbufs[0]);
       if (i915->current.fixup_swizzle != surf->oc_swizzle) {
          i915->current.fixup_swizzle = surf->oc_swizzle;
@@ -896,6 +931,21 @@ i915_set_clip_state(struct pipe_context *pipe,
    i915->dirty |= I915_NEW_CLIP;
 }
 
+/* The hardware samples pixels at x.5. Vertices move when the API puts the
+ * centers at whole numbers, as Direct3D 9 does. */
+static void
+i915_update_draw_viewport(struct i915_context *i915)
+{
+   struct pipe_viewport_state viewport = i915->viewport;
+
+   if (i915->rasterizer && !i915->rasterizer->templ.half_pixel_center) {
+      viewport.translate[0] += 0.5f;
+      viewport.translate[1] += 0.5f;
+   }
+
+   draw_set_viewport_states(i915->draw, 0, 1, &viewport);
+}
+
 /* Called when gallium frontends notice changes to the viewport
  * matrix:
  */
@@ -908,9 +958,7 @@ i915_set_viewport_states(struct pipe_context *pipe, unsigned start_slot,
 
    i915->viewport = *viewport; /* struct copy */
 
-   /* pass the viewport info to the draw module */
-   draw_set_viewport_states(i915->draw, start_slot, num_viewports,
-                            &i915->viewport);
+   i915_update_draw_viewport(i915);
 
    i915->dirty |= I915_NEW_VIEWPORT;
 }
@@ -991,12 +1039,17 @@ i915_bind_rasterizer_state(struct pipe_context *pipe, void *raster)
    if (i915->rasterizer == raster)
       return;
 
+   const bool centers = i915->rasterizer && !i915->rasterizer->templ.half_pixel_center;
+
    i915->rasterizer = (struct i915_rasterizer_state *)raster;
 
    /* pass-through to draw module */
    draw_set_rasterizer_state(
       i915->draw, (i915->rasterizer ? &(i915->rasterizer->templ) : NULL),
       raster);
+
+   if (centers != (i915->rasterizer && !i915->rasterizer->templ.half_pixel_center))
+      i915_update_draw_viewport(i915);
 
    i915->dirty |= I915_NEW_RASTERIZER;
 }

@@ -3450,6 +3450,11 @@ for sz, mulz in itertools.product([16, 32, 64], [False, True]):
     option = 'options->fuse_ffma{}'.format(sz)
 
     late_optimizations.extend([
+        # When both operands are fmuls, fuse the one without other users. A
+        # shared product then stays a single instruction.
+        ((fadd, (('fmulz' if mulz else 'fmul') + '(is_used_once)', a, b), c),
+         (ffma, a, b, c), option),
+
         ((fadd, (fmul, a, b), c), (ffma, a, b, c), option),
 
         ((fadd, ('fneg(is_only_used_by_fadd)', (fmul, a, b)), c),

@@ -63,7 +63,62 @@ i915_get_utemp(struct i915_fp_compile *p)
    }
 
    p->utemp_flag |= 1 << (bit - 1);
+   p->utemp_const[bit - 1] = 0;
    return UREG(REG_TYPE_U, (bit - 1));
+}
+
+static uint32_t
+use_utemp(struct i915_fp_compile *p, int nr, uint32_t src)
+{
+   /* Keep the swizzle and negation of the constant source. */
+   p->utemp_flag |= 1 << nr;
+   return (UREG(REG_TYPE_U, nr) & UREG_TYPE_NR_MASK) |
+          (src & ~UREG_TYPE_NR_MASK);
+}
+
+/** Find a U register that still holds this constant, or return -1. */
+static int
+find_const_utemp(struct i915_fp_compile *p, uint32_t src)
+{
+   for (int i = 0; i < ARRAY_SIZE(p->utemp_const); i++) {
+      if (p->utemp_const[i] == GET_UREG_NR(src) + 1 &&
+          p->utemp_phase[i] == p->nr_tex_indirect)
+         return i;
+   }
+   return -1;
+}
+
+/** Copy a whole constant to a U register that later instructions can reuse. */
+static uint32_t
+copy_const_to_utemp(struct i915_fp_compile *p, uint32_t src)
+{
+   /* i915_get_utemp() takes the lowest register, so start from the top.
+    * Replace the least used constant if every free register holds one.
+    */
+   int best = -1;
+   uint32_t best_reads = ~0u;
+   for (int i = ARRAY_SIZE(p->utemp_const) - 1; i >= 0; i--) {
+      if (p->utemp_flag & (1 << i))
+         continue;
+      const bool valid =
+         p->utemp_const[i] && p->utemp_phase[i] == p->nr_tex_indirect;
+      const uint32_t reads =
+         valid ? p->const_reads[p->utemp_const[i] - 1] : 0;
+      if (reads < best_reads) {
+         best = i;
+         best_reads = reads;
+      }
+   }
+   if (best < 0) {
+      i915_program_error(p, "copy_const_to_utemp: out of temporaries");
+      return src;
+   }
+
+   i915_emit_arith(p, A0_MOV, UREG(REG_TYPE_U, best), A0_DEST_CHANNEL_ALL, 0,
+                   UREG(REG_TYPE_CONST, GET_UREG_NR(src)), 0, 0);
+   p->utemp_const[best] = GET_UREG_NR(src) + 1;
+   p->utemp_phase[best] = p->nr_tex_indirect;
+   return use_utemp(p, best, src);
 }
 
 void
@@ -91,7 +146,7 @@ i915_emit_decl(struct i915_fp_compile *p, uint32_t type, uint32_t nr,
    } else
       return reg;
 
-   if (p->decl < p->declarations + I915_PROGRAM_SIZE) {
+   if (p->decl + 3 <= p->declarations + I915_PROGRAM_SIZE) {
       *(p->decl++) = (D0_DCL | D0_DEST(reg) | d0_flags);
       *(p->decl++) = D1_MBZ;
       *(p->decl++) = D2_MBZ;
@@ -121,27 +176,42 @@ i915_emit_arith(struct i915_fp_compile *p, uint32_t op, uint32_t dest,
    if (GET_UREG_TYPE(src2) == REG_TYPE_CONST)
       c[nr_const++] = 2;
 
-   /* Recursively call this function to MOV additional const values
-    * into temporary registers.  Use utemp registers for this -
-    * currently shouldn't be possible to run out, but keep an eye on
-    * this.
+   /* The hardware reads one constant register per instruction. MOV the others
+    * into utemp registers, and keep them there: they stay valid until the
+    * texture phase ends or the register is needed for something else.
     */
    if (nr_const > 1) {
       uint32_t s[3], first, i, old_utemp_flag;
+      uint32_t first_reads = ~0u;
 
       s[0] = src0;
       s[1] = src1;
       s[2] = src2;
       old_utemp_flag = p->utemp_flag;
 
-      first = GET_UREG_NR(s[c[0]]);
-      for (i = 1; i < nr_const; i++) {
-         if (GET_UREG_NR(s[c[i]]) != first) {
-            uint32_t tmp = i915_get_utemp(p);
+      /* Read the constant that was needed least so far directly, since the
+       * others are more likely to be needed again.
+       */
+      first = ~0u;
+      for (i = 0; i < nr_const; i++) {
+         const uint32_t nr = GET_UREG_NR(s[c[i]]);
+         const int held = find_const_utemp(p, s[c[i]]);
 
-            i915_emit_arith(p, A0_MOV, tmp, A0_DEST_CHANNEL_ALL, 0, s[c[i]], 0,
-                            0);
-            s[c[i]] = tmp;
+         if (held >= 0) {
+            s[c[i]] = use_utemp(p, held, s[c[i]]);
+         } else if (p->const_reads[nr] < first_reads) {
+            first = nr;
+            first_reads = p->const_reads[nr];
+         }
+         p->const_reads[nr]++;
+      }
+      for (i = 0; i < nr_const; i++) {
+         if (GET_UREG_TYPE(s[c[i]]) == REG_TYPE_CONST &&
+             GET_UREG_NR(s[c[i]]) != first) {
+            /* Two sources can name the same constant. */
+            const int held = find_const_utemp(p, s[c[i]]);
+            s[c[i]] = held >= 0 ? use_utemp(p, held, s[c[i]])
+                                : copy_const_to_utemp(p, s[c[i]]);
          }
       }
 
@@ -151,10 +221,12 @@ i915_emit_arith(struct i915_fp_compile *p, uint32_t op, uint32_t dest,
       p->utemp_flag = old_utemp_flag; /* restore */
    }
 
-   if (p->csr < p->program + I915_PROGRAM_SIZE) {
+   if (p->csr + 3 <= p->program + I915_PROGRAM_SIZE) {
       *(p->csr++) = (op | A0_DEST(dest) | mask | saturate | A0_SRC0(src0));
       *(p->csr++) = (A1_SRC0(src0) | A1_SRC1(src1));
       *(p->csr++) = (A2_SRC1(src1) | A2_SRC2(src2));
+   } else {
+      i915_program_error(p, "Program too long");
    }
 
    if (GET_UREG_TYPE(dest) == REG_TYPE_R)
@@ -233,11 +305,13 @@ i915_emit_texld(struct i915_fp_compile *p, uint32_t dest, uint32_t destmask,
           p->register_phases[GET_UREG_NR(coord)] == p->nr_tex_indirect)
          p->nr_tex_indirect++;
 
-      if (p->csr < p->program + I915_PROGRAM_SIZE) {
+      if (p->csr + 3 <= p->program + I915_PROGRAM_SIZE) {
          *(p->csr++) = (opcode | T0_DEST(dest) | T0_SAMPLER(sampler));
 
          *(p->csr++) = T1_ADDRESS_REG(coord);
          *(p->csr++) = T2_MBZ;
+      } else {
+         i915_program_error(p, "Program too long");
       }
 
       if (GET_UREG_TYPE(dest) == REG_TYPE_R)

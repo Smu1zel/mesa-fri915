@@ -79,6 +79,9 @@ struct i915_texture {
    /* The data is held here:
     */
    struct i915_winsys_buffer *buffer;
+
+   /* Windows lets only the creator of a shared surface map it. */
+   bool map_refused;
 };
 
 unsigned i915_texture_offset(const struct i915_texture *tex, unsigned level,

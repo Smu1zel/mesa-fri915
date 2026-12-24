@@ -329,14 +329,15 @@ emit_constants(struct i915_context *i915)
       uint32_t i;
 
       OUT_BATCH(_3DSTATE_PIXEL_SHADER_CONSTANTS | (nr * 4));
-      OUT_BATCH((1 << nr) - 1);
+      OUT_BATCH(nr == 32 ? ~0u : (1u << nr) - 1);
 
       for (i = 0; i < nr; i++) {
          const uint32_t *c;
          if (i915->fs->constant_flags[i] == I915_CONSTFLAG_USER) {
             /* grab user-defined constant */
-            c = (uint32_t *)i915_buffer(i915->constants[PIPE_SHADER_FRAGMENT])
-                   ->data;
+            c = (uint32_t *)(i915_buffer(i915->constants[PIPE_SHADER_FRAGMENT])
+                                ->data +
+                             i915->constants_offset[PIPE_SHADER_FRAGMENT]);
             c += 4 * i;
          } else {
             /* emit program constant */

@@ -39,6 +39,7 @@ translate_format(enum pipe_format format)
    case PIPE_FORMAT_B8G8R8A8_UNORM:
    case PIPE_FORMAT_B8G8R8A8_SRGB:
    case PIPE_FORMAT_B8G8R8X8_UNORM:
+   case PIPE_FORMAT_B8G8R8X8_SRGB:
    case PIPE_FORMAT_R8G8B8A8_UNORM:
    case PIPE_FORMAT_R8G8B8X8_UNORM:
       return COLOR_BUF_ARGB8888;
@@ -163,6 +164,9 @@ update_dst_buf_vars(struct i915_context *i915)
       cformat = cbuf_surface->format;
    else
       cformat = PIPE_FORMAT_B8G8R8A8_UNORM; /* arbitrary */
+   /* Blend in linear space, store with gamma */
+   const uint32_t gamma =
+      util_format_is_srgb(cformat) ? LINEAR_GAMMA_BLEND_32BPP : 0;
    cformat = translate_format(cformat);
 
    if (depth_surface) {
@@ -179,7 +183,7 @@ update_dst_buf_vars(struct i915_context *i915)
 
    dst_buf_vars = DSTORG_HORT_BIAS(0x8) | /* .5 */
                   DSTORG_VERT_BIAS(0x8) | /* .5 */
-                  LOD_PRECLAMP_OGL | TEX_DEFAULT_COLOR_OGL | cformat | zformat |
+                  LOD_PRECLAMP_OGL | TEX_DEFAULT_COLOR_OGL | cformat | zformat | gamma |
                   early_z;
 
    if (i915->current.dst_buf_vars != dst_buf_vars) {

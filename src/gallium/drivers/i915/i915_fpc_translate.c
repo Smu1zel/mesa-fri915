@@ -1014,6 +1014,7 @@ i915_fini_compile(struct i915_context *i915, struct i915_fp_compile *p)
       i915_program_error(p, "Empty fragment shader");
 
    if (strlen(p->error) != 0) {
+
       i915_use_passthrough_shader(ifs);
    } else {
       /* patch in the program length */

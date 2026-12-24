@@ -37,7 +37,11 @@
 
 struct nir_shader;
 
-#define I915_PROGRAM_SIZE 192
+/* Three words for each instruction, plus the header in the declarations. Leave
+ * room past the limits so that exceeding them is counted and reported.
+ */
+#define I915_PROGRAM_SIZE                                                      \
+   (1 + 3 * 2 * (I915_MAX_ALU_INSN + I915_MAX_TEX_INSN))
 
 /**
  * Program translation state
@@ -66,6 +70,12 @@ struct i915_fp_compile {
 
    uint32_t temp_flag;  /**< Tracks temporary regs which are in use */
    uint32_t utemp_flag; /**< Tracks TYPE_U temporary regs which are in use */
+
+   /** Constant each U register holds a copy of, plus one, and its phase */
+   uint32_t utemp_const[3];
+   uint32_t utemp_phase[3];
+   /** How often instructions have read each constant so far */
+   uint32_t const_reads[I915_MAX_CONSTANT];
 
    uint32_t register_phases[I915_MAX_TEMPORARY];
    uint32_t nr_tex_indirect;

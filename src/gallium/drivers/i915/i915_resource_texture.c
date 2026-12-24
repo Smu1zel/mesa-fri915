@@ -786,6 +786,35 @@ i915_resource_get_handle(struct pipe_screen *screen,
    return iws->buffer_get_handle(iws, tex->buffer, whandle, tex->stride);
 }
 
+/* Mapping goes through a private copy when the buffer itself can't be mapped. */
+static void *
+map_copy(struct pipe_context *pipe, struct pipe_resource *resource,
+         struct i915_transfer *transfer)
+{
+   struct i915_winsys *iws = i915_screen(pipe->screen)->iws;
+   const struct pipe_box *box = &transfer->b.box;
+   struct pipe_resource templ = *resource;
+   void *map;
+
+   if (resource->target != PIPE_TEXTURE_2D || resource->last_level)
+      return NULL;
+   templ.next = NULL;
+   templ.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET;
+   transfer->staging_texture = i915_texture_create(pipe->screen, &templ, true);
+   if (!transfer->staging_texture)
+      return NULL;
+   if (!(transfer->b.usage & PIPE_MAP_DISCARD_RANGE))
+      pipe->resource_copy_region(pipe, transfer->staging_texture, 0, box->x,
+                                 box->y, 0, resource, 0, box);
+   pipe->flush(pipe, NULL, 0);
+   transfer->b.stride = i915_texture(transfer->staging_texture)->stride;
+   map = iws->buffer_map(iws, i915_texture(transfer->staging_texture)->buffer,
+                         (transfer->b.usage & PIPE_MAP_WRITE) != 0);
+   if (!map)
+      pipe_resource_reference(&transfer->staging_texture, NULL);
+   return map;
+}
+
 void *
 i915_texture_transfer_map(struct pipe_context *pipe,
                           struct pipe_resource *resource, unsigned level,
@@ -850,8 +879,14 @@ i915_texture_transfer_map(struct pipe_context *pipe,
 
    offset = i915_texture_offset(tex, transfer->b.level, box->z);
 
-   map = iws->buffer_map(iws, tex->buffer,
+   map = tex->map_refused ? NULL :
+         iws->buffer_map(iws, tex->buffer,
                          (transfer->b.usage & PIPE_MAP_WRITE) ? true : false);
+   if (!map) {
+      map = map_copy(pipe, resource, transfer);
+      tex->map_refused = map != NULL;
+      offset = 0;
+   }
    if (!map) {
       pipe_resource_reference(&transfer->staging_texture, NULL);
       slab_free_st(&i915->texture_transfer_pool, transfer);
@@ -881,16 +916,14 @@ i915_texture_transfer_unmap(struct pipe_context *pipe,
    iws->buffer_unmap(iws, tex->buffer);
 
    if ((itransfer->staging_texture) && (transfer->usage & PIPE_MAP_WRITE)) {
-      struct pipe_box sbox;
-
-      u_box_origin_2d(itransfer->b.box.width, itransfer->b.box.height, &sbox);
       pipe->resource_copy_region(pipe, itransfer->b.resource,
                                  itransfer->b.level, itransfer->b.box.x,
                                  itransfer->b.box.y, itransfer->b.box.z,
-                                 itransfer->staging_texture, 0, &sbox);
+                                 itransfer->staging_texture, 0,
+                                 &itransfer->b.box);
       pipe->flush(pipe, NULL, 0);
-      pipe_resource_reference(&itransfer->staging_texture, NULL);
    }
+   pipe_resource_reference(&itransfer->staging_texture, NULL);
 
    slab_free_st(&i915->texture_transfer_pool, itransfer);
 }

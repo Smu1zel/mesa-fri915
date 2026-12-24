@@ -329,6 +329,7 @@ i915_init_screen_caps(struct i915_screen *is)
    caps->vs_instanceid = true;
    caps->vertex_color_clamped = true;
    caps->user_vertex_buffers = true;
+   caps->clip_halfz = true; /* draw module */
    caps->mixed_color_depth_bits = true;
    caps->tgsi_texcoord = true;
 
@@ -416,7 +417,8 @@ i915_is_format_supported(struct pipe_screen *screen, enum pipe_format format,
 {
    static const enum pipe_format tex_supported[] = {
       PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_B8G8R8A8_SRGB,
-      PIPE_FORMAT_B8G8R8X8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM,
+      PIPE_FORMAT_B8G8R8X8_UNORM, PIPE_FORMAT_B8G8R8X8_SRGB,
+      PIPE_FORMAT_R8G8B8A8_UNORM,
       PIPE_FORMAT_R8G8B8X8_UNORM, PIPE_FORMAT_B4G4R4A4_UNORM,
       PIPE_FORMAT_B5G6R5_UNORM, PIPE_FORMAT_B5G5R5A1_UNORM,
       PIPE_FORMAT_B10G10R10A2_UNORM, PIPE_FORMAT_L8_UNORM, PIPE_FORMAT_A8_UNORM,
@@ -428,10 +430,14 @@ i915_is_format_supported(struct pipe_screen *screen, enum pipe_format format,
       PIPE_FORMAT_DXT1_SRGBA, PIPE_FORMAT_DXT3_RGBA, PIPE_FORMAT_DXT3_SRGBA,
       PIPE_FORMAT_DXT5_RGBA, PIPE_FORMAT_DXT5_SRGBA, PIPE_FORMAT_Z24X8_UNORM,
       PIPE_FORMAT_FXT1_RGB, PIPE_FORMAT_FXT1_RGBA,
-      PIPE_FORMAT_Z24_UNORM_S8_UINT, PIPE_FORMAT_NONE /* list terminator */
+      PIPE_FORMAT_Z24_UNORM_S8_UINT, PIPE_FORMAT_R8G8_SNORM,
+      PIPE_FORMAT_R8G8B8A8_SNORM, PIPE_FORMAT_R16G16_SNORM,
+      PIPE_FORMAT_R16G16_UNORM, PIPE_FORMAT_L16_UNORM,
+      PIPE_FORMAT_NONE /* list terminator */
    };
    static const enum pipe_format render_supported[] = {
       PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_B8G8R8X8_UNORM,
+      PIPE_FORMAT_B8G8R8A8_SRGB,  PIPE_FORMAT_B8G8R8X8_SRGB,
       PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8X8_UNORM,
       PIPE_FORMAT_B5G6R5_UNORM,   PIPE_FORMAT_B5G5R5A1_UNORM,
       PIPE_FORMAT_B4G4R4A4_UNORM, PIPE_FORMAT_B10G10R10A2_UNORM,
