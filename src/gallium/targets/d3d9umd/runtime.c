@@ -41,7 +41,7 @@ struct umd_runtime {
    unsigned reports;
 };
 
-bool umd_trace, umd_stats;
+bool umd_trace, umd_shaders, umd_stats;
 
 static struct { unsigned calls; int64_t time, longest; } steps[UMD_STEPS];
 static unsigned words_sent;

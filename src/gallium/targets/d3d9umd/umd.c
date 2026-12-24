@@ -1570,7 +1570,7 @@ static HRESULT APIENTRY delete_object(HANDLE h, HANDLE object)
 static void trace_code(const char *what, const void *shader, const UINT *code, UINT bytes)
 {
    char line[16 * 9 + 1];
-   if (!umd_trace) return;
+   if (!umd_trace && !umd_shaders) return;
    for (UINT i = 0; i < bytes / 4; i += 16) {
       for (UINT k = 0; k < 16 && i + k < bytes / 4; k++) sprintf(line + k * 9, " %08x", code[i + k]);
       umd_log("%s %p:%s", what, shader, line);
@@ -2101,8 +2101,9 @@ HRESULT APIENTRY OpenAdapter(D3DDDIARG_OPENADAPTER *arg);
 
 HRESULT APIENTRY OpenAdapter(D3DDDIARG_OPENADAPTER *arg)
 {
-   char text[16];
-   umd_trace = GetEnvironmentVariableA("FRI915_UMD_TRACE", text, sizeof(text)) != 0;
+   char text[16] = "";
+   umd_shaders = GetEnvironmentVariableA("FRI915_UMD_TRACE", text, sizeof(text)) && !strcmp(text, "shaders");
+   umd_trace = text[0] && !umd_shaders;
    umd_stats = GetEnvironmentVariableA("FRI915_UMD_STATS", text, sizeof(text)) != 0;
    TRACE("OpenAdapter interface %u version %x", arg->Interface, arg->Version);
    struct adapter *a = calloc(1, sizeof(*a));

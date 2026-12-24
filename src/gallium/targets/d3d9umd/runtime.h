@@ -36,9 +36,9 @@ unsigned umd_runtime_sequence(struct umd_runtime *);
 bool umd_runtime_passed(struct umd_runtime *, unsigned sequence);
 
 /* Failures go to the debugger. FRI915_UMD_LOG names a file for them instead,
- * and FRI915_UMD_TRACE adds every call. */
+ * and FRI915_UMD_TRACE adds every call, or only the shaders if it is "shaders". */
 void umd_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
-extern bool umd_trace;
+extern bool umd_trace, umd_shaders;
 
 /* Where the time goes, reported once per second when FRI915_UMD_STATS is set */
 enum umd_step { UMD_DRAW, UMD_UPLOAD, UMD_LOCK, UMD_SUBMIT, UMD_ALLOC, UMD_COPY, UMD_PRESENT, UMD_STEPS };
