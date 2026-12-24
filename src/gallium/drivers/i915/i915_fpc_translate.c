@@ -916,6 +916,55 @@ i915_translate_token(struct i915_fp_compile *p,
    }
 }
 
+/** Registers which an instruction reads. */
+static uint32_t
+i915_temps_read(const struct i915_full_instruction *inst)
+{
+   uint32_t mask = 0;
+   for (int i = 0; i < inst->Instruction.NumSrcRegs; i++) {
+      if (inst->Src[i].Register.File == TGSI_FILE_TEMPORARY &&
+          inst->Src[i].Register.Index < I915_MAX_TEMPORARY)
+         mask |= 1u << inst->Src[i].Register.Index;
+   }
+   return mask;
+}
+
+/**
+ * Find the registers whose contents matter around each instruction. There is no
+ * control flow, so one walk from the end is enough. The others are free for
+ * i915_get_temp().
+ */
+static uint32_t *
+i915_find_live_temps(const struct i915_token_list *tokens)
+{
+   uint32_t *used = CALLOC(tokens->NumTokens, sizeof(*used));
+   uint32_t live = 0;
+   if (!used)
+      return NULL;
+
+   for (int i = tokens->NumTokens - 1; i >= 0; i--) {
+      if (tokens->Tokens[i].Token.Type != TGSI_TOKEN_TYPE_INSTRUCTION)
+         continue;
+
+      const struct i915_full_instruction *inst =
+         &tokens->Tokens[i].FullInstruction;
+      uint32_t written = 0;
+      if (inst->Instruction.Opcode != TGSI_OPCODE_NOP &&
+          inst->Instruction.NumDstRegs &&
+          inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
+          inst->Dst[0].Register.Index < I915_MAX_TEMPORARY)
+         written = 1u << inst->Dst[0].Register.Index;
+
+      used[i] = live | written;
+      if (inst->Dst[0].Register.WriteMask == TGSI_WRITEMASK_XYZW)
+         live &= ~written;
+      if (inst->Instruction.Opcode != TGSI_OPCODE_NOP)
+         live |= i915_temps_read(inst);
+      used[i] |= live;
+   }
+   return used;
+}
+
 /**
  * Translate TGSI fragment shader into i915 hardware instructions.
  * \param p  the translation state
@@ -926,10 +975,14 @@ i915_translate_instructions(struct i915_fp_compile *p,
                             const struct i915_token_list *tokens,
                             struct i915_fragment_shader *fs)
 {
+   uint32_t *used = i915_find_live_temps(tokens);
    int i;
    for (i = 0; i < tokens->NumTokens && !p->error[0]; i++) {
+      if (used && tokens->Tokens[i].Token.Type == TGSI_TOKEN_TYPE_INSTRUCTION)
+         p->temp_flag = (~0x0U << I915_MAX_TEMPORARY) | used[i];
       i915_translate_token(p, &tokens->Tokens[i], fs);
    }
+   FREE(used);
 }
 
 static struct i915_fp_compile *

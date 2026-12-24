@@ -268,8 +268,14 @@ i915_emit_texld(struct i915_fp_compile *p, uint32_t dest, uint32_t destmask,
        */
       uint32_t tempReg;
 
-      temp = i915_get_temp(p);          /* get temp reg index */
-      tempReg = UREG(REG_TYPE_R, temp); /* make i915 register */
+      if (GET_UREG_TYPE(dest) == REG_TYPE_R &&
+          destmask == A0_DEST_CHANNEL_ALL) {
+         /* The load overwrites all of dest, so it can hold the coordinates. */
+         tempReg = dest;
+      } else {
+         temp = i915_get_temp(p);          /* get temp reg index */
+         tempReg = UREG(REG_TYPE_R, temp); /* make i915 register */
+      }
 
       i915_emit_arith(p, A0_MOV, tempReg,
                       A0_DEST_CHANNEL_ALL, /* dest reg, writemask */
