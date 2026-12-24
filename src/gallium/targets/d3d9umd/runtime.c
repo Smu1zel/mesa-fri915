@@ -19,8 +19,10 @@ _Static_assert(I915_MAX_WORDS == IGFX_EXEC_MAX_WORDS && I915_MAX_RELOCS == IGFX_
 #define STILL_DRAWING ((HRESULT)0x8876021cL)
 
 /* The runtime has no "wait for idle". Every submission also lists one of these
- * small buffers as written, so locking it waits for that submission. */
-enum { FENCES = 4 };
+ * small buffers as written, so locking it waits for that submission. A frame may
+ * need several submissions. With too few buffers, asking for the last frame
+ * would wait for the next one. */
+enum { FENCES = 32 };
 
 struct attached {
    D3DKMT_HANDLE handle;
@@ -310,10 +312,10 @@ unsigned umd_runtime_sequence(struct umd_runtime *r) { return r->submitted; }
 bool umd_runtime_passed(struct umd_runtime *r, unsigned sequence)
 {
    if ((int)(r->completed - sequence) >= 0) return true;
-   /* A newer submission may share the buffer. That only makes this late. */
-   const unsigned last = r->submitted;
+   /* If a newer submission has taken the buffer, ask for the oldest that still has its own. */
+   if (r->submitted - sequence >= FENCES) sequence = r->submitted - FENCES + 1;
    if (!idle(r, r->fence[sequence % FENCES])) return false;
-   r->completed = last - sequence < FENCES ? sequence : last - (last - sequence) % FENCES;
+   r->completed = sequence;
    return true;
 }
 
