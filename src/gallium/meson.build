@@ -244,6 +244,9 @@ endif
 if with_gallium_st_nine
   subdir('frontends/nine')
   subdir('targets/d3dadapter9')
+  if with_platform_windows and with_gallium_i915
+    subdir('targets/d3d9umd')
+  endif
 endif
 if with_gallium_st_d3d10umd
   subdir('frontends/d3d10umd')

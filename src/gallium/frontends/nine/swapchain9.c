@@ -86,7 +86,13 @@ D3DWindowBuffer_create(struct NineSwapChain9 *This,
 
     memset(&whandle, 0, sizeof(whandle));
     whandle.type = WINSYS_HANDLE_TYPE_FD;
-    if (!This->screen->resource_get_handle(This->screen, pipe, resource,
+#ifdef _WIN32
+    /* The runtime presents. This swap chain only gives Nine a first target. */
+    if (0 &&
+#else
+    if (
+#endif
+        !This->screen->resource_get_handle(This->screen, pipe, resource,
                                            &whandle,
                                            for_frontbuffer_reading ?
                                                PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE :
@@ -96,7 +102,7 @@ D3DWindowBuffer_create(struct NineSwapChain9 *This,
     }
     nine_context_get_pipe_release(This->base.device);
     stride = whandle.stride;
-    dmaBufFd = whandle.handle;
+    dmaBufFd = (int)(intptr_t)whandle.handle;
     hr = ID3DPresent_NewD3DWindowBufferFromDmaBuf(This->present,
                                                   dmaBufFd,
                                                   resource->width0,

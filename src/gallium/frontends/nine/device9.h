@@ -33,6 +33,8 @@ struct NineDevice9
 {
     struct NineUnknown base;
     bool ex;
+    /* Storage for the next NineTexture9 instead of a new resource. */
+    struct pipe_resource *import_resource;
     bool may_swvp;
 
     /* G3D context */

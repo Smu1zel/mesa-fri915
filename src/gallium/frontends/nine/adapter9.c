@@ -56,14 +56,14 @@ NineAdapter9_ctor( struct NineAdapter9 *This,
      * as these are very old, we choose to drop support for them */
 
     /* checks minimum requirements, most are vs3/ps3 strict requirements */
-    if (!has_sm3(hal) ||
+    if (!pCTX->allow_sm2 && (!has_sm3(hal) ||
         hal->shader_caps[PIPE_SHADER_VERTEX].max_const_buffer0_size < 256 * sizeof(float[4]) ||
         hal->shader_caps[PIPE_SHADER_FRAGMENT].max_const_buffer0_size < 244 * sizeof(float[4]) ||
         hal->shader_caps[PIPE_SHADER_VERTEX].max_temps < 32 ||
         hal->shader_caps[PIPE_SHADER_FRAGMENT].max_temps < 32 ||
         hal->shader_caps[PIPE_SHADER_VERTEX].max_inputs < 16 ||
         hal->shader_caps[PIPE_SHADER_FRAGMENT].max_inputs < 10 ||
-        hal->shader_caps[PIPE_SHADER_FRAGMENT].max_texture_samplers < 16) {
+        hal->shader_caps[PIPE_SHADER_FRAGMENT].max_texture_samplers < 16)) {
         ERR("Your device is not supported by Gallium Nine. Minimum requirement "
             "is >= r500, >= nv50, >= i965\n");
         return D3DERR_DRIVERINTERNALERROR;

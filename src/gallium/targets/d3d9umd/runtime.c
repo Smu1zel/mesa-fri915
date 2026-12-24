@@ -1,0 +1,312 @@
+/* SPDX-License-Identifier: MIT */
+/* i915 command submission through the Direct3D runtime's callbacks. The runtime
+ * makes sure that only one thread at a time uses a device. */
+#include <limits.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <windows.h>
+#include <d3d9types.h>
+#include <d3d9caps.h>
+#include "ddi.h"
+#include "runtime.h"
+
+_Static_assert(sizeof(struct i915_reloc) == sizeof(IGFX_EXEC_RELOC), "relocation layout");
+_Static_assert(I915_MAX_WORDS == IGFX_EXEC_MAX_WORDS && I915_MAX_RELOCS == IGFX_EXEC_MAX_RELOCS &&
+               I915_MAX_BUFFERS == IGFX_EXEC_MAX_BUFFERS, "stream limits");
+
+#define STILL_DRAWING ((HRESULT)0x8876021cL)
+
+/* The runtime has no "wait for idle". Every submission also lists one of these
+ * small buffers as written, so locking it waits for that submission. */
+enum { FENCES = 4 };
+
+struct attached {
+   D3DKMT_HANDLE handle;
+   HANDLE resource;
+   bool dead;
+};
+
+struct umd_runtime {
+   HANDLE device;
+   D3DDDI_DEVICECALLBACKS cb;
+   D3DDDICB_CREATECONTEXT ctx; /* Holds the current command buffer */
+   D3DKMT_HANDLE fence[FENCES];
+   unsigned submitted, completed;
+   struct attached *attached;
+   unsigned nr_attached, max_attached;
+   unsigned reports;
+};
+
+bool umd_trace;
+
+void umd_log(const char *format, ...)
+{
+   static char path[MAX_PATH];
+   static int state;
+   char text[600];
+   int n = snprintf(text, sizeof(text), "[igfxumd] ");
+   va_list args;
+   va_start(args, format);
+   vsnprintf(text + n, sizeof(text) - n, format, args);
+   va_end(args);
+   if (!state) {
+      const DWORD got = GetEnvironmentVariableA("FRI915_UMD_LOG", path, sizeof(path));
+      state = got && got < sizeof(path) ? 2 : 1;
+   }
+   if (state == 2) {
+      FILE *f = fopen(path, "a");
+      if (f) {
+         fputs(text, f);
+         fputc('\n', f);
+         fclose(f);
+         return; /* A serial debugger is slow enough to change what happens */
+      }
+   }
+   n = strlen(text);
+   if (n < (int)sizeof(text) - 1) strcpy(text + n, "\n");
+   OutputDebugStringA(text);
+}
+
+static bool check(struct umd_runtime *r, const char *step, HRESULT hr)
+{
+   if (SUCCEEDED(hr)) return true;
+   if (r->reports++ < 32) umd_log("%s failed: %08lx", step, hr);
+   return false;
+}
+
+static struct attached *find(struct umd_runtime *r, D3DKMT_HANDLE handle)
+{
+   for (unsigned i = 0; i < r->nr_attached; i++)
+      if (r->attached[i].handle == handle) return &r->attached[i];
+   return NULL;
+}
+
+static void forget(struct umd_runtime *r, struct attached *a)
+{
+   *a = r->attached[--r->nr_attached];
+}
+
+bool umd_runtime_adopt(struct umd_runtime *r, D3DKMT_HANDLE handle, HANDLE resource)
+{
+   struct attached *old = find(r, handle);
+   if (old) forget(r, old);
+   if (r->nr_attached == r->max_attached) {
+      const unsigned max = r->max_attached ? 2 * r->max_attached : 16;
+      struct attached *list = realloc(r->attached, max * sizeof(*list));
+      if (!list) return false;
+      r->attached = list;
+      r->max_attached = max;
+   }
+   r->attached[r->nr_attached++] = (struct attached){handle, resource, false};
+   return true;
+}
+
+D3DKMT_HANDLE umd_runtime_create(struct umd_runtime *r, const struct umd_surface *s)
+{
+   IGFX_ALLOCATION_PRIVDATA meta = {
+      .Magic = IGFX_ALLOC_PRIVDATA_MAGIC, .Width = s->width, .Height = s->height,
+      .Pitch = s->pitch, .BitsPerPixel = s->bpp, .Format = s->format,
+      .Size = (s->bytes + 4095u) & ~4095u, .IsPrimary = s->primary,
+      .RefreshNumerator = s->refresh[0], .RefreshDenominator = s->refresh[1],
+   };
+   D3DDDI_ALLOCATIONINFO info[2] = {{0}}; /* Room for the longer Windows 7 form */
+   D3DDDICB_ALLOCATE a = {.hResource = s->resource};
+   info[0].Flags.Primary = s->primary;
+   info[0].VidPnSourceId = s->primary ? s->source : 0;
+   info[0].pPrivateDriverData = &meta;
+   info[0].PrivateDriverDataSize = sizeof(meta);
+   a.NumAllocations = 1;
+   a.pAllocationInfo = info;
+   if (!check(r, "Allocate", r->cb.pfnAllocateCb(r->device, &a))) return 0;
+   struct attached *old = find(r, info[0].hAllocation);
+   if (old) forget(r, old); /* Windows has reused the handle of a dead one */
+   if (a.hResource) umd_runtime_adopt(r, info[0].hAllocation, a.hResource);
+   return info[0].hAllocation;
+}
+
+static unsigned alloc(void *ptr, unsigned bytes, unsigned stride)
+{
+   if (!bytes || bytes > UINT_MAX - 4095 || stride < 4) return 0;
+   const struct umd_surface s = {
+      .width = stride / 4, .height = bytes / stride, .pitch = stride,
+      .bpp = 32, .format = D3DDDIFMT_A8R8G8B8, .bytes = bytes,
+   };
+   return umd_runtime_create(ptr, &s);
+}
+
+static void release(void *ptr, unsigned handle)
+{
+   struct umd_runtime *r = ptr;
+   struct attached *a = find(r, handle);
+   if (a) {
+      if (a->dead) forget(r, a);
+      return; /* umd_runtime_destroy frees it */
+   }
+   D3DDDICB_DEALLOCATE d = {0};
+   const D3DKMT_HANDLE list = handle;
+   d.NumAllocations = 1;
+   d.HandleList = &list;
+   check(r, "Deallocate", r->cb.pfnDeallocateCb(r->device, &d));
+}
+
+void umd_runtime_release(struct umd_runtime *r, D3DKMT_HANDLE handle) { release(r, handle); }
+
+HRESULT umd_runtime_destroy(struct umd_runtime *r, HANDLE resource)
+{
+   D3DDDICB_DEALLOCATE d = {0};
+   d.hResource = resource;
+   for (unsigned i = 0; i < r->nr_attached; i++)
+      if (r->attached[i].resource == resource) r->attached[i].dead = true;
+   const HRESULT hr = r->cb.pfnDeallocateCb(r->device, &d);
+   check(r, "Deallocate resource", hr);
+   return hr;
+}
+
+static HRESULT try_lock(struct umd_runtime *r, unsigned handle, bool read, bool wait, void **data)
+{
+   D3DDDICB_LOCK l = {0};
+   l.hAllocation = handle;
+   l.Flags.LockEntire = 1;
+   l.Flags.ReadOnly = read;
+   l.Flags.DonotWait = !wait;
+   const HRESULT hr = r->cb.pfnLockCb(r->device, &l);
+   *data = l.pData;
+   return hr;
+}
+
+static int unlock(void *ptr, unsigned handle)
+{
+   struct umd_runtime *r = ptr;
+   const D3DKMT_HANDLE list = handle;
+   D3DDDICB_UNLOCK u = {0};
+   u.NumAllocations = 1;
+   u.phAllocations = &list;
+   return check(r, "Unlock", r->cb.pfnUnlockCb(r->device, &u));
+}
+
+static void *lock(void *ptr, unsigned handle, int mode)
+{
+   struct umd_runtime *r = ptr;
+   const DWORD start = GetTickCount();
+   void *data = NULL;
+   HRESULT hr;
+   while ((hr = try_lock(r, handle, mode == I915_LOCK_READ, true, &data)) == STILL_DRAWING &&
+          GetTickCount() - start < 5000)
+      Sleep(1);
+   return check(r, "Lock", hr) ? data : NULL;
+}
+
+static int idle(void *ptr, unsigned handle)
+{
+   struct umd_runtime *r = ptr;
+   void *data;
+   const HRESULT hr = try_lock(r, handle, true, false, &data);
+   if (hr == E_INVALIDARG) return 1; /* Not ours to lock, see i915_texture_transfer_map */
+   if (hr == STILL_DRAWING || !check(r, "Poll", hr)) return 0;
+   return unlock(r, handle);
+}
+
+static int submit(void *ptr, const uint32_t *words, unsigned count,
+                  const struct i915_reloc *relocs, unsigned nr_relocs,
+                  const unsigned *handles, const uint8_t *written, unsigned nr_handles)
+{
+   struct umd_runtime *r = ptr;
+   D3DDDICB_CREATECONTEXT *ctx = &r->ctx;
+   const IGFX_EXEC_COMMAND head = {IGFX_RENDER_MAGIC, IGFX_EXEC_VERSION, count, nr_relocs};
+   D3DDDICB_RENDER a = {0};
+   a.CommandLength = sizeof(head) + count * sizeof(*words) + nr_relocs * sizeof(*relocs);
+   a.NumAllocations = nr_handles + 1; /* The fence comes last */
+   a.hContext = ctx->hContext;
+   if (!count || count > I915_MAX_WORDS || nr_relocs > I915_MAX_RELOCS ||
+       a.CommandLength > ctx->CommandBufferSize || a.NumAllocations > ctx->AllocationListSize) {
+      umd_log("Stream too large: %u words, %u relocations, %u buffers", count, nr_relocs, nr_handles);
+      return 0;
+   }
+   uint8_t *out = ctx->pCommandBuffer;
+   memcpy(out, &head, sizeof(head));
+   out += sizeof(head);
+   memcpy(out, words, count * sizeof(*words));
+   out += count * sizeof(*words);
+   memcpy(out, relocs, nr_relocs * sizeof(*relocs));
+   memset(ctx->pAllocationList, 0, a.NumAllocations * sizeof(*ctx->pAllocationList));
+   for (unsigned i = 0; i < nr_handles; i++) {
+      ctx->pAllocationList[i].hAllocation = handles[i];
+      ctx->pAllocationList[i].WriteOperation = written[i] != 0;
+   }
+   ctx->pAllocationList[nr_handles].hAllocation = r->fence[(r->submitted + 1) % FENCES];
+   ctx->pAllocationList[nr_handles].WriteOperation = 1;
+   if (!check(r, "Render", r->cb.pfnRenderCb(r->device, &a))) return 0;
+   r->submitted++;
+   ctx->pCommandBuffer = a.pNewCommandBuffer;
+   ctx->CommandBufferSize = a.NewCommandBufferSize;
+   ctx->pAllocationList = a.pNewAllocationList;
+   ctx->AllocationListSize = a.NewAllocationListSize;
+   return 1;
+}
+
+unsigned umd_runtime_sequence(struct umd_runtime *r) { return r->submitted; }
+
+bool umd_runtime_passed(struct umd_runtime *r, unsigned sequence)
+{
+   if ((int)(r->completed - sequence) >= 0) return true;
+   /* A newer submission may share the buffer. That only makes this late. */
+   const unsigned last = r->submitted;
+   if (!idle(r, r->fence[sequence % FENCES])) return false;
+   r->completed = last - sequence < FENCES ? sequence : last - (last - sequence) % FENCES;
+   return true;
+}
+
+static int wait(void *ptr)
+{
+   struct umd_runtime *r = ptr;
+   const unsigned handle = r->fence[r->submitted % FENCES];
+   if (r->completed == r->submitted) return 1;
+   if (!lock(r, handle, I915_LOCK_READ)) return 0;
+   r->completed = r->submitted;
+   return unlock(r, handle);
+}
+
+HANDLE umd_runtime_context(struct umd_runtime *r) { return r->ctx.hContext; }
+
+static void close_device(void *ptr)
+{
+   struct umd_runtime *r = ptr;
+   for (unsigned i = 0; i < FENCES; i++)
+      if (r->fence[i]) release(r, r->fence[i]);
+   if (r->ctx.hContext) {
+      const D3DDDICB_DESTROYCONTEXT d = {r->ctx.hContext};
+      check(r, "DestroyContext", r->cb.pfnDestroyContextCb(r->device, &d));
+   }
+   free(r->attached);
+   free(r);
+}
+
+struct umd_runtime *
+umd_runtime_open(HANDLE device, const D3DDDI_DEVICECALLBACKS *cb,
+                 const IGFX_ADAPTER_INFO *info, struct i915_transport *io)
+{
+   struct umd_runtime *r = calloc(1, sizeof(*r));
+   if (!r) return NULL;
+   r->device = device;
+   r->cb = *cb;
+   r->ctx.EngineAffinity = 1;
+   if (!check(r, "CreateContext", r->cb.pfnCreateContextCb(device, &r->ctx))) {
+      r->ctx.hContext = NULL;
+      close_device(r);
+      return NULL;
+   }
+   for (unsigned i = 0; i < FENCES; i++)
+      if (!(r->fence[i] = alloc(r, 4096, 4096))) {
+         close_device(r);
+         return NULL;
+      }
+   *io = (struct i915_transport){
+      .version = I915_TRANSPORT_VERSION, .device = r, .pci_id = info->DeviceId,
+      .aperture_mb = info->ApertureSize >> 20, .alloc = alloc, .release = release,
+      .lock = lock, .unlock = unlock, .idle = idle, .submit = submit, .wait = wait,
+      .close = close_device,
+   };
+   return r;
+}

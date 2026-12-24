@@ -30,6 +30,9 @@ struct d3dadapter9_context
     int memfd_virtualsizelimit;
     int override_vram_size;
     BOOL force_emulation;
+    /* The caller reports shader model 2 itself. Nine wants more than such
+     * hardware has only because of shader model 3 programs. */
+    BOOL allow_sm2;
 
     void (*destroy)( struct d3dadapter9_context *ctx );
 };

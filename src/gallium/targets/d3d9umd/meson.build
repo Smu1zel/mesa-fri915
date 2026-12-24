@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: MIT
+
+# The Windows headers for display drivers must not replace Mesa's d3d9.h.
+kit_include = []
+foreach dir : get_option('gallium-d3d9umd-kit-include')
+  kit_include += ['-idirafter', dir]
+endforeach
+
+libigfxumd = shared_library(
+  'igfxumd32',
+  ['umd.c', 'runtime.c'],
+  vs_module_defs : 'igfxumd32.def',
+  include_directories : [
+    inc_d3d9, inc_include, inc_src, inc_gallium, inc_gallium_aux,
+    inc_gallium_winsys, inc_gallium_winsys_sw, inc_gallium_drivers,
+    inc_nine,
+  ],
+  c_args : [
+    '-DCOBJMACROS', '-DD3D_UMD_INTERFACE_VERSION=0x2003', '-fms-extensions',
+    '-I' + get_option('gallium-d3d9umd-kmd-include'), kit_include,
+    # Annotations and pragmas in those headers
+    '-Wno-unknown-pragmas', '-Wno-attributes',
+  ],
+  link_with : [libnine_st, libi915wddm, libws_null, libgallium, libmesa],
+  dependencies : [
+    idep_nir, idep_mesautil, driver_swrast, driver_i915, dep_thread,
+  ],
+  name_prefix : '',
+  install : true,
+)

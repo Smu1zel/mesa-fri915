@@ -1,0 +1,3 @@
+LIBRARY igfxumd32
+EXPORTS
+    OpenAdapter = OpenAdapter@4

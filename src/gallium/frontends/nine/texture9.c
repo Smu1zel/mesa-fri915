@@ -135,7 +135,9 @@ NineTexture9_ctor( struct NineTexture9 *This,
         DBG("Application asked for Software Vertex Processing, "
             "but this is unimplemented\n");
 
-    hr = NineBaseTexture9_ctor(&This->base, pParams, NULL, D3DRTYPE_TEXTURE, Format, Pool, Usage);
+    /* The D3D9 user-mode driver wraps shared Windows allocations this way. */
+    hr = NineBaseTexture9_ctor(&This->base, pParams, pParams->device->import_resource,
+                               D3DRTYPE_TEXTURE, Format, Pool, Usage);
     if (FAILED(hr))
         return hr;
     This->base.pstype = (Height == 1) ? 1 : 0;

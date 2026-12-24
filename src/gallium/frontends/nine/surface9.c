@@ -184,7 +184,9 @@ NineSurface9_ctor( struct NineSurface9 *This,
         NineSurface9_CreatePipeSurfaces(This);
 
     /* TODO: investigate what else exactly needs to be cleared */
-    if (This->base.resource && (pDesc->Usage & D3DUSAGE_RENDERTARGET))
+    /* Imported memory has an owner. It can be the desktop on the screen. */
+    if (This->base.resource && (pDesc->Usage & D3DUSAGE_RENDERTARGET) &&
+        !pParams->device->import_resource)
         nine_context_clear_render_target(pParams->device, This, 0, 0, 0, pDesc->Width, pDesc->Height);
 
     NineSurface9_Dump(This);

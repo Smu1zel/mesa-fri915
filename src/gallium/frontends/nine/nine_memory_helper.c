@@ -65,16 +65,18 @@
  */
 
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
-#include <linux/memfd.h>
 #include <pthread.h>
 #include <stdio.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <linux/memfd.h>
 #include <sys/mman.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <ulimit.h>
 #include <unistd.h>
+#endif
 
 #include "util/list.h"
 #include "util/u_memory.h"

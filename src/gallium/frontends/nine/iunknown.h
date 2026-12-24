@@ -16,6 +16,9 @@
 #include "nine_debug.h"
 #include "nine_quirk.h"
 
+#ifdef _WIN32
+#include <unknwn.h> /* WIN32_LEAN_AND_MEAN leaves it out */
+#endif
 #include "d3d9.h"
 
 struct Nine9;

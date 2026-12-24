@@ -188,6 +188,21 @@ option(
 )
 
 option(
+  'gallium-d3d9umd-kmd-include',
+  type : 'string',
+  value : '',
+  description : 'directory with igfx_shared.h of the Fri915 kernel driver, ' +
+                'for the WDDM Direct3D 9 driver.',
+)
+
+option(
+  'gallium-d3d9umd-kit-include',
+  type : 'array',
+  value : [],
+  description : 'directories with d3dumddi.h, d3dukmdt.h and d3dkmthk.h.',
+)
+
+option(
   'static-libclc',
   type : 'array',
   value : [],

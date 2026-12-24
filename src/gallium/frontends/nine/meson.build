@@ -43,10 +43,14 @@ nine_st_files = files(
   'volumetexture9.c',
 )
 
+inc_nine = include_directories('.')
+
 libnine_st = static_library(
   'nine_st',
   nine_st_files,
   gnu_symbol_visibility : 'hidden',
+  # IUnknown_AddRef and friends from the Windows headers
+  c_args : with_platform_windows ? ['-DCOBJMACROS'] : [],
   include_directories : [
     inc_d3d9, inc_gallium, inc_include, inc_src, inc_gallium_aux,
   ],
