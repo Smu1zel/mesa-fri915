@@ -23,6 +23,7 @@ C_ASSERT(I915_MAX_WORDS == IGFX_EXEC_MAX_WORDS && I915_MAX_RELOCS == IGFX_EXEC_M
 
 struct device {
    D3DKMT_HANDLE adapter, device;
+   D3DDDI_VIDEO_PRESENT_SOURCE_ID source;
    D3DKMT_CREATECONTEXT ctx; // Holds the current command buffer
    CRITICAL_SECTION guard;   // Protects ctx
    volatile LONG reports;
@@ -301,6 +302,15 @@ static int present(void *ptr, unsigned h, void *window, unsigned width, unsigned
    return check(d, "Present", status);
 }
 
+static int vblank(void *ptr)
+{
+   struct device *d = ptr;
+   D3DKMT_WAITFORVERTICALBLANKEVENT w = {0};
+   w.hAdapter = d->adapter;
+   w.VidPnSourceId = d->source;
+   return D3DKMTWaitForVerticalBlankEvent(&w) == 0; // Fails while the display is off
+}
+
 __declspec(dllexport) int __cdecl fri915_open(struct i915_transport *io)
 {
    struct device *d;
@@ -319,6 +329,7 @@ __declspec(dllexport) int __cdecl fri915_open(struct i915_transport *io)
    DeleteDC(a.hDc);
    if (!check(d, "OpenAdapter", status)) goto fail;
    d->adapter = q.hAdapter = a.hAdapter;
+   d->source = a.VidPnSourceId;
    io->luid[0] = a.AdapterLuid.LowPart;
    io->luid[1] = (uint32_t)a.AdapterLuid.HighPart;
    q.Type = KMTQAITYPE_UMDRIVERPRIVATE;
@@ -346,6 +357,7 @@ __declspec(dllexport) int __cdecl fri915_open(struct i915_transport *io)
    io->open_shared = open_shared;
    io->close_shared = close_shared;
    io->compose = compose;
+   io->vblank = vblank;
    io->close = close_device;
    return 1;
 fail:

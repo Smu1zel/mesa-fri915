@@ -4,7 +4,7 @@
 
 // Plain C boundary between MinGW Gallium and the SDK-built D3DKMT bridge.
 // No cross-runtime allocation ownership. Every callback is thread safe.
-#define I915_TRANSPORT_VERSION 5u
+#define I915_TRANSPORT_VERSION 6u
 
 enum { I915_MAX_WORDS = 8192, I915_MAX_RELOCS = 512, I915_MAX_BUFFERS = 256 };
 enum { I915_LOCK_READ, I915_LOCK_WRITE };
@@ -48,6 +48,7 @@ struct i915_transport {
    void (*close_shared)(void *, const struct i915_shared *);
    // Zero if the frame was not copied. The token is used up in any case.
    int (*compose)(void *, const struct i915_frame *, const struct i915_shared *);
+   int (*vblank)(void *); // Waits for the display. Zero if it is off.
    void (*close)(void *);
 };
 

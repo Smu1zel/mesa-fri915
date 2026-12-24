@@ -53,7 +53,11 @@
 #include "i915/i915_winsys.h"
 #include "i915/wddm/transport.h"
 #include "i915/wddm/profile.h"
+#include <math.h>
+#include <stdio.h>
 #include "stw_context.h"
+#include "util/os_misc.h"
+#include "util/os_time.h"
 #include "util/u_inlines.h"
 #include "util/u_memory.h"
 static bool use_i915;
@@ -127,6 +131,49 @@ shared_close_i915(struct pipe_screen *screen, struct stw_shared_surface *surface
    FREE(surface);
 }
 
+static bool
+vblank_i915(struct pipe_screen *screen)
+{
+   if (!use_i915)
+      return false;
+   const struct i915_transport *io = i915_wddm_transport(i915_ws);
+   return io->vblank && io->vblank(io->device);
+}
+
+/* FRI915_ICD_STATS=<file> writes a line about the frame times every second. */
+static void
+count_frame(void)
+{
+   static int state;
+   static int64_t start, last, worst, square;
+   static unsigned frames;
+   const char *path = state >= 0 ? os_get_option("FRI915_ICD_STATS") : NULL;
+   if (!path) {
+      state = -1;
+      return;
+   }
+   const int64_t now = os_time_get_nano() / 1000, cost = now - last;
+   if (last) {
+      frames++;
+      worst = MAX2(worst, cost);
+      square += cost * cost;
+   } else {
+      start = now;
+   }
+   last = now;
+   if (now - start < 1000000)
+      return;
+   FILE *f = fopen(path, "a");
+   if (f) {
+      const double mean = (double)(now - start) / frames;
+      fprintf(f, "%.1f frames/s, worst %.1f ms, deviation %.2f ms\n", 1e6 / mean, worst / 1e3,
+              sqrt(MAX2((double)square / frames - mean * mean, 0)) / 1e3);
+      fclose(f);
+   }
+   start = now;
+   worst = square = frames = 0;
+}
+
 /* With desktop composition on, a window can't be drawn to directly. */
 static void
 compose_i915(struct pipe_screen *screen, struct pipe_resource *res,
@@ -136,6 +183,7 @@ compose_i915(struct pipe_screen *screen, struct pipe_resource *res,
    struct stw_context *current = stw_current_context();
    struct i915_frame frame = {.token = token};
    struct fri915_stats *stats = i915_profile ? i915_profile(sizeof(*stats)) : NULL;
+   count_frame();
    if (current)
       current->st->pipe->flush(current->st->pipe, NULL, 0);
    if (presentable(res)) {
@@ -167,6 +215,7 @@ present_i915(struct pipe_context *ctx, struct pipe_resource *res, HDC dc)
    if (!ctx || !presentable(res))
       return;
    struct fri915_stats *stats = i915_profile ? i915_profile(sizeof(*stats)) : NULL;
+   count_frame();
    ctx->flush(ctx, NULL, 0);
    if (i915_wddm_present(i915_ws, i915_texture(res)->buffer, WindowFromDC(dc),
                          res->width0, res->height0)) {
@@ -438,6 +487,9 @@ static const struct stw_winsys stw_winsys = {
 #endif
    &wgl_create_framebuffer,
    &wgl_get_name,
+#ifdef GALLIUM_I915
+   &vblank_i915,
+#endif
 };
 
 
