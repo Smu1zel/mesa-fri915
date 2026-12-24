@@ -84,6 +84,8 @@ struct i915_winsys {
 
    unsigned pci_id; /**< PCI ID for the device */
    bool require_draw_flush; /**< Start each new 3D batch with a cache flush. */
+   /** There are tiled surfaces but no fences, so only the 3D engine can use them. */
+   bool unfenced_tiles;
    bool append_vertices; /**< A mapped vertex buffer outlives a batch. */
 
    /**

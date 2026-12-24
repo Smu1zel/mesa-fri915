@@ -226,6 +226,15 @@ i915_clear_blitter(struct pipe_context *pipe, unsigned buffers,
       &i915_context(pipe)->framebuffer;
    unsigned i;
 
+   /* The 3D engine clears tiled buffers, and it can do both at once. */
+   if ((buffers & PIPE_CLEAR_COLOR0) && (buffers & PIPE_CLEAR_DEPTHSTENCIL) &&
+       framebuffer->cbufs[0] && framebuffer->zsbuf &&
+       i915_texture(framebuffer->cbufs[0]->texture)->unfenced &&
+       i915_texture(framebuffer->zsbuf->texture)->unfenced) {
+      i915_clear_render(pipe, buffers, scissor_state, color, depth, stencil);
+      return;
+   }
+
    for (i = 0; i < framebuffer->nr_cbufs; i++) {
       if (buffers & (PIPE_CLEAR_COLOR0 << i)) {
          struct pipe_surface *ps = framebuffer->cbufs[i];
@@ -257,9 +266,13 @@ i915_clear_render(struct pipe_context *pipe, unsigned buffers,
 {
    struct i915_context *i915 = i915_context(pipe);
 
-   if (i915->dirty)
-      i915_update_derived(i915);
+   i915->clearing = true;
+   i915->dirty |= I915_NEW_FRAMEBUFFER;
+   i915_update_derived(i915);
 
    i915_clear_emit(pipe, buffers, color, depth, stencil, 0, 0,
                    i915->framebuffer.width, i915->framebuffer.height);
+
+   i915->clearing = false;
+   i915->dirty |= I915_NEW_FRAMEBUFFER;
 }

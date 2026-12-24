@@ -82,6 +82,9 @@ struct i915_texture {
 
    /* Windows lets only the creator of a shared surface map it. */
    bool map_refused;
+
+   /* Tiled without a fence: neither the CPU nor the blitter finds its pixels. */
+   bool unfenced;
 };
 
 unsigned i915_texture_offset(const struct i915_texture *tex, unsigned level,

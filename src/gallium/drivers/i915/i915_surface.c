@@ -72,6 +72,22 @@ i915_util_blitter_save_states(struct i915_context *i915)
                                             i915->fragment_sampler_views);
 }
 
+/* A format of the same size that the 3D engine samples and renders without changing a
+ * bit, for depth buffers and for formats that it can only sample.
+ */
+static enum pipe_format
+raw_format(enum pipe_format format)
+{
+   switch (util_format_get_blocksize(format)) {
+   case 4:
+      return PIPE_FORMAT_B8G8R8A8_UNORM;
+   case 2:
+      return PIPE_FORMAT_B5G6R5_UNORM;
+   default:
+      return format;
+   }
+}
+
 static void
 i915_surface_copy_render(struct pipe_context *pipe, struct pipe_resource *dst,
                          unsigned dst_level, unsigned dstx, unsigned dsty,
@@ -86,25 +102,25 @@ i915_surface_copy_render(struct pipe_context *pipe, struct pipe_resource *dst,
    struct pipe_box dstbox;
    struct pipe_sampler_view src_templ, *src_view;
    struct pipe_surface dst_templ, *dst_view;
-   const struct util_format_description *desc;
 
    /* Fallback for buffers. */
    if (dst->target == PIPE_BUFFER && src->target == PIPE_BUFFER)
       goto fallback;
 
-   /* Fallback for depth&stencil. XXX: see if we can use a proxy format */
-   desc = util_format_description(src->format);
-   if (desc->colorspace == UTIL_FORMAT_COLORSPACE_ZS)
-      goto fallback;
-
-   desc = util_format_description(dst->format);
-   if (desc->colorspace == UTIL_FORMAT_COLORSPACE_ZS)
-      goto fallback;
-
    util_blitter_default_dst_texture(&dst_templ, dst, dst_level, dstz);
    util_blitter_default_src_texture(i915->blitter, &src_templ, src, src_level);
 
-   if (!util_blitter_is_copy_supported(i915->blitter, dst, src))
+   if (util_format_get_blocksize(src->format) == util_format_get_blocksize(dst->format) &&
+       !util_format_is_compressed(src->format) && !util_format_is_compressed(dst->format)) {
+      src_templ.format = raw_format(src->format);
+      dst_templ.format = raw_format(dst->format);
+   }
+
+   struct pipe_screen *screen = pipe->screen;
+   if (!screen->is_format_supported(screen, dst_templ.format, dst->target, 0, 0,
+                                    PIPE_BIND_RENDER_TARGET) ||
+       !screen->is_format_supported(screen, src_templ.format, src->target, 0, 0,
+                                    PIPE_BIND_SAMPLER_VIEW))
       goto fallback;
 
    i915_util_blitter_save_states(i915);
@@ -121,6 +137,8 @@ i915_surface_copy_render(struct pipe_context *pipe, struct pipe_resource *dst,
                              src_box, src_width0, src_height0, PIPE_MASK_RGBAZS,
                              PIPE_TEX_FILTER_NEAREST, NULL, false, false, 0,
                              NULL);
+   pipe_surface_reference(&dst_view, NULL);
+   pipe_sampler_view_reference(&src_view, NULL);
    return;
 
 fallback:
@@ -136,12 +154,12 @@ i915_clear_render_target_render(struct pipe_context *pipe,
                                 unsigned height, bool render_condition_enabled)
 {
    struct i915_context *i915 = i915_context(pipe);
-   struct pipe_framebuffer_state fb_state;
+   struct pipe_framebuffer_state fb_state = {0};
 
    util_blitter_save_framebuffer(i915->blitter, &i915->framebuffer);
 
-   fb_state.width = width;
-   fb_state.height = height;
+   fb_state.width = dstx + width;
+   fb_state.height = dsty + height;
    fb_state.nr_cbufs = 1;
    fb_state.cbufs[0] = dst;
    fb_state.zsbuf = NULL;
@@ -166,21 +184,23 @@ i915_clear_depth_stencil_render(struct pipe_context *pipe,
                                 bool render_condition_enabled)
 {
    struct i915_context *i915 = i915_context(pipe);
-   struct pipe_framebuffer_state fb_state;
+   struct pipe_framebuffer_state fb_state = {0};
 
    util_blitter_save_framebuffer(i915->blitter, &i915->framebuffer);
 
-   fb_state.width = width;
-   fb_state.height = height;
+   fb_state.width = dstx + width;
+   fb_state.height = dsty + height;
    fb_state.nr_cbufs = 0;
    fb_state.zsbuf = dst;
    pipe->set_framebuffer_state(pipe, &fb_state);
 
+   i915->clearing = true;
    if (i915->dirty)
       i915_update_derived(i915);
 
    i915_clear_emit(pipe, clear_flags & PIPE_CLEAR_DEPTHSTENCIL, NULL, depth,
                    stencil, dstx, dsty, width, height);
+   i915->clearing = false;
 
    pipe->set_framebuffer_state(pipe, &i915->blitter->saved_fb_state);
    util_unreference_framebuffer_state(&i915->blitter->saved_fb_state);
@@ -209,6 +229,10 @@ i915_surface_copy_blitter(struct pipe_context *pipe, struct pipe_resource *dst,
 
    struct i915_texture *dst_tex = i915_texture(dst);
    struct i915_texture *src_tex = i915_texture(src);
+   if (dst_tex->unfenced || src_tex->unfenced) {
+      i915_surface_copy_render(pipe, dst, dst_level, dstx, dsty, dstz, src, src_level, src_box);
+      return;
+   }
    struct pipe_resource *dpt = &dst_tex->b;
    ASSERTED struct pipe_resource *spt = &src_tex->b;
    unsigned dst_offset, src_offset; /* in bytes */
@@ -291,6 +315,11 @@ i915_clear_render_target_blitter(struct pipe_context *pipe,
                                  unsigned height, bool render_condition_enabled)
 {
    struct i915_texture *tex = i915_texture(dst->texture);
+   if (tex->unfenced) {
+      i915_clear_render_target_render(pipe, dst, color, dstx, dsty, width, height,
+                                      render_condition_enabled);
+      return;
+   }
    struct pipe_resource *pt = &tex->b;
    union util_color uc;
    unsigned offset =
@@ -314,6 +343,11 @@ i915_clear_depth_stencil_blitter(struct pipe_context *pipe,
                                  bool render_condition_enabled)
 {
    struct i915_texture *tex = i915_texture(dst->texture);
+   if (tex->unfenced) {
+      i915_clear_depth_stencil_render(pipe, dst, clear_flags, depth, stencil, dstx, dsty,
+                                      width, height, render_condition_enabled);
+      return;
+   }
    struct pipe_resource *pt = &tex->b;
    unsigned packedds;
    unsigned mask = 0;

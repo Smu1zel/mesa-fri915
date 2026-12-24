@@ -320,7 +320,7 @@ update_map(struct i915_context *i915, uint32_t unit,
    assert(height);
    assert(depth);
 
-   format = translate_texture_format(pt->format, view);
+   format = translate_texture_format(view->format, view);
    pitch = tex->stride;
 
    assert(format);

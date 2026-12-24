@@ -297,6 +297,7 @@ struct i915_context {
    struct i915_winsys_buffer *vbo;
    size_t vbo_offset;
    unsigned vbo_flushed;
+   bool clearing; /* A clear rectangle comes next, the early depth test slows it down */
 
    struct i915_state current;
    unsigned hardware_dirty;

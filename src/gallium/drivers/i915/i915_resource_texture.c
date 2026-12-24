@@ -160,11 +160,34 @@ i915_texture_set_image_offset(struct i915_texture *tex, unsigned level,
 #endif
 }
 
+/* Without fences every access by the CPU is a copy through the 3D engine. That pays
+ * for surfaces that are rendered to, but not for those that are filled by the CPU.
+ */
+static enum i915_winsys_buffer_tile
+unfenced_tiling(struct i915_screen *is, const struct pipe_resource *pt)
+{
+   if (pt->target != PIPE_TEXTURE_2D || pt->last_level || pt->usage != PIPE_USAGE_DEFAULT ||
+       (pt->bind & (PIPE_BIND_SCANOUT | PIPE_BIND_SHARED | PIPE_BIND_DISPLAY_TARGET |
+                    PIPE_BIND_LINEAR | PIPE_BIND_CURSOR)))
+      return I915_TILE_NONE;
+   if (pt->width0 * pt->height0 < 64 * 64)
+      return I915_TILE_NONE;
+
+   if ((pt->bind & PIPE_BIND_DEPTH_STENCIL) ||
+       ((pt->bind & PIPE_BIND_RENDER_TARGET) &&
+        (is->exact_binds || !(pt->bind & PIPE_BIND_SAMPLER_VIEW))))
+      return I915_TILE_X;
+   return I915_TILE_NONE;
+}
+
 static enum i915_winsys_buffer_tile
 i915_texture_tiling(struct i915_screen *is, struct i915_texture *tex)
 {
    if (!is->debug.tiling)
       return I915_TILE_NONE;
+
+   if (is->iws->unfenced_tiles)
+      return unfenced_tiling(is, &tex->b);
 
    if (tex->b.target == PIPE_TEXTURE_1D)
       return I915_TILE_NONE;
@@ -786,7 +809,7 @@ i915_resource_get_handle(struct pipe_screen *screen,
    return iws->buffer_get_handle(iws, tex->buffer, whandle, tex->stride);
 }
 
-/* Mapping goes through a private copy when the buffer itself can't be mapped. */
+/* Mapping goes through a linear copy when the buffer itself can't be mapped. */
 static void *
 map_copy(struct pipe_context *pipe, struct pipe_resource *resource,
          struct i915_transfer *transfer)
@@ -879,7 +902,7 @@ i915_texture_transfer_map(struct pipe_context *pipe,
 
    offset = i915_texture_offset(tex, transfer->b.level, box->z);
 
-   map = tex->map_refused ? NULL :
+   map = tex->map_refused || tex->unfenced ? NULL :
          iws->buffer_map(iws, tex->buffer,
                          (transfer->b.usage & PIPE_MAP_WRITE) ? true : false);
    if (!map) {
@@ -967,6 +990,7 @@ i915_texture_create(struct pipe_screen *screen,
       tex->tiling = I915_TILE_NONE;
    else
       tex->tiling = i915_texture_tiling(is, tex);
+   const enum i915_winsys_buffer_tile tiling = tex->tiling;
 
    if (is->is_i945) {
       if (!i945_texture_layout(tex))
@@ -975,6 +999,8 @@ i915_texture_create(struct pipe_screen *screen,
       if (!i915_texture_layout(tex))
          goto fail;
    }
+   if (iws->unfenced_tiles)
+      tex->tiling = tiling; /* Special layouts have their own opinion */
 
    /* for scanouts and cursors, cursors arn't scanouts */
 
@@ -990,6 +1016,7 @@ i915_texture_create(struct pipe_screen *screen,
       iws, &tex->stride, tex->total_nblocksy, &tex->tiling, buf_usage);
    if (!tex->buffer)
       goto fail;
+   tex->unfenced = iws->unfenced_tiles && tex->tiling != I915_TILE_NONE;
 
    I915_DBG(DBG_TEXTURE, "%s: %p stride %u, blocks (%u, %u) tiling %s\n",
             __func__, tex, tex->stride,
