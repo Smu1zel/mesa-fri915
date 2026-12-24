@@ -95,6 +95,8 @@ struct device {
    struct pipe_context *pipe;
    IDirect3DSurface9 *idle_target; /* Bound when the runtime has no target */
    struct state_set *recording;
+   bool flips; /* Direct3D 8 and 9. DirectDraw may also draw into the visible surface. */
+   unsigned back_buffers; /* In fullscreen. The front one comes from OpenResource. */
    /* Vertices and indices in the application's own memory */
    struct { const void *data; unsigned stride; } um[STREAMS];
    const void *um_index;
@@ -114,6 +116,8 @@ struct resource {
    D3DDDI_SURFACEINFO *info; /* One per subresource */
    unsigned nr_nine;
    struct NineUnknown **nine; /* One per 2D texture, otherwise a single one */
+   struct NineUnknown *shown; /* What the screen gets, see hide_buffer */
+   bool looked; /* hide_buffer has seen it */
    uint8_t *data; /* Buffers */
    struct pipe_transfer *persistent;
    struct lock {
@@ -614,6 +618,7 @@ static void free_resource(struct device *d, struct resource *r)
    if (r->persistent) d->pipe->buffer_unmap(d->pipe, r->persistent);
    for (unsigned i = 0; i < r->nr_nine; i++)
       if (r->nine[i]) NineUnknown_Release(r->nine[i]);
+   if (r->shown) NineUnknown_Release(r->shown);
    free(r->nine);
    free(r->info);
    free(r);
@@ -704,14 +709,14 @@ static DWORD nine_usage(const struct resource *r)
           (r->flags.Dynamic ? D3DUSAGE_DYNAMIC : 0);
 }
 
-static HRESULT wrap_texture(struct device *d, struct resource *r, unsigned index,
+static HRESULT wrap_texture(struct device *d, const struct resource *r, struct NineUnknown **out,
                             struct pipe_resource *res)
 {
    if (!res) return E_OUTOFMEMORY;
    d->nine->import_resource = res;
    const HRESULT hr = NineTexture9_new(d->nine, res->width0, res->height0, 1, nine_usage(r),
                                        r->format, D3DPOOL_DEFAULT,
-                                       (struct NineTexture9 **)&r->nine[index], NULL);
+                                       (struct NineTexture9 **)out, NULL);
    d->nine->import_resource = NULL;
    pipe_resource_reference(&res, NULL);
    return hr;
@@ -740,7 +745,42 @@ static HRESULT create_texture(struct device *d, struct resource *r, unsigned ind
    if (!handle) return D3DERR_OUTOFVIDEOMEMORY;
    struct pipe_resource *res = import(d, r, handle, s->Width, s->Height, desc.pitch);
    if (!res) umd_runtime_release(d->rt, handle);
-   return wrap_texture(d, r, index, res);
+   return wrap_texture(d, r, &r->nine[index], res);
+}
+
+/* Gen 3 shows a flipped surface at the next vertical blank, and with one back buffer
+ * the next frame goes into the surface that is visible until then. The kernel driver
+ * holds such work back, so the frame rate falls in steps of the refresh rate. Here the
+ * surface gets a hidden twin to draw into, and present() copies the finished frame.
+ * Each of the two has its own, so a program finds the contents it expects. */
+static void hide_buffer(struct device *d, struct resource *r)
+{
+   const D3DDDI_SURFACEINFO *s = &r->info[0];
+   const unsigned bpp = util_format_get_blocksizebits(r->pf);
+   const struct umd_surface desc = {
+      .width = s->Width, .height = s->Height, .pitch = IgfxPitch(s->Width * bpp / 8),
+      .bytes = IgfxPitch(s->Width * bpp / 8) * align(s->Height, 8), .bpp = bpp, .format = r->format,
+   };
+   struct NineUnknown *twin = NULL;
+   r->looked = true;
+   if (r->locks[0].transfer || r->locks[0].copy) return;
+   const D3DKMT_HANDLE handle = umd_runtime_create(d->rt, &desc);
+   if (!handle) return;
+   struct pipe_resource *res = import(d, r, handle, s->Width, s->Height, desc.pitch);
+   if (!res) umd_runtime_release(d->rt, handle);
+   if (FAILED(failed("Hidden buffer", wrap_texture(d, r, &twin, res)))) {
+      if (twin) NineUnknown_Release(twin);
+      return;
+   }
+   struct pipe_box box;
+   u_box_2d(0, 0, s->Width, s->Height, &box);
+   d->pipe->resource_copy_region(d->pipe, NineResource9(twin)->resource, 0, 0, 0, 0,
+                                 NineResource9(r->nine[0])->resource, 0, &box);
+   const bool bound = d->nine->state.rt[0] == (struct NineSurface9 *)surface(r, 0);
+   unbind(d, r);
+   r->shown = r->nine[0];
+   r->nine[0] = twin;
+   if (bound) set_target(d, surface(r, 0));
 }
 
 static struct resource *new_resource(unsigned nr_info, unsigned nr_nine)
@@ -820,6 +860,7 @@ static HRESULT APIENTRY create_resource(HANDLE h, D3DDDIARG_CREATERESOURCE *arg)
       if (attached) umd_runtime_destroy(d->rt, arg->hResource);
       return hr;
    }
+   if (f.Primary) d->back_buffers = arg->SurfCount;
    arg->hResource = r;
    return S_OK;
 }
@@ -850,7 +891,7 @@ static HRESULT APIENTRY open_resource(HANDLE h, D3DDDIARG_OPENRESOURCE *arg)
    r->info[0].Height = meta->Height;
    HRESULT hr = E_OUTOFMEMORY;
    if (umd_runtime_adopt(d->rt, open->hAllocation, arg->hResource))
-      hr = wrap_texture(d, r, 0, import(d, r, open->hAllocation, meta->Width, meta->Height, meta->Pitch));
+      hr = wrap_texture(d, r, &r->nine[0], import(d, r, open->hAllocation, meta->Width, meta->Height, meta->Pitch));
    if (FAILED(failed("OpenResource", hr))) {
       free_resource(d, r);
       return hr;
@@ -1805,18 +1846,30 @@ static HRESULT APIENTRY flush_device(HANDLE h)
    return S_OK;
 }
 
+/* The one that Windows knows and may show */
 static D3DKMT_HANDLE allocation(const struct resource *r, unsigned sub)
 {
    unsigned level, layer;
    struct pipe_resource *res = r ? storage(r, sub, &level, &layer) : NULL;
+   if (res && r->shown) res = NineResource9(r->shown)->resource;
    return res ? i915_wddm_handle(i915_texture(res)->buffer) : 0;
 }
 
 static HRESULT APIENTRY present(HANDLE h, const D3DDDIARG_PRESENT *arg)
 {
    struct device *d = h;
-   TRACE("Present %p.%u -> %p.%u flags %x", arg->hSrcResource, arg->SrcSubResourceIndex,
-         arg->hDstResource, arg->DstSubResourceIndex, arg->Flags.Value);
+   struct resource *src = arg->hSrcResource;
+   TRACE("Present %p.%u -> %p.%u flags %x interval %d", src, arg->SrcSubResourceIndex,
+         arg->hDstResource, arg->DstSubResourceIndex, arg->Flags.Value, arg->FlipInterval);
+   if (src && src->shown) {
+      struct pipe_box box;
+      u_box_2d(0, 0, src->info[0].Width, src->info[0].Height, &box);
+      flush(d); /* The kernel driver may have to hold the copy back, but not the frame */
+      const int64_t begin = umd_begin();
+      d->pipe->resource_copy_region(d->pipe, NineResource9(src->shown)->resource, 0, 0, 0, 0,
+                                    NineResource9(src->nine[0])->resource, 0, &box);
+      umd_end(UMD_COPY, begin);
+   }
    d->pipe->flush(d->pipe, NULL, PIPE_FLUSH_END_OF_FRAME);
    if (!d->rt) return S_OK;
    D3DDDICB_PRESENT p = {0};
@@ -1827,6 +1880,10 @@ static HRESULT APIENTRY present(HANDLE h, const D3DDDIARG_PRESENT *arg)
    const HRESULT hr = d->cb.pfnPresentCb(d->runtime, &p);
    umd_end(UMD_PRESENT, begin);
    umd_frame();
+   if (d->flips && src && !src->looked && SUCCEEDED(hr) && arg->Flags.Flip &&
+       arg->FlipInterval == D3DDDI_FLIPINTERVAL_IMMEDIATE && d->back_buffers == 1 &&
+       src->kind == TEXTURE && src->attached && src->nr_info == 1)
+      hide_buffer(d, src);
    return failed("Present", hr);
 }
 
@@ -1917,6 +1974,7 @@ static HRESULT APIENTRY create_device(HANDLE h, D3DDDIARG_CREATEDEVICE *arg)
    d->adapter = a;
    d->runtime = arg->hDevice;
    d->cb = *arg->pCallbacks;
+   d->flips = arg->Interface == 8 || arg->Interface == 9;
    struct i915_transport io = {0};
    if (!a->soft) {
       d->rt = umd_runtime_open(arg->hDevice, arg->pCallbacks, &a->info, &io);
