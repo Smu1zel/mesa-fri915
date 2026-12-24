@@ -84,6 +84,8 @@ linear(struct i915_winsys *ws, unsigned *stride, unsigned height,
    if (!*stride || *stride > UINT32_MAX - 63 || !height) return NULL;
    *tile = I915_TILE_NONE;
    *stride = (*stride + 63) & ~63u;
+   // Rows 2048 bytes apart fight for the same cache lines, see IgfxPitch.
+   if (*stride < 8192 && !(*stride & 2047)) *stride += 64;
    if (height > UINT32_MAX / *stride) return NULL;
    return new_buffer(wddm(ws), height * *stride, *stride, false);
 }
@@ -328,7 +330,7 @@ struct i915_winsys *i915_wddm_create(const struct i915_transport *io)
    InitializeCriticalSection(&w->guard);
    w->io = *io;
    w->base = (struct i915_winsys){
-      .require_draw_flush = true,
+      .require_draw_flush = true, .append_vertices = true,
       .pci_id = io->pci_id, .aperture_size = aperture, .get_fd = fd, .destroy = destroy,
       .buffer_create = create, .buffer_create_tiled = linear, .buffer_map = map,
       .buffer_unmap = unmap, .buffer_write = write_bo, .buffer_destroy = release,

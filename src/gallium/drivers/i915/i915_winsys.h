@@ -84,6 +84,7 @@ struct i915_winsys {
 
    unsigned pci_id; /**< PCI ID for the device */
    bool require_draw_flush; /**< Start each new 3D batch with a cache flush. */
+   bool append_vertices; /**< A mapped vertex buffer outlives a batch. */
 
    /**
     * Batchbuffer functions.

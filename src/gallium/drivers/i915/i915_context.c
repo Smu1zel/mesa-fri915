@@ -216,10 +216,10 @@ i915_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
     */
    i915->draw = draw_create(&i915->base);
    assert(i915->draw);
-   if (i915_debug & DBG_VBUF) {
-      draw_set_rasterize_stage(i915->draw, i915_draw_vbuf_stage(i915));
-   } else {
+   if (i915_debug & DBG_INLINE) {
       draw_set_rasterize_stage(i915->draw, i915_draw_render_stage(i915));
+   } else {
+      draw_set_rasterize_stage(i915->draw, i915_draw_vbuf_stage(i915));
    }
 
    i915_init_surface_functions(i915);
