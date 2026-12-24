@@ -376,8 +376,8 @@ static void read_formats(struct adapter *a)
                 f != D3DFMT_X4R4G4B4)
                op |= FORMATOP_MEMBEROFGROUP_ARGB;
          }
-         /* The only format the kernel driver shows */
-         if (f == D3DFMT_X8R8G8B8) op |= FORMATOP_DISPLAYMODE | FORMATOP_3DACCELERATION;
+         /* What the kernel driver shows */
+         if (f == D3DFMT_X8R8G8B8 || f == D3DFMT_R5G6B5) op |= FORMATOP_DISPLAYMODE | FORMATOP_3DACCELERATION;
       }
       if (op) a->formats[a->nr_formats++] = (FORMATOP){(D3DDDIFORMAT)f, op, 0, 0, 0};
    }
