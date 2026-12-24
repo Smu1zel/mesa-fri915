@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 libi915wddm = static_library(
-  'i915wddm', 'winsys.c',
+  'i915wddm', ['winsys.c', 'shaders.c'],
   include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_gallium_drivers],
   dependencies : [idep_nir, idep_mesautil],
 )

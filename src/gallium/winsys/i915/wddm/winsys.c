@@ -6,6 +6,7 @@
 #include <windows.h>
 #include "frontend/winsys_handle.h"
 #include "i915/i915_winsys.h"
+#include "shaders.h"
 #include "transport.h"
 
 // Vertex buffers are replaced after every flush, so idle ones are kept.
@@ -308,6 +309,7 @@ static void destroy(struct i915_winsys *ws)
    for (unsigned i = 0; i < CACHE && w->cache[i]; i++) destroy_buffer(w, w->cache[i]);
    w->io.close(w->io.device);
    DeleteCriticalSection(&w->guard);
+   i915_wddm_close_shaders();
    free(w);
 }
 
@@ -328,6 +330,7 @@ struct i915_winsys *i915_wddm_create(const struct i915_transport *io)
    struct wddm *w = calloc(1, sizeof(*w));
    if (!w) return NULL;
    InitializeCriticalSection(&w->guard);
+   i915_wddm_open_shaders();
    w->io = *io;
    w->base = (struct i915_winsys){
       .require_draw_flush = true, .append_vertices = true,
@@ -338,6 +341,7 @@ struct i915_winsys *i915_wddm_create(const struct i915_transport *io)
       .batchbuffer_create = new_batch, .batchbuffer_destroy = destroy_batch,
       .batchbuffer_reloc = reloc, .validate_buffers = validate, .batchbuffer_flush = flush,
       .emit_start = start, .emit_restart = restart, .fence_reference = reference,
+      .shader_load = i915_wddm_load_shader, .shader_store = i915_wddm_store_shader,
       .fence_finish = done, .fence_signalled = done,
    };
    return &w->base;

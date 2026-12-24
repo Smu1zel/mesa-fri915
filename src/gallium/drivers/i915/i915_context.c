@@ -29,6 +29,9 @@
 #include "i915_batch.h"
 #include "i915_debug.h"
 #include "i915_query.h"
+#if DRAW_LLVM_AVAILABLE
+#include "gallivm/lp_bld_misc.h"
+#endif
 #include "i915_resource.h"
 #include "i915_screen.h"
 #include "i915_state.h"
@@ -178,6 +181,28 @@ i915_set_debug_callback(struct pipe_context *pipe,
       memset(&i915->debug, 0, sizeof(i915->debug));
 }
 
+static void
+i915_find_shader(void *cookie, struct lp_cached_code *cache,
+                 unsigned char key[20])
+{
+#if DRAW_LLVM_AVAILABLE
+   struct i915_winsys *iws = cookie;
+   cache->data_size = 0;
+   cache->data = iws->shader_load(iws, key, &cache->data_size);
+#endif
+}
+
+static void
+i915_insert_shader(void *cookie, struct lp_cached_code *cache,
+                   unsigned char key[20])
+{
+#if DRAW_LLVM_AVAILABLE
+   struct i915_winsys *iws = cookie;
+   if (cache->data_size && !cache->dont_cache)
+      iws->shader_store(iws, key, cache->data, cache->data_size);
+#endif
+}
+
 struct pipe_context *
 i915_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 {
@@ -216,6 +241,9 @@ i915_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
     */
    i915->draw = draw_create(&i915->base);
    assert(i915->draw);
+   if (i915->iws->shader_load)
+      draw_set_disk_cache_callbacks(i915->draw, i915->iws, i915_find_shader,
+                                    i915_insert_shader);
    if (i915_debug & DBG_INLINE) {
       draw_set_rasterize_stage(i915->draw, i915_draw_render_stage(i915));
    } else {

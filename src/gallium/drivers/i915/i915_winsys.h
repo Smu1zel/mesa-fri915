@@ -243,6 +243,17 @@ struct i915_winsys {
    /*@}*/
 
    /**
+    * Optional: keep compiled vertex shaders for the next run. The result of
+    * shader_load is freed with free().
+    */
+   /*@{*/
+   void *(*shader_load)(struct i915_winsys *iws, const uint8_t key[20],
+                        size_t *size);
+   void (*shader_store)(struct i915_winsys *iws, const uint8_t key[20],
+                        const void *data, size_t size);
+   /*@}*/
+
+   /**
     * Retrieve the aperture size (in MiB) of the device.
     */
    int (*aperture_size)(struct i915_winsys *iws);
