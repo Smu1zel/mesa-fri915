@@ -46,7 +46,8 @@ struct i915_winsys;
 struct i915_winsys_buffer;
 struct i915_winsys_batchbuffer;
 
-#define I915_TEX_UNITS 8
+#define I915_TEX_UNITS 8 /* texture coordinates */
+#define I915_SAMPLERS  16
 
 #define I915_DYNAMIC_MODES4       0
 #define I915_DYNAMIC_DEPTHSCALE_0 1 /* just the header */
@@ -154,12 +155,12 @@ struct i915_state {
    uint32_t num_user_constants[PIPE_SHADER_TYPES];
 
    /* texture sampler state */
-   unsigned sampler[I915_TEX_UNITS][3];
+   unsigned sampler[I915_SAMPLERS][3];
    unsigned sampler_enable_flags;
    unsigned sampler_enable_nr;
 
    /* texture image buffers */
-   unsigned texbuffer[I915_TEX_UNITS][3];
+   unsigned texbuffer[I915_SAMPLERS][3];
 
    /** Describes the current hardware vertex layout */
    struct i915_vertex_info {
@@ -304,7 +305,7 @@ struct i915_context {
    unsigned static_dirty : 4;
    unsigned flush_dirty : 2;
 
-   struct i915_winsys_buffer *validation_buffers[2 + 1 + I915_TEX_UNITS];
+   struct i915_winsys_buffer *validation_buffers[2 + 1 + I915_SAMPLERS];
    int num_validation_buffers;
 
    struct slab_mempool transfer_pool;

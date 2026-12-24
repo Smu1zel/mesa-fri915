@@ -356,9 +356,9 @@ update_samplers(struct i915_context *i915)
    i915->current.sampler_enable_nr = 0;
    i915->current.sampler_enable_flags = 0x0;
 
-   for (unit = 0;
-        unit < i915->num_fragment_sampler_views && unit < i915->num_samplers;
-        unit++) {
+   const uint32_t units = MIN3(i915->num_fragment_sampler_views,
+                               i915->num_samplers, I915_SAMPLERS);
+   for (unit = 0; unit < units; unit++) {
       /* determine unit enable/disable by looking for a bound texture */
       /* could also examine the fragment program? */
       if (i915->fragment_sampler_views[unit]) {

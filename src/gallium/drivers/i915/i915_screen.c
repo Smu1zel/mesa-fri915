@@ -308,7 +308,7 @@ i915_init_shader_caps(struct i915_screen *is)
    /* 16 inter-phase temps, 3 intra-phase temps.  i915c reported 16. too. */
    caps->max_temps = 16;
    caps->max_texture_samplers =
-   caps->max_sampler_views = I915_TEX_UNITS;
+   caps->max_sampler_views = I915_SAMPLERS;
 }
 
 static void

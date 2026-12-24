@@ -242,7 +242,7 @@ validate_map(struct i915_context *i915, unsigned *batch_space)
                      ? 2 + 3 * i915->current.sampler_enable_nr
                      : 0;
 
-   for (unit = 0; unit < I915_TEX_UNITS; unit++) {
+   for (unit = 0; unit < I915_SAMPLERS; unit++) {
       if (enabled & (1 << unit)) {
          tex = i915_texture(i915->fragment_sampler_views[unit]->texture);
          i915->validation_buffers[i915->num_validation_buffers++] = tex->buffer;
@@ -260,7 +260,7 @@ emit_map(struct i915_context *i915)
       uint32_t count = 0;
       OUT_BATCH(_3DSTATE_MAP_STATE | (3 * nr));
       OUT_BATCH(enabled);
-      for (unit = 0; unit < I915_TEX_UNITS; unit++) {
+      for (unit = 0; unit < I915_SAMPLERS; unit++) {
          if (enabled & (1 << unit)) {
             struct i915_texture *texture =
                i915_texture(i915->fragment_sampler_views[unit]->texture);
@@ -298,7 +298,7 @@ emit_sampler(struct i915_context *i915)
 
       OUT_BATCH(i915->current.sampler_enable_flags);
 
-      for (i = 0; i < I915_TEX_UNITS; i++) {
+      for (i = 0; i < I915_SAMPLERS; i++) {
          if (i915->current.sampler_enable_flags & (1 << i)) {
             OUT_BATCH(i915->current.sampler[i][0]);
             OUT_BATCH(i915->current.sampler[i][1]);
