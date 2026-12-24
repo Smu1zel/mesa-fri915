@@ -53,6 +53,7 @@
 #include "gallivm/lp_bld_format.h"
 #include "gallivm/lp_bld_misc.h"
 #include "gallivm/lp_bld_jit_sample.h"
+#include "tgsi/tgsi_parse.h"
 #include "tgsi/tgsi_exec.h"
 #include "tgsi/tgsi_dump.h"
 
@@ -464,6 +465,21 @@ draw_get_ir_cache_key(struct nir_shader *nir,
 }
 
 
+static void
+draw_get_tgsi_cache_key(const struct tgsi_token *tokens,
+                        const void *key, size_t key_size,
+                        uint32_t val_32bit,
+                        unsigned char ir_sha1_cache_key[20])
+{
+   struct mesa_sha1 ctx;
+   _mesa_sha1_init(&ctx);
+   _mesa_sha1_update(&ctx, key, key_size);
+   _mesa_sha1_update(&ctx, tokens, tgsi_num_tokens(tokens) * sizeof(*tokens));
+   _mesa_sha1_update(&ctx, &val_32bit, 4);
+   _mesa_sha1_final(&ctx, ir_sha1_cache_key);
+}
+
+
 /**
  * Create LLVM-generated code for a vertex shader.
  */
@@ -492,12 +508,21 @@ draw_llvm_create_variant(struct draw_llvm *llvm,
    snprintf(module_name, sizeof(module_name), "draw_llvm_vs_variant%u",
             variant->shader->variants_cached);
 
-   if (shader->base.state.ir.nir && llvm->draw->disk_cache_cookie) {
-      draw_get_ir_cache_key(shader->base.state.ir.nir,
-                            key,
-                            shader->variant_key_size,
-                            num_inputs,
-                            ir_sha1_cache_key);
+   const bool is_tgsi = shader->base.state.type == PIPE_SHADER_IR_TGSI;
+   if ((is_tgsi ? (void *)shader->base.state.tokens : shader->base.state.ir.nir) &&
+       llvm->draw->disk_cache_cookie) {
+      if (is_tgsi)
+         draw_get_tgsi_cache_key(shader->base.state.tokens,
+                                 key,
+                                 shader->variant_key_size,
+                                 num_inputs,
+                                 ir_sha1_cache_key);
+      else
+         draw_get_ir_cache_key(shader->base.state.ir.nir,
+                               key,
+                               shader->variant_key_size,
+                               num_inputs,
+                               ir_sha1_cache_key);
 
       llvm->draw->disk_cache_find_shader(llvm->draw->disk_cache_cookie,
                                          &cached,
