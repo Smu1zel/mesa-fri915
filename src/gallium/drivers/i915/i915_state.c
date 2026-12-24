@@ -542,12 +542,79 @@ static const struct nir_to_tgsi_options ntt_options = {
 };
 
 /* Each phase of computing coordinates and then sampling with them counts
- * against I915_MAX_TEX_INDIRECT. This needs fewer phases and more temporaries.
+ * against I915_MAX_TEX_INDIRECT. Large groups of texture instructions need few
+ * phases and many temporaries, small ones the reverse. These are tried until
+ * the shader fits. nir_to_tgsi can move the coordinates back between the
+ * texture instructions, so it groups them again after the first try.
  */
-static const struct nir_to_tgsi_options ntt_group_tex_options = {
-   .lower_fabs = true,
-   .group_tex = true,
-};
+static const struct {
+   unsigned before, after;
+} group_tex_distances[] = {{~0u, 0}, {~0u, ~0u}, {0, 64}, {0, 48},
+                           {0, 32},  {0, 24},    {0, 16}, {0, 8}};
+
+/* The clamps come from Nine, which wants the largest float for 1/0. */
+static const unsigned max_fs_attempts = 2 * ARRAY_SIZE(group_tex_distances);
+
+/* Save arithmetic instructions: !(a < b) needs three and a >= b one. They
+ * differ only for NaN. With drop_clamps, values can also become infinite.
+ */
+static bool
+i915_simplify_alu(nir_builder *b, nir_alu_instr *alu, void *drop_clamps)
+{
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *def = NULL;
+
+   if (alu->op == nir_op_inot) {
+      nir_alu_instr *cmp = nir_src_as_alu_instr(alu->src[0].src);
+      if (!cmp || (cmp->op != nir_op_flt && cmp->op != nir_op_fge))
+         return false;
+      nir_def *x = nir_ssa_for_alu_src(b, cmp, 0);
+      nir_def *y = nir_ssa_for_alu_src(b, cmp, 1);
+      def = cmp->op == nir_op_flt ? nir_fge(b, x, y) : nir_flt(b, x, y);
+      unsigned swizzle[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned c = 0; c < alu->def.num_components; c++)
+         swizzle[c] = alu->src[0].swizzle[c];
+      def = nir_swizzle(b, def, swizzle, alu->def.num_components);
+   } else if (*(const bool *)drop_clamps &&
+              (alu->op == nir_op_fmin || alu->op == nir_op_fmax)) {
+      for (unsigned i = 0; i < 2 && !def; i++) {
+         if (!nir_src_is_const(alu->src[i].src))
+            continue;
+         bool huge = true;
+         for (unsigned c = 0; c < alu->def.num_components; c++) {
+            const double v = nir_src_comp_as_float(alu->src[i].src,
+                                                   alu->src[i].swizzle[c]);
+            huge &= alu->op == nir_op_fmin ? v > 1e38 : v < -1e38;
+         }
+         if (huge)
+            def = nir_ssa_for_alu_src(b, alu, 1 - i);
+      }
+   }
+   if (!def)
+      return false;
+   nir_def_replace(&alu->def, def);
+   return true;
+}
+
+static const struct tgsi_token *
+i915_fs_to_tgsi(struct pipe_screen *screen, nir_shader *s, unsigned attempt)
+{
+   struct nir_to_tgsi_options options = ntt_options;
+   bool progress, drop_clamps = attempt >= ARRAY_SIZE(group_tex_distances);
+   attempt %= ARRAY_SIZE(group_tex_distances);
+
+   progress = nir_shader_alu_pass(s, i915_simplify_alu,
+                                  nir_metadata_control_flow, &drop_clamps);
+   if (progress) {
+      nir_copy_prop(s);
+      nir_opt_dce(s);
+   }
+
+   options.group_tex = group_tex_distances[attempt].after;
+   if (group_tex_distances[attempt].before)
+      nir_group_loads(s, nir_group_all, group_tex_distances[attempt].before);
+   return nir_to_tgsi_options(s, screen, &options);
+}
 
 static char *
 i915_check_control_flow(nir_shader *s)
@@ -583,7 +650,7 @@ i915_create_fs_state(struct pipe_context *pipe,
 
    ifs->draw_data = draw_create_fragment_shader(i915->draw, templ);
 
-   nir_shader *retry = NULL;
+   nir_shader *original = NULL;
    if (templ->type == PIPE_SHADER_IR_NIR) {
       nir_shader *s = templ->ir.nir;
       ifs->internal = s->info.internal;
@@ -603,8 +670,8 @@ i915_create_fs_state(struct pipe_context *pipe,
          }
       }
 
-      retry = nir_shader_clone(NULL, s);
-      ifs->state.tokens = nir_to_tgsi_options(s, pipe->screen, &ntt_options);
+      original = nir_shader_clone(NULL, s);
+      ifs->state.tokens = i915_fs_to_tgsi(pipe->screen, s, 0);
    } else {
       assert(templ->type == PIPE_SHADER_IR_TGSI);
       /* we need to keep a local copy of the tokens */
@@ -618,22 +685,24 @@ i915_create_fs_state(struct pipe_context *pipe,
 
    /* The shader's compiled to i915 instructions here */
    i915_translate_fragment_program(i915, ifs);
-   if (ifs->error && retry && ifs->info.num_instructions > 1) {
+   for (unsigned i = 1; ifs->error && original &&
+                        ifs->info.num_instructions > 1 &&
+                        i < max_fs_attempts;
+        i++) {
       ralloc_free(ifs->error);
       ifs->error = NULL;
       FREE(ifs->program);
       ifs->program = NULL;
       FREE((struct tgsi_token *)ifs->state.tokens);
       ifs->state.tokens =
-         nir_to_tgsi_options(retry, pipe->screen, &ntt_group_tex_options);
-      retry = NULL;
+         i915_fs_to_tgsi(pipe->screen, nir_shader_clone(NULL, original), i);
       tgsi_scan_shader(ifs->state.tokens, &ifs->info);
       i915_translate_fragment_program(i915, ifs);
-      if (ifs->error && !ifs->internal)
-         mesa_loge("i915: drawing red, pixel shader does not fit: %s",
-                   ifs->error);
    }
-   ralloc_free(retry);
+   if (ifs->error && original && ifs->info.num_instructions > 1 &&
+       !ifs->internal)
+      mesa_loge("i915: drawing red, pixel shader does not fit: %s", ifs->error);
+   ralloc_free(original);
    if (ifs->error && templ->report_compile_error) {
       ((struct pipe_shader_state *)templ)->error_message = strdup(ifs->error);
       i915_delete_fs_state(NULL, ifs);
