@@ -1179,9 +1179,6 @@ i915_texture_from_handle(struct pipe_screen *screen,
 
    assert(screen);
 
-   buffer = iws->buffer_from_handle(iws, whandle, template->height0, &tiling,
-                                    &stride);
-
    /* Only supports one type */
    if ((template->target != PIPE_TEXTURE_2D &&
         template->target != PIPE_TEXTURE_RECT) ||
@@ -1189,9 +1186,16 @@ i915_texture_from_handle(struct pipe_screen *screen,
       return NULL;
    }
 
-   tex = CALLOC_STRUCT(i915_texture);
-   if (!tex)
+   buffer = iws->buffer_from_handle(iws, whandle, template->height0, &tiling,
+                                    &stride);
+   if (!buffer)
       return NULL;
+
+   tex = CALLOC_STRUCT(i915_texture);
+   if (!tex) {
+      iws->buffer_destroy(iws, buffer);
+      return NULL;
+   }
 
    tex->b = *template;
    pipe_reference_init(&tex->b.reference, 1);
