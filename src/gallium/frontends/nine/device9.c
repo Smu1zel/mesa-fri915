@@ -2239,6 +2239,10 @@ NineDevice9_SetViewport( struct NineDevice9 *This,
 
     user_assert(pViewport != NULL, D3DERR_INVALIDCALL);
     state->viewport = *pViewport;
+    if (unlikely(This->is_recording)) {
+        state->changed.group |= NINE_STATE_VIEWPORT;
+        return D3D_OK;
+    }
     nine_context_set_viewport(This, pViewport);
 
     return D3D_OK;

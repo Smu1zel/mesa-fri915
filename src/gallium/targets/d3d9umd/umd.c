@@ -1435,10 +1435,17 @@ static HRESULT APIENTRY set_depth_stencil(HANDLE h, const D3DDDIARG_SETDEPTHSTEN
    return NineDevice9_SetDepthStencilSurface(d->nine, r && r->kind == DEPTH ? surface(r, 0) : NULL);
 }
 
+/* Windows sets one half of it at a time, also while it records a state block. */
+static D3DVIEWPORT9 last_viewport(const struct device *d)
+{
+   const struct nine_state *u = d->nine->update;
+   return d->recording && (u->changed.group & NINE_STATE_VIEWPORT) ? u->viewport : d->nine->state.viewport;
+}
+
 static HRESULT APIENTRY set_viewport(HANDLE h, const D3DDDIARG_VIEWPORTINFO *arg)
 {
    struct device *d = h;
-   D3DVIEWPORT9 v = d->nine->state.viewport;
+   D3DVIEWPORT9 v = last_viewport(d);
    TRACE("Viewport %u,%u %ux%u", arg->X, arg->Y, arg->Width, arg->Height);
    v.X = arg->X;
    v.Y = arg->Y;
@@ -1450,7 +1457,7 @@ static HRESULT APIENTRY set_viewport(HANDLE h, const D3DDDIARG_VIEWPORTINFO *arg
 static HRESULT APIENTRY set_z_range(HANDLE h, const D3DDDIARG_ZRANGE *arg)
 {
    struct device *d = h;
-   D3DVIEWPORT9 v = d->nine->state.viewport;
+   D3DVIEWPORT9 v = last_viewport(d);
    TRACE("ZRange %f %f", arg->MinZ, arg->MaxZ);
    v.MinZ = arg->MinZ;
    v.MaxZ = arg->MaxZ;
