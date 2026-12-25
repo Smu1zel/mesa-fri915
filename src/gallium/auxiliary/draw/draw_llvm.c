@@ -432,6 +432,7 @@ fail:
 void
 draw_llvm_destroy(struct draw_llvm *llvm)
 {
+   draw_llvm_async_stop(llvm);
    lp_context_destroy(&llvm->context);
 
    /* XXX free other draw_llvm data? */
@@ -488,6 +489,20 @@ draw_llvm_create_variant(struct draw_llvm *llvm,
                          unsigned num_inputs,
                          const struct draw_llvm_variant_key *key)
 {
+   return draw_llvm_load_variant(llvm, num_inputs, key, false);
+}
+
+
+/**
+ * The same, but with "only_stored" return NULL when the disk cache doesn't have
+ * the code. Loading it takes a small part of the time.
+ */
+struct draw_llvm_variant *
+draw_llvm_load_variant(struct draw_llvm *llvm,
+                       unsigned num_inputs,
+                       const struct draw_llvm_variant_key *key,
+                       bool only_stored)
+{
    struct draw_llvm_variant *variant;
    struct llvm_vertex_shader *shader =
       llvm_vertex_shader(llvm->draw->vs.vertex_shader);
@@ -529,6 +544,10 @@ draw_llvm_create_variant(struct draw_llvm *llvm,
                                          ir_sha1_cache_key);
       if (!cached.data_size)
          needs_caching = true;
+   }
+   if (only_stored && !cached.data_size) {
+      FREE(variant);
+      return NULL;
    }
    variant->gallivm = gallivm_create(module_name, &llvm->context, &cached);
 
@@ -2262,6 +2281,15 @@ draw_llvm_set_sampler_state(struct draw_context *draw,
 
 
 void
+draw_llvm_free_variant(struct draw_llvm_variant *variant)
+{
+   gallivm_destroy(variant->gallivm);
+   FREE(variant->function_name);
+   FREE(variant);
+}
+
+
+void
 draw_llvm_destroy_variant(struct draw_llvm_variant *variant)
 {
    struct draw_llvm *llvm = variant->llvm;
@@ -2271,15 +2299,11 @@ draw_llvm_destroy_variant(struct draw_llvm_variant *variant)
                     variant->shader->variants_cached, llvm->nr_variants);
    }
 
-   gallivm_destroy(variant->gallivm);
-
    list_del(&variant->list_item_local.list);
    variant->shader->variants_cached--;
    list_del(&variant->list_item_global.list);
    llvm->nr_variants--;
-   if(variant->function_name)
-      FREE(variant->function_name);
-   FREE(variant);
+   draw_llvm_free_variant(variant);
 }
 
 

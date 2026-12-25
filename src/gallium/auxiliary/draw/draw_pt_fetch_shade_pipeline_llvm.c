@@ -37,6 +37,9 @@
 #include "draw/draw_prim_assembler.h"
 #include "draw/draw_vs.h"
 #include "draw/draw_llvm.h"
+#include "tgsi/tgsi_dump.h"
+#include "tgsi/tgsi_exec.h"
+#include "util/u_debug.h"
 #include "gallivm/lp_bld_init.h"
 #include "gallivm/lp_bld_debug.h"
 
@@ -57,8 +60,16 @@ struct llvm_middle_end {
    unsigned opt;
 
    struct draw_llvm *llvm;
-   struct draw_llvm_variant *current_variant;
+   struct draw_llvm_variant *current_variant; /* NULL while a thread compiles it */
+   struct draw_llvm_job *job;
 };
+
+
+/* DRAW_LLVM_THREAD=0 waits for every shader.
+ * DRAW_LLVM_COMPARE=file does so, too, but runs the interpreter as well and
+ * reports where its results are different. */
+DEBUG_GET_ONCE_BOOL_OPTION(draw_llvm_thread, "DRAW_LLVM_THREAD", true)
+DEBUG_GET_ONCE_OPTION(draw_llvm_compare, "DRAW_LLVM_COMPARE", NULL)
 
 
 /** cast wrapper */
@@ -269,6 +280,229 @@ llvm_middle_end_prepare_tes(struct llvm_middle_end *fpme)
 
 
 /**
+ * Can the interpreter do the same as the compiled code? It has no samplers, and
+ * the rest is what Direct3D 9 and old OpenGL programs don't use.
+ */
+static bool
+can_interpret(const struct draw_context *draw)
+{
+   const struct draw_vertex_shader *vs = draw->vs.vertex_shader;
+   const struct tgsi_shader_info *info = &vs->info;
+
+   return !draw->gs.geometry_shader && !draw->tcs.tess_ctrl_shader &&
+          !draw->tes.tess_eval_shader &&
+          vs->state.type == PIPE_SHADER_IR_TGSI && vs->state.tokens &&
+          vs->position_output != -1 &&
+          !info->writes_viewport_index && !info->uses_instanceid &&
+          !info->uses_vertexid && !info->uses_vertexid_nobase &&
+          !info->uses_basevertex && !info->writes_memory &&
+          info->file_max[TGSI_FILE_SYSTEM_VALUE] == -1 &&
+          info->file_max[TGSI_FILE_SAMPLER] == -1 &&
+          info->file_max[TGSI_FILE_SAMPLER_VIEW] == -1 &&
+          info->file_max[TGSI_FILE_IMAGE] == -1 &&
+          info->file_max[TGSI_FILE_BUFFER] == -1 &&
+          info->file_max[TGSI_FILE_INPUT] + 1 == info->num_inputs &&
+          draw->pt.nr_vertex_elements >= info->num_inputs;
+}
+
+
+static bool
+prepare_interpreter(struct llvm_middle_end *fpme)
+{
+   struct draw_context *draw = fpme->draw;
+   struct llvm_vertex_shader *shader = llvm_vertex_shader(draw->vs.vertex_shader);
+
+   if (!draw->vs.tgsi.machine) {
+      draw->vs.tgsi.machine = tgsi_exec_machine_create(PIPE_SHADER_VERTEX);
+      if (!draw->vs.tgsi.machine)
+         return false;
+   }
+   if (!shader->interpreter) {
+      shader->interpreter = draw_create_vs_exec(draw, &shader->base.state);
+      if (!shader->interpreter)
+         return false;
+   }
+   shader->interpreter->prepare(shader->interpreter, draw);
+   draw_pt_fetch_prepare(fpme->fetch, shader->base.info.num_inputs,
+                         fpme->vertex_size, ~0);
+   return true;
+}
+
+
+/** Are all vertices in memory? Only the compiled code checks that. */
+static bool
+can_fetch(const struct draw_context *draw)
+{
+   if (draw->pt.max_index == ~0u)
+      return false;
+   for (unsigned i = 0; i < draw->vs.vertex_shader->info.num_inputs; i++)
+      if (!draw->pt.user.vbuffer[draw->pt.vertex_element[i].vertex_buffer_index].map)
+         return false;
+   return true;
+}
+
+
+/** Does what the function of a variant does. */
+static bool
+interpret(struct llvm_middle_end *fpme,
+          const struct draw_fetch_info *fetch_info,
+          const struct draw_prim_info *prim_info,
+          struct draw_vertex_info *out)
+{
+   struct draw_context *draw = fpme->draw;
+   struct draw_vertex_shader *vs =
+      llvm_vertex_shader(draw->vs.vertex_shader)->interpreter;
+   struct vertex_header *in =
+      MALLOC(fpme->vertex_size * align(fetch_info->count, 4) + DRAW_EXTRA_VERTICES_PADDING);
+
+   if (!in) {
+      memset(out->verts, 0, fpme->vertex_size * fetch_info->count);
+      return false;
+   }
+   if (fetch_info->linear)
+      draw_pt_fetch_run_linear(fpme->fetch, fetch_info->start, fetch_info->count, (char *)in);
+   else
+      draw_pt_fetch_run(fpme->fetch, fetch_info->elts, fetch_info->count, (char *)in);
+   vs->run_linear(vs, (const float (*)[4])in->data, (float (*)[4])out->verts->data,
+                  draw->pt.user.constants[PIPE_SHADER_VERTEX], fetch_info->count,
+                  fpme->vertex_size, fpme->vertex_size, fetch_info->elts);
+   FREE(in);
+   return draw_pt_post_vs_run(fpme->post_vs, out, prim_info);
+}
+
+
+/** For DRAW_LLVM_COMPARE. Prints when a difference is larger than those before. */
+static void
+compare(struct llvm_middle_end *fpme,
+        const struct draw_fetch_info *fetch_info,
+        const struct draw_prim_info *prim_info,
+        const struct draw_vertex_info *compiled, bool compiled_clipped)
+{
+   static FILE *file;
+   static float worst_position, worst_other;
+   static unsigned draws, vertices, wrong_positions, wrong_others, wrong_masks;
+   const struct draw_vertex_shader *vs = fpme->draw->vs.vertex_shader;
+   const unsigned pos = fpme->draw->vs.position_output;
+   struct draw_vertex_info other = *compiled;
+   float position = 0, rest = 0;
+   unsigned positions = 0, masks = 0;
+
+   if (!file && !(file = fopen(debug_get_option_draw_llvm_compare(), "a")))
+      return;
+   other.verts = CALLOC(1, fpme->vertex_size * align(fetch_info->count, 4) +
+                           DRAW_EXTRA_VERTICES_PADDING);
+   if (!other.verts)
+      return;
+   const bool clipped = interpret(fpme, fetch_info, prim_info, &other);
+   for (unsigned i = 0; i < fetch_info->count; i++) {
+      const struct vertex_header *a = (void *)((char *)compiled->verts + i * fpme->vertex_size);
+      const struct vertex_header *b = (void *)((char *)other.verts + i * fpme->vertex_size);
+      if (a->clipmask != b->clipmask || a->edgeflag != b->edgeflag) {
+         masks++;
+         continue;
+      }
+      for (unsigned o = 0; o < vs->info.num_outputs; o++) {
+         bool differs = false;
+         if (o == pos && a->clipmask)
+            continue; /* The clipper uses clip_pos */
+         for (unsigned c = 0; c < 4; c++) {
+            const float x = a->data[o][c], y = b->data[o][c];
+            /* All kinds of NaN are the same */
+            if (!(vs->info.output_usagemask[o] & (1 << c)) || x == y || (x != x && y != y))
+               continue;
+            differs = true;
+            if (o == pos)
+               position = MAX2(position, fabsf(x - y));
+            else
+               rest = MAX2(rest, fabsf(x - y) / MAX2(1, fabsf(x)));
+         }
+         if (differs && o == pos)
+            positions++;
+         else if (differs)
+            wrong_others++;
+      }
+      if (a->clipmask && memcmp(a->clip_pos, b->clip_pos, sizeof(a->clip_pos)))
+         positions++;
+   }
+   FREE(other.verts);
+   draws++;
+   vertices += fetch_info->count;
+   wrong_masks += masks;
+   if (masks || clipped != compiled_clipped || (positions && !wrong_positions) ||
+       position > 1.5f * worst_position || rest > 1.5f * worst_other || (draws & 0x3fff) == 1) {
+      worst_position = MAX2(worst_position, position);
+      worst_other = MAX2(worst_other, rest);
+      fprintf(file, "%u draws, %u vertices: %u positions differ, now %u by %g pixels; "
+              "%u others, now by %g; %u clip masks, now %u of %u; clipped %d %d\n",
+              draws, vertices, wrong_positions + positions, positions, position,
+              wrong_others, rest, wrong_masks, masks, fetch_info->count,
+              compiled_clipped, clipped);
+      if (masks || positions || rest)
+         tgsi_dump_to_file(vs->state.tokens, 0, file);
+      fflush(file);
+   }
+   wrong_positions += positions;
+}
+
+
+/** Makes room for another variant and puts it on the lists. */
+static void
+add_variant(struct draw_llvm *llvm, struct llvm_vertex_shader *shader,
+            struct draw_llvm_variant *variant)
+{
+   /* First check if we've created too many variants.  If so, free
+    * 3.125% of the LRU to avoid using too much memory.
+    */
+   if (llvm->nr_variants >= DRAW_MAX_SHADER_VARIANTS) {
+      if (gallivm_debug & GALLIVM_DEBUG_PERF) {
+         debug_printf("Evicting VS: %u vs variants,\t%u total variants\n",
+                   shader->variants_cached, llvm->nr_variants);
+      }
+
+      /*
+       * XXX: should we flush here ?
+       */
+      for (unsigned i = 0; i < DRAW_MAX_SHADER_VARIANTS / 32; i++) {
+         struct draw_llvm_variant_list_item *item;
+         if (list_is_empty(&llvm->vs_variants_list.list)) {
+            break;
+         }
+         item = list_last_entry(&llvm->vs_variants_list.list,
+                              struct draw_llvm_variant_list_item, list);
+         assert(item);
+         assert(item->base);
+         draw_llvm_destroy_variant(item->base);
+      }
+   }
+
+   list_add(&variant->list_item_local.list, &shader->variants.list);
+   list_add(&variant->list_item_global.list, &llvm->vs_variants_list.list);
+   llvm->nr_variants++;
+   shader->variants_cached++;
+}
+
+
+/** Uses the code from the other thread if it is there by now. */
+static void
+finish_job(struct llvm_middle_end *fpme, bool now)
+{
+   struct draw_context *draw = fpme->draw;
+   struct draw_vertex_shader *vs = draw->vs.vertex_shader;
+   struct draw_llvm_variant *variant = draw_llvm_async_finish(&fpme->job, now);
+
+   if (!variant && !fpme->job) {
+      char store[DRAW_LLVM_MAX_VARIANT_KEY_SIZE];
+      variant = draw_llvm_create_variant(fpme->llvm,
+                                         MAX2(vs->info.num_inputs, draw_total_vs_outputs(draw)),
+                                         draw_llvm_make_variant_key(fpme->llvm, store));
+   }
+   if (variant)
+      add_variant(fpme->llvm, llvm_vertex_shader(vs), variant);
+   fpme->current_variant = variant;
+}
+
+
+/**
  * Prepare/validate middle part of the vertex pipeline.
  * NOTE: if you change this function, also look at the non-LLVM
  * function fetch_pipeline_prepare() for similar changes.
@@ -334,6 +568,7 @@ llvm_middle_end_prepare(struct draw_pt_middle_end *middle,
    *max_vertices = *max_vertices & ~1;
 
    /* Find/create the vertex shader variant */
+   fpme->job = NULL;
    {
       struct draw_llvm_variant *variant = NULL;
       struct draw_llvm_variant_list_item *li;
@@ -354,43 +589,22 @@ llvm_middle_end_prepare(struct draw_pt_middle_end *middle,
          list_move_to(&variant->list_item_global.list, &llvm->vs_variants_list.list);
       } else {
          /* Need to create new variant */
+         if (debug_get_option_draw_llvm_thread() &&
+             !debug_get_option_draw_llvm_compare() && can_interpret(draw))
+            variant = draw_llvm_async_variant(llvm, nr, key, &fpme->job);
 
-         /* First check if we've created too many variants.  If so, free
-          * 3.125% of the LRU to avoid using too much memory.
-          */
-         if (llvm->nr_variants >= DRAW_MAX_SHADER_VARIANTS) {
-            if (gallivm_debug & GALLIVM_DEBUG_PERF) {
-               debug_printf("Evicting VS: %u vs variants,\t%u total variants\n",
-                         shader->variants_cached, llvm->nr_variants);
-            }
-
-            /*
-             * XXX: should we flush here ?
-             */
-            for (unsigned i = 0; i < DRAW_MAX_SHADER_VARIANTS / 32; i++) {
-               struct draw_llvm_variant_list_item *item;
-               if (list_is_empty(&llvm->vs_variants_list.list)) {
-                  break;
-               }
-               item = list_last_entry(&llvm->vs_variants_list.list,
-                                    struct draw_llvm_variant_list_item, list);
-               assert(item);
-               assert(item->base);
-               draw_llvm_destroy_variant(item->base);
-            }
+         if (!variant && !(fpme->job && prepare_interpreter(fpme))) {
+            fpme->job = NULL;
+            variant = draw_llvm_create_variant(llvm, nr, key);
          }
 
-         variant = draw_llvm_create_variant(llvm, nr, key);
-
-         if (variant) {
-            list_add(&variant->list_item_local.list, &shader->variants.list);
-            list_add(&variant->list_item_global.list, &llvm->vs_variants_list.list);
-            llvm->nr_variants++;
-            shader->variants_cached++;
-         }
+         if (variant)
+            add_variant(llvm, shader, variant);
       }
 
       fpme->current_variant = variant;
+      if (debug_get_option_draw_llvm_compare() && can_interpret(draw))
+         prepare_interpreter(fpme);
    }
 
    if (gs) {
@@ -552,21 +766,31 @@ llvm_pipeline_generic(struct draw_pt_middle_end *middle,
          vertex_id_offset = draw->pt.user.eltBias;
          elts = fetch_info->elts;
       }
+      if (fpme->job)
+         finish_job(fpme, !can_fetch(draw));
+
       /* Run vertex fetch shader */
-      clipped = fpme->current_variant->jit_func(&fpme->llvm->vs_jit_context,
-                                                &fpme->llvm->jit_resources[PIPE_SHADER_VERTEX],
-                                                llvm_vert_info.verts,
-                                                draw->pt.user.vbuffer,
-                                                fetch_info->count,
-                                                start,
-                                                fpme->vertex_size,
-                                                draw->pt.vertex_buffer,
-                                                draw->instance_id,
-                                                vertex_id_offset,
-                                                draw->start_instance,
-                                                elts,
-                                                draw->pt.user.drawid,
-                                                draw->pt.user.viewid);
+      if (fpme->job) {
+         draw_llvm_async_count(fpme->job, fetch_info->count);
+         clipped = interpret(fpme, fetch_info, prim_info, &llvm_vert_info);
+      } else {
+         clipped = fpme->current_variant->jit_func(&fpme->llvm->vs_jit_context,
+                                                   &fpme->llvm->jit_resources[PIPE_SHADER_VERTEX],
+                                                   llvm_vert_info.verts,
+                                                   draw->pt.user.vbuffer,
+                                                   fetch_info->count,
+                                                   start,
+                                                   fpme->vertex_size,
+                                                   draw->pt.vertex_buffer,
+                                                   draw->instance_id,
+                                                   vertex_id_offset,
+                                                   draw->start_instance,
+                                                   elts,
+                                                   draw->pt.user.drawid,
+                                                   draw->pt.user.viewid);
+         if (debug_get_option_draw_llvm_compare() && can_interpret(draw) && can_fetch(draw))
+            compare(fpme, fetch_info, prim_info, &llvm_vert_info, clipped);
+      }
 
       /* Finished with fetch and vs */
       fetch_info = NULL;

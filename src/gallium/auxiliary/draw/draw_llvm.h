@@ -510,6 +510,10 @@ struct llvm_vertex_shader {
    struct draw_llvm_variant_list_item variants;
    unsigned variants_created;
    unsigned variants_cached;
+
+   /* For draws while a thread compiles a variant */
+   struct draw_vertex_shader *interpreter;
+   unsigned pending_jobs;
 };
 
 struct llvm_geometry_shader {
@@ -600,6 +604,34 @@ draw_llvm_create_variant(struct draw_llvm *llvm,
 
 void
 draw_llvm_destroy_variant(struct draw_llvm_variant *variant);
+
+struct draw_llvm_variant *
+draw_llvm_load_variant(struct draw_llvm *llvm, unsigned num_inputs,
+                       const struct draw_llvm_variant_key *key,
+                       bool only_stored);
+
+/* For a variant that is on no list */
+void
+draw_llvm_free_variant(struct draw_llvm_variant *variant);
+
+struct draw_llvm_job;
+
+struct draw_llvm_variant *
+draw_llvm_async_variant(struct draw_llvm *llvm, unsigned num_inputs,
+                        const struct draw_llvm_variant_key *key,
+                        struct draw_llvm_job **out);
+
+struct draw_llvm_variant *
+draw_llvm_async_finish(struct draw_llvm_job **out, bool now);
+
+void
+draw_llvm_async_count(struct draw_llvm_job *job, unsigned vertices);
+
+void
+draw_llvm_async_forget(struct llvm_vertex_shader *shader);
+
+void
+draw_llvm_async_stop(struct draw_llvm *llvm);
 
 struct draw_llvm_variant_key *
 draw_llvm_make_variant_key(struct draw_llvm *llvm, char *store);

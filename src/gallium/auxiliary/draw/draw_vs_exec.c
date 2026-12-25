@@ -68,7 +68,6 @@ vs_exec_prepare(struct draw_vertex_shader *shader,
 {
    struct exec_vertex_shader *evs = exec_vertex_shader(shader);
 
-   assert(!draw->llvm);
    /* Specify the vertex program to interpret/execute.
     * Avoid rebinding when possible.
     */
@@ -104,7 +103,6 @@ vs_exec_run_linear(struct draw_vertex_shader *shader,
    unsigned slot;
    bool clamp_vertex_color = shader->draw->rasterizer->clamp_vertex_color;
 
-   assert(!shader->draw->llvm);
    tgsi_exec_set_constant_buffers(machine, PIPE_MAX_CONSTANT_BUFFERS,
                                   (const struct tgsi_exec_consts_info *)constants);
 
@@ -209,6 +207,11 @@ vs_exec_run_linear(struct draw_vertex_shader *shader,
 static void
 vs_exec_delete(struct draw_vertex_shader *dvs)
 {
+   struct tgsi_exec_machine *machine = exec_vertex_shader(dvs)->machine;
+
+   /* The next shader may get its tokens at the same address */
+   if (machine->Tokens == dvs->state.tokens)
+      machine->Tokens = NULL;
    FREE((void*) dvs->state.tokens);
    FREE(dvs);
 }

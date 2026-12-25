@@ -189,7 +189,7 @@ draw_vs_destroy(struct draw_context *draw)
    if (draw->vs.emit_cache)
       translate_cache_destroy(draw->vs.emit_cache);
 
-   if (!draw->llvm)
+   if (draw->vs.tgsi.machine)
       tgsi_exec_machine_destroy(draw->vs.tgsi.machine);
 }
 

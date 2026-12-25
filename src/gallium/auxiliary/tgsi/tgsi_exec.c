@@ -510,10 +510,9 @@ micro_lrp(union tgsi_exec_channel *dst,
           const union tgsi_exec_channel *src1,
           const union tgsi_exec_channel *src2)
 {
-   dst->f[0] = src0->f[0] * (src1->f[0] - src2->f[0]) + src2->f[0];
-   dst->f[1] = src0->f[1] * (src1->f[1] - src2->f[1]) + src2->f[1];
-   dst->f[2] = src0->f[2] * (src1->f[2] - src2->f[2]) + src2->f[2];
-   dst->f[3] = src0->f[3] * (src1->f[3] - src2->f[3]) + src2->f[3];
+   /* Exact at both ends, and the same bits as the code that LLVM generates */
+   for (unsigned i = 0; i < 4; i++)
+      dst->f[i] = src1->f[i] * src0->f[i] + src2->f[i] * (1.0f - src0->f[i]);
 }
 
 static void
