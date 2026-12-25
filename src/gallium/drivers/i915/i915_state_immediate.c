@@ -125,6 +125,13 @@ upload_S5(struct i915_context *i915)
     */
    LIS5 |= i915->stencil_ref.ref_value[stencil_ccw] << S5_STENCIL_REF_SHIFT;
 
+   /* I915_NEW_FRAMEBUFFER
+    * Without a depth buffer the test always passes. The WDDM kernel refuses
+    * streams that enable it then, and the hardware would use an old buffer.
+    */
+   if (!i915->framebuffer.zsbuf)
+      LIS5 &= ~(S5_STENCIL_TEST_ENABLE | S5_STENCIL_WRITE_ENABLE);
+
    /* I915_NEW_BLEND
     */
    LIS5 |= i915->blend->LIS5;
@@ -151,7 +158,7 @@ upload_S5(struct i915_context *i915)
 const struct i915_tracked_state i915_upload_S5 = {
    "imm S5", upload_S5,
    I915_NEW_DEPTH_STENCIL | I915_NEW_BLEND | I915_NEW_RASTERIZER |
-      I915_NEW_COLOR_SWIZZLE};
+      I915_NEW_COLOR_SWIZZLE | I915_NEW_FRAMEBUFFER};
 
 /***********************************************************************
  */
@@ -181,6 +188,10 @@ upload_S6(struct i915_context *i915)
     */
    if (i915->depth_stencil)
       LIS6 |= i915->depth_stencil->depth_LIS6;
+
+   /* No depth buffer, no depth test. See upload_S5. */
+   if (!i915->framebuffer.zsbuf)
+      LIS6 &= ~(S6_DEPTH_TEST_ENABLE | S6_DEPTH_WRITE_ENABLE);
 
    if (i915->rasterizer)
       LIS6 |= i915->rasterizer->LIS6;
