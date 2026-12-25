@@ -113,6 +113,7 @@ struct translate_sse
 
    alignas(16) float consts[NUM_FLOAT_CONSTS][4];
    alignas(16) float uconsts[NUM_UNSIGNED_CONSTS][4];
+   alignas(16) uint8_t shuffles[TRANSLATE_MAX_ATTRIBS][16];
    int8_t reg_to_const[16];
    int8_t const_to_reg[NUM_FLOAT_CONSTS + NUM_UNSIGNED_CONSTS];
 
@@ -238,6 +239,21 @@ emit_load_sse2(struct translate_sse *p,
 }
 
 
+/* Load 16 bytes from any address. Processors with SSE3 but without fast
+ * loads across cache lines, like the later Pentium 4, need lddqu for that.
+ */
+static void
+emit_load128(struct translate_sse *p, struct x86_reg data, struct x86_reg src)
+{
+   if (x86_target_caps(p->func) & X86_SSE3)
+      sse3_lddqu(p->func, data, src);
+   else if (x86_target_caps(p->func) & X86_SSE2)
+      sse2_movdqu(p->func, data, src);
+   else
+      sse_movups(p->func, data, src);
+}
+
+
 /* this value can be passed for the out_chans argument */
 #define CHANNELS_0001 5
 
@@ -289,7 +305,10 @@ emit_load_float32(struct translate_sse *p, struct x86_reg data,
       sse_movlps(p->func, data, arg0);
       break;
    case 4:
-      sse_movups(p->func, data, arg0);
+      if (x86_target_caps(p->func) & X86_SSE3)
+         emit_load128(p, data, arg0);
+      else
+         sse_movups(p->func, data, arg0);
       break;
    }
 }
@@ -450,18 +469,18 @@ emit_memcpy(struct translate_sse *p, struct x86_reg dst, struct x86_reg src,
          x86_mov(p->func, x86_make_disp(dst, 8), dataGPR);
          break;
       case 16:
-         emit_mov128(p, dataXMM, src);
+         emit_load128(p, dataXMM, src);
          emit_mov128(p, dst, dataXMM);
          break;
       case 24:
-         emit_mov128(p, dataXMM, src);
+         emit_load128(p, dataXMM, src);
          emit_load64(p, dataGPR, dataXMM2, x86_make_disp(src, 16));
          emit_mov128(p, dst, dataXMM);
          emit_store64(p, x86_make_disp(dst, 16), dataGPR, dataXMM2);
          break;
       case 32:
-         emit_mov128(p, dataXMM, src);
-         emit_mov128(p, dataXMM2, x86_make_disp(src, 16));
+         emit_load128(p, dataXMM, src);
+         emit_load128(p, dataXMM2, x86_make_disp(src, 16));
          emit_mov128(p, dst, dataXMM);
          emit_mov128(p, x86_make_disp(dst, 16), dataXMM2);
          break;
@@ -486,6 +505,58 @@ same_channels(const struct util_format_description *desc)
 }
 
 
+/* Load integers of 8 or 16 bits, and make 32 bits out of each. Returns false
+ * if this takes an instruction that the processor does not have.
+ */
+static bool
+emit_load_extended(struct translate_sse *p, struct x86_reg data,
+                   struct x86_reg src,
+                   const struct util_format_description *desc)
+{
+   const unsigned bits = desc->channel[0].size;
+   const bool is_signed = desc->channel[0].type == UTIL_FORMAT_TYPE_SIGNED;
+
+   if (!(x86_target_caps(p->func) & X86_SSE4_1) || bits > 16)
+      return false;
+
+   /* A part of a vector goes through a register, to read nothing behind it. */
+   if (desc->nr_channels != 4) {
+      emit_load_sse2(p, data, src, bits * desc->nr_channels >> 3);
+      src = data;
+   }
+   if (bits == 8)
+      (is_signed ? sse41_pmovsxbd : sse41_pmovzxbd)(p->func, data, src);
+   else
+      (is_signed ? sse41_pmovsxwd : sse41_pmovzxwd)(p->func, data, src);
+   return true;
+}
+
+
+/* The same for bytes without a sign, together with a swizzle */
+static bool
+emit_load_shuffled(struct translate_sse *p, struct x86_reg data,
+                   struct x86_reg src,
+                   const struct util_format_description *desc,
+                   const struct translate_element *a,
+                   const unsigned swizzle[4])
+{
+   uint8_t *shuffle = p->shuffles[a - p->translate.key.element];
+
+   if (!(x86_target_caps(p->func) & X86_SSSE3) || desc->channel[0].size != 8)
+      return false;
+
+   memset(shuffle, 0x80, 16);   /* Zero */
+   for (unsigned i = 0; i < 4; ++i)
+      if (swizzle[i] < PIPE_SWIZZLE_0)
+         shuffle[i * 4] = swizzle[i];
+
+   emit_load_sse2(p, data, src, desc->nr_channels);
+   ssse3_pshufb(p->func, data,
+                x86_make_disp(p->machine_EDI, get_offset(p, shuffle)));
+   return true;
+}
+
+
 static bool
 translate_attr_convert(struct translate_sse *p,
                        const struct translate_element *a,
@@ -496,7 +567,7 @@ translate_attr_convert(struct translate_sse *p,
    const struct util_format_description *output_desc =
       util_format_description(a->output_format);
    unsigned i;
-   bool id_swizzle = true;
+   bool id_swizzle = true, extended;
    unsigned swizzle[4] =
       { PIPE_SWIZZLE_NONE, PIPE_SWIZZLE_NONE,
         PIPE_SWIZZLE_NONE, PIPE_SWIZZLE_NONE };
@@ -547,12 +618,20 @@ translate_attr_convert(struct translate_sse *p,
          case UTIL_FORMAT_TYPE_UNSIGNED:
             if (!(x86_target_caps(p->func) & X86_SSE2))
                return false;
-            emit_load_sse2(p, dataXMM, src,
-                           input_desc->channel[0].size *
-                           input_desc->nr_channels >> 3);
+            extended = false;
+            if (!id_swizzle)
+               extended = id_swizzle =
+                  emit_load_shuffled(p, dataXMM, src, input_desc, a, swizzle);
+            if (!extended)
+               extended = emit_load_extended(p, dataXMM, src, input_desc);
+            if (!extended)
+               emit_load_sse2(p, dataXMM, src,
+                              input_desc->channel[0].size *
+                              input_desc->nr_channels >> 3);
 
-            /* TODO: add support for SSE4.1 pmovzx */
-            switch (input_desc->channel[0].size) {
+            switch (extended ? 0 : input_desc->channel[0].size) {
+            case 0:
+               break;
             case 8:
                /* TODO: this may be inefficient due to get_identity() being
                 *  used both as a float and integer register.
@@ -610,12 +689,15 @@ translate_attr_convert(struct translate_sse *p,
          case UTIL_FORMAT_TYPE_SIGNED:
             if (!(x86_target_caps(p->func) & X86_SSE2))
                return false;
-            emit_load_sse2(p, dataXMM, src,
-                           input_desc->channel[0].size *
-                           input_desc->nr_channels >> 3);
+            extended = emit_load_extended(p, dataXMM, src, input_desc);
+            if (!extended)
+               emit_load_sse2(p, dataXMM, src,
+                              input_desc->channel[0].size *
+                              input_desc->nr_channels >> 3);
 
-            /* TODO: add support for SSE4.1 pmovsx */
-            switch (input_desc->channel[0].size) {
+            switch (extended ? 0 : input_desc->channel[0].size) {
+            case 0:
+               break;
             case 8:
                sse2_punpcklbw(p->func, dataXMM, dataXMM);
                sse2_punpcklbw(p->func, dataXMM, dataXMM);

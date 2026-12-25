@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 
 /*
- * Compiles vertex shaders to SSE2 code.
+ * Compiles vertex shaders to SSE2 code, with a few instructions of SSE4.1 if the processor has them.
+ * blendvps is not among them: it was no faster than three logical instructions on a Core 2.
  *
  * Four vertices are shaded at once. Each channel of each register has a slot of four floats in the
  * machine, and the eight SSE registers cache slots. Conditions are masks: both branches run, and
@@ -152,6 +153,7 @@ struct compiler {
    const struct tgsi_shader_info *info;
    struct x86_function *f;
    const struct vs_sse_options *options;
+   bool sse41;
    bool failed;
    unsigned now;                  /* Instruction */
    unsigned stamp;
@@ -838,19 +840,22 @@ call(struct compiler *c, helper h, int a, int b)
    return copy(c, c->args);
 }
 
-enum rounding { ROUND_DOWN, ROUND_ZERO, ROUND_EVEN };
-
+/* Not round_up without SSE4.1 */
 static void
-round_register(struct compiler *c, int r, enum rounding mode)
+round_register(struct compiler *c, int r, enum sse_round mode)
 {
    struct x86_function *f = c->f;
+   if (c->sse41) {
+      sse41_roundps(f, xmm(r), xmm(r), mode);
+      return;
+   }
    const int u = grab(c), m = grab(c);
-   if (mode == ROUND_EVEN)
+   if (mode == round_nearest)
       sse2_cvtps2dq(f, xmm(u), xmm(r));
    else
       sse2_cvttps2dq(f, xmm(u), xmm(r));
    sse2_cvtdq2ps(f, xmm(u), xmm(u));
-   if (mode == ROUND_DOWN) {
+   if (mode == round_down) {
       sse_movaps(f, xmm(m), xmm(r));
       sse_cmpps(f, xmm(m), xmm(u), cc_LessThan);
       with_slot(c, sse_andps, m, c->one);
@@ -869,11 +874,32 @@ round_register(struct compiler *c, int r, enum rounding mode)
    release(c, m);
 }
 
+/* A rounded copy of a source, in a locked register */
+static int
+load_rounded(struct compiler *c, const struct tgsi_full_src_register *s, unsigned chan, enum sse_round mode)
+{
+   if (c->sse41 && !s->Register.Absolute && !s->Register.Negate) {
+      const int slot = source_slot(c, s, chan);
+      need(c, slot);
+      const int r = grab(c);
+      sse41_roundps(c->f, xmm(r), place(c, slot), mode);
+      return r;
+   }
+   const int r = load(c, s, chan);
+   round_register(c, r, mode);
+   return r;
+}
+
 /* Integers that are not above the numbers */
 static void
 floor_to_int(struct compiler *c, int r)
 {
    struct x86_function *f = c->f;
+   if (c->sse41) {
+      sse41_roundps(f, xmm(r), xmm(r), round_down);
+      sse2_cvttps2dq(f, xmm(r), xmm(r));
+      return;
+   }
    const int t = grab(c), u = grab(c);
    sse2_cvttps2dq(f, xmm(t), xmm(r));
    sse2_cvtdq2ps(f, xmm(u), xmm(t));
@@ -1105,6 +1131,20 @@ binary_helper(enum tgsi_opcode op)
    }
 }
 
+/* Integer instructions that came with SSE4.1 */
+static sse_op
+integer_op(enum tgsi_opcode op)
+{
+   switch (op) {
+   case TGSI_OPCODE_UMUL: return sse41_pmulld;
+   case TGSI_OPCODE_UMIN: return sse41_pminud;
+   case TGSI_OPCODE_UMAX: return sse41_pmaxud;
+   case TGSI_OPCODE_IMIN: return sse41_pminsd;
+   case TGSI_OPCODE_IMAX: return sse41_pmaxsd;
+   default: return NULL;
+   }
+}
+
 /* Like load for the first operand, without a copy if nobody needs the old value any more */
 static bool
 can_take(struct compiler *c, const struct tgsi_full_instruction *inst, unsigned source, unsigned chan)
@@ -1282,18 +1322,19 @@ compile_channel(struct compiler *c, const struct tgsi_full_instruction *inst, un
       blend(c, m, r, xmm(t));
       release(c, t);
       return m;
-   case TGSI_OPCODE_FLR: r = load(c, a, chan); round_register(c, r, ROUND_DOWN); return r;
-   case TGSI_OPCODE_TRUNC: r = load(c, a, chan); round_register(c, r, ROUND_ZERO); return r;
-   case TGSI_OPCODE_ROUND: r = load(c, a, chan); round_register(c, r, ROUND_EVEN); return r;
+   case TGSI_OPCODE_FLR: return load_rounded(c, a, chan, round_down);
+   case TGSI_OPCODE_TRUNC: return load_rounded(c, a, chan, round_zero);
+   case TGSI_OPCODE_ROUND: return load_rounded(c, a, chan, round_nearest);
    case TGSI_OPCODE_CEIL:
+      if (c->sse41)
+         return load_rounded(c, a, chan, round_up);
       r = load(c, a, chan);
       with_slot(c, sse_xorps, r, c->sign);
-      round_register(c, r, ROUND_DOWN);
+      round_register(c, r, round_down);
       with_slot(c, sse_xorps, r, c->sign);
       return r;
    case TGSI_OPCODE_FRC:
-      m = load(c, a, chan);
-      round_register(c, m, ROUND_DOWN);
+      m = load_rounded(c, a, chan, round_down);
       r = load(c, a, chan);
       sse_subps(f, xmm(r), xmm(m));
       release(c, m);
@@ -1339,10 +1380,18 @@ compile_channel(struct compiler *c, const struct tgsi_full_instruction *inst, un
       return r;
    case TGSI_OPCODE_UMAD:
       r = load(c, a, chan);
-      r = call(c, h_umul, r, load(c, b, chan));
+      if (c->sse41)
+         apply(c, sse41_pmulld, r, b, chan);
+      else
+         r = call(c, h_umul, r, load(c, b, chan));
       apply(c, sse2_paddd, r, d, chan);
       return r;
    default:
+      if (c->sse41 && integer_op(op)) {
+         r = load_first(c, inst, 0, chan);
+         apply(c, integer_op(op), r, b, chan);
+         return r;
+      }
       if (binary_helper(op)) {
          r = load(c, a, chan);
          return call(c, binary_helper(op), r, load(c, b, chan));
@@ -1419,13 +1468,11 @@ compile_special(struct compiler *c, const struct tgsi_full_instruction *inst)
       break;
    case TGSI_OPCODE_EXP:
       if (mask & 1) {
-         r = load(c, a, 0);
-         round_register(c, r, ROUND_DOWN);
+         r = load_rounded(c, a, 0, round_down);
          result(c, 0, call(c, h_ex2, r, -1));
       }
       if (mask & 2) {
-         t = load(c, a, 0);
-         round_register(c, t, ROUND_DOWN);
+         t = load_rounded(c, a, 0, round_down);
          r = load(c, a, 0);
          sse_subps(f, xmm(r), xmm(t));
          release(c, t);
@@ -1440,7 +1487,7 @@ compile_special(struct compiler *c, const struct tgsi_full_instruction *inst)
       result(c, 2, call(c, h_lg2, r, -1));
       if (mask & 3) {
          r = copy(c, c->result + 2);
-         round_register(c, r, ROUND_DOWN);
+         round_register(c, r, round_down);
          result(c, 0, r);
       }
       if (mask & 2) {
@@ -2627,6 +2674,7 @@ create_variant(struct vs_sse *shader, const struct draw_buffer_info *constants, 
    if (!vs)
       return NULL;
    struct compiler c = {.vs = vs, .shader = shader, .info = info, .options = &shader->options, .constants = constants};
+   c.sse41 = util_get_cpu_caps()->has_sse4_1;
    vs->instance = vs->vertex = vs->vertex_nobase = vs->base_vertex = -1;
 
    c.state_out = (info->file_max[TGSI_FILE_TEMPORARY] + 1) * 4;

@@ -1564,6 +1564,94 @@ void sse2_pcmpgtd(struct x86_function *p,
 }
 
 /***********************************************************************
+ * SSE3, SSSE3 and SSE4.1 instructions
+ */
+void sse3_lddqu( struct x86_function *p, struct x86_reg dst, struct x86_reg src )
+{
+   DUMP_RR(dst, src);
+   emit_3ub(p, 0xf2, X86_TWOB, 0xf0);
+   emit_modrm(p, dst, src);
+}
+
+static void emit_0f38( struct x86_function *p, unsigned char op,
+                       struct x86_reg dst, struct x86_reg src )
+{
+   emit_3ub(p, 0x66, X86_TWOB, 0x38);
+   emit_1ub(p, op);
+   emit_modrm(p, dst, src);
+}
+
+void ssse3_pshufb( struct x86_function *p, struct x86_reg dst, struct x86_reg src )
+{
+   DUMP_RR(dst, src);
+   emit_0f38(p, 0x00, dst, src);
+}
+
+void sse41_pmovsxbd( struct x86_function *p, struct x86_reg dst, struct x86_reg src )
+{
+   DUMP_RR(dst, src);
+   emit_0f38(p, 0x21, dst, src);
+}
+
+void sse41_pmovsxwd( struct x86_function *p, struct x86_reg dst, struct x86_reg src )
+{
+   DUMP_RR(dst, src);
+   emit_0f38(p, 0x23, dst, src);
+}
+
+void sse41_pmovzxbd( struct x86_function *p, struct x86_reg dst, struct x86_reg src )
+{
+   DUMP_RR(dst, src);
+   emit_0f38(p, 0x31, dst, src);
+}
+
+void sse41_pmovzxwd( struct x86_function *p, struct x86_reg dst, struct x86_reg src )
+{
+   DUMP_RR(dst, src);
+   emit_0f38(p, 0x33, dst, src);
+}
+
+void sse41_pminsd( struct x86_function *p, struct x86_reg dst, struct x86_reg src )
+{
+   DUMP_RR(dst, src);
+   emit_0f38(p, 0x39, dst, src);
+}
+
+void sse41_pminud( struct x86_function *p, struct x86_reg dst, struct x86_reg src )
+{
+   DUMP_RR(dst, src);
+   emit_0f38(p, 0x3b, dst, src);
+}
+
+void sse41_pmaxsd( struct x86_function *p, struct x86_reg dst, struct x86_reg src )
+{
+   DUMP_RR(dst, src);
+   emit_0f38(p, 0x3d, dst, src);
+}
+
+void sse41_pmaxud( struct x86_function *p, struct x86_reg dst, struct x86_reg src )
+{
+   DUMP_RR(dst, src);
+   emit_0f38(p, 0x3f, dst, src);
+}
+
+void sse41_pmulld( struct x86_function *p, struct x86_reg dst, struct x86_reg src )
+{
+   DUMP_RR(dst, src);
+   emit_0f38(p, 0x40, dst, src);
+}
+
+void sse41_roundps( struct x86_function *p, struct x86_reg dst, struct x86_reg src,
+                    enum sse_round mode )
+{
+   DUMP_RRI(dst, src, mode);
+   emit_3ub(p, 0x66, X86_TWOB, 0x3a);
+   emit_1ub(p, 0x08);
+   emit_modrm(p, dst, src);
+   emit_1ub(p, mode | 8); /* No exception for inexact results */
+}
+
+/***********************************************************************
  * x87 instructions
  */
 static void note_x87_pop( struct x86_function *p )
@@ -2215,6 +2303,8 @@ static void x86_init_func_common( struct x86_function *p )
       p->caps |= X86_SSE2;
    if(util_get_cpu_caps()->has_sse3)
       p->caps |= X86_SSE3;
+   if(util_get_cpu_caps()->has_ssse3)
+      p->caps |= X86_SSSE3;
    if(util_get_cpu_caps()->has_sse4_1)
       p->caps |= X86_SSE4_1;
    p->csr = p->store;
