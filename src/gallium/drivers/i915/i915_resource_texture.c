@@ -939,15 +939,6 @@ unmap_upload(struct i915_context *i915, struct i915_transfer *transfer)
    x += (offset & 3) / cpp;
    offset &= ~3;
 
-   /* Drawing has to finish with the texture. After a flush or another copy
-    * there is none.
-    */
-   if (!(i915->flush_dirty & I915_FLUSH_CACHE)) {
-      if (BEGIN_BATCH(1))
-         OUT_BATCH(MI_FLUSH);
-      else
-         FLUSH_BATCH(NULL, I915_FLUSH_ASYNC);
-   }
    i915_copy_blit(i915, cpp, transfer->b.stride, transfer->upload->buffer,
                   transfer->upload_offset, tex->stride, tex->buffer, offset, 0,
                   0, x, box->y / util_format_get_blockheight(format), width,

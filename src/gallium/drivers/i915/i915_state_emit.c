@@ -514,4 +514,5 @@ i915_emit_hardware_state(struct i915_context *i915)
    i915->dynamic_dirty = 0;
    i915->static_dirty = 0;
    i915->flush_dirty = 0;
+   i915->unflushed_drawing = true; /* What follows is drawing */
 }

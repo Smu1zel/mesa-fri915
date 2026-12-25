@@ -309,6 +309,9 @@ struct i915_context {
    unsigned static_dirty : 4;
    unsigned flush_dirty : 2;
 
+   /* This batch has drawn since its last flush. */
+   bool unflushed_drawing;
+
    struct i915_winsys_buffer *validation_buffers[2 + 1 + I915_SAMPLERS];
    int num_validation_buffers;
 

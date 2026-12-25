@@ -86,6 +86,7 @@ i915_flush(struct i915_context *i915, struct pipe_fence_handle **fence,
    /* The WDDM submission format requires a self-contained 3D stream
     * even when the next draw reuses the same color buffer. */
    i915->flush_dirty = batch->iws->require_draw_flush ? I915_FLUSH_CACHE : 0;
+   i915->unflushed_drawing = false;
    i915->fired_vertices += i915->queued_vertices;
    i915->queued_vertices = 0;
 }
