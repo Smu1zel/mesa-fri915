@@ -27,7 +27,8 @@ enum { FENCES = 32 };
 struct attached {
    D3DKMT_HANDLE handle;
    HANDLE resource;
-   bool dead;
+   bool dead;     /* Freed with its resource, but still in use here */
+   bool released; /* The other way round */
 };
 
 struct umd_runtime {
@@ -151,7 +152,7 @@ bool umd_runtime_adopt(struct umd_runtime *r, D3DKMT_HANDLE handle, HANDLE resou
       r->attached = list;
       r->max_attached = max;
    }
-   r->attached[r->nr_attached++] = (struct attached){handle, resource, false};
+   r->attached[r->nr_attached++] = (struct attached){handle, resource, false, false};
    return true;
 }
 
@@ -197,6 +198,7 @@ static void release(void *ptr, unsigned handle)
    struct attached *a = find(r, handle);
    if (a) {
       if (a->dead) forget(r, a);
+      else a->released = true;
       return; /* umd_runtime_destroy frees it */
    }
    D3DDDICB_DEALLOCATE d = {0};
@@ -212,8 +214,17 @@ HRESULT umd_runtime_destroy(struct umd_runtime *r, HANDLE resource)
 {
    D3DDDICB_DEALLOCATE d = {0};
    d.hResource = resource;
-   for (unsigned i = 0; i < r->nr_attached; i++)
-      if (r->attached[i].resource == resource) r->attached[i].dead = true;
+   for (unsigned i = 0; i < r->nr_attached;) {
+      struct attached *a = &r->attached[i];
+      if (a->resource == resource) {
+         if (a->released) {
+            forget(r, a); /* Puts another one here */
+            continue;
+         }
+         a->dead = true;
+      }
+      i++;
+   }
    const HRESULT hr = r->cb.pfnDeallocateCb(r->device, &d);
    check(r, "Deallocate resource", hr);
    return hr;
