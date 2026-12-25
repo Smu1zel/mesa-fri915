@@ -362,13 +362,16 @@ i9x5_texture_layout_cube(struct i915_texture *tex)
    for (level = 0; level <= pt->last_level; level++)
       i915_texture_set_level_info(tex, level, 6);
 
+   /* In pixels, because the last levels of a compressed map are smaller than a block. */
    for (face = 0; face < 6; face++) {
-      unsigned x = initial_offsets[face][0] * nblocks;
-      unsigned y = initial_offsets[face][1] * nblocks;
-      unsigned d = nblocks;
+      unsigned x = initial_offsets[face][0] * width;
+      unsigned y = initial_offsets[face][1] * width;
+      unsigned d = width;
 
       for (level = 0; level <= pt->last_level; level++) {
-         i915_texture_set_image_offset(tex, level, face, x, y);
+         i915_texture_set_image_offset(tex, level, face,
+                                       x / util_format_get_blockwidth(pt->format),
+                                       y / util_format_get_blockheight(pt->format));
          d >>= 1;
          x += step_offsets[face][0] * d;
          y += step_offsets[face][1] * d;
