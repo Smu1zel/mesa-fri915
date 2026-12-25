@@ -151,8 +151,8 @@ struct i915_state {
    unsigned immediate[I915_MAX_IMMEDIATE];
    unsigned dynamic[I915_MAX_DYNAMIC];
 
-   /** number of constants passed in through a constant buffer */
-   uint32_t num_user_constants[PIPE_SHADER_TYPES];
+   /** bytes of constants passed in through a constant buffer */
+   uint32_t constants_size[PIPE_SHADER_TYPES];
 
    /* texture sampler state */
    unsigned sampler[I915_SAMPLERS][3];

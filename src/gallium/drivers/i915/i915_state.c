@@ -818,7 +818,7 @@ i915_set_constant_buffer(struct pipe_context *pipe,
 {
    struct i915_context *i915 = i915_context(pipe);
    struct pipe_resource *buf = cb ? cb->buffer : NULL;
-   unsigned new_num = 0;
+   unsigned new_size = 0;
    bool diff = true;
 
    /* XXX don't support geom shaders now */
@@ -835,12 +835,17 @@ i915_set_constant_buffer(struct pipe_context *pipe,
       struct i915_buffer *ibuf = i915_buffer(buf);
       struct pipe_resource *old_buf = i915->constants[shader];
       struct i915_buffer *old = old_buf ? i915_buffer(old_buf) : NULL;
-      unsigned old_num = i915->current.num_user_constants[shader];
+      unsigned old_size = i915->current.constants_size[shader];
 
-      new_num = ibuf->b.width0 / 4 * sizeof(float);
+      /* The buffer may hold much more than these constants. Draw needs the size to keep
+       * relative addresses from reading behind them.
+       */
+      new_size = ibuf->b.width0;
+      if (!cb->user_buffer)
+         new_size = MIN2(cb->buffer_size, new_size - MIN2(cb->buffer_offset, new_size));
 
-      if (old_num == new_num) {
-         if (old_num == 0)
+      if (old_size == new_size) {
+         if (old_size == 0)
             diff = false;
 #if 0
          /* XXX no point in running this code since st/mesa only uses user buffers */
@@ -852,7 +857,7 @@ i915_set_constant_buffer(struct pipe_context *pipe,
 #endif
       }
    } else {
-      diff = i915->current.num_user_constants[shader] != 0;
+      diff = i915->current.constants_size[shader] != 0;
    }
 
    if (take_ownership) {
@@ -861,7 +866,7 @@ i915_set_constant_buffer(struct pipe_context *pipe,
    } else {
       pipe_resource_reference(&i915->constants[shader], buf);
    }
-   i915->current.num_user_constants[shader] = new_num;
+   i915->current.constants_size[shader] = new_size;
    i915->constants_offset[shader] =
       cb && !cb->user_buffer ? cb->buffer_offset : 0;
 
