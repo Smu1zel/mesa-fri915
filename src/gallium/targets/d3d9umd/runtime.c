@@ -325,7 +325,11 @@ bool umd_runtime_passed(struct umd_runtime *r, unsigned sequence)
    if ((int)(r->completed - sequence) >= 0) return true;
    /* If a newer submission has taken the buffer, ask for the oldest that still has its own. */
    if (r->submitted - sequence >= FENCES) sequence = r->submitted - FENCES + 1;
-   if (!idle(r, r->fence[sequence % FENCES])) return false;
+   /* On a lost device nothing would ever finish, so only a busy buffer counts. */
+   void *data;
+   const HRESULT hr = try_lock(r, r->fence[sequence % FENCES], true, false, &data);
+   if (hr == STILL_DRAWING) return false;
+   if (check(r, "Poll", hr)) unlock(r, r->fence[sequence % FENCES]);
    r->completed = sequence;
    return true;
 }
