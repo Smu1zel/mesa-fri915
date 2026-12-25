@@ -1159,6 +1159,8 @@ i915_texture_create(struct pipe_screen *screen,
    return &tex->b;
 
 fail:
+   for (unsigned i = 0; i < ARRAY_SIZE(tex->image_offset); i++)
+      FREE(tex->image_offset[i]);
    FREE(tex);
    return NULL;
 }
