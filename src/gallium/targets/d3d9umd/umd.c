@@ -1551,7 +1551,14 @@ static HRESULT APIENTRY state_set(HANDLE h, D3DDDIARG_STATESET *arg)
       free(s);
       break;
    case D3DHAL_STATESETEXECUTE:
-      if (s && s->block) hr = NineStateBlock9_Apply(s->block);
+      if (s && s->block) {
+         /* Streams of the block replace memory that the program has passed in. */
+         const struct nine_state *b = &s->block->state;
+         hr = NineStateBlock9_Apply(s->block);
+         for (unsigned i = 0; i < ARRAY_SIZE(d->um); i++)
+            if (b->changed.vtxbuf & (1u << i)) d->um[i].data = NULL;
+         if (b->changed.group & NINE_STATE_IDXBUF) d->um_index = NULL;
+      }
       break;
    case D3DHAL_STATESETCAPTURE:
       if (s && s->block) hr = NineStateBlock9_Capture(s->block);
