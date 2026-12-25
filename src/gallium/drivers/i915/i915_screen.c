@@ -71,6 +71,9 @@ i915_get_name(struct pipe_screen *screen)
    case PCI_CHIP_I915_G:
       chipset = "915G";
       break;
+   case PCI_CHIP_E7221_G:
+      chipset = "E7221";
+      break;
    case PCI_CHIP_I915_GM:
       chipset = "915GM";
       break;
@@ -532,6 +535,7 @@ i915_screen_create(struct i915_winsys *iws)
 
    switch (iws->pci_id) {
    case PCI_CHIP_I915_G:
+   case PCI_CHIP_E7221_G:
    case PCI_CHIP_I915_GM:
       is->is_i945 = false;
       break;
