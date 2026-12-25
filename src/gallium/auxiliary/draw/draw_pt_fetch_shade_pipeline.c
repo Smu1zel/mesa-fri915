@@ -229,13 +229,34 @@ put_vertices(struct fetch_pipeline_middle_end *fpme, struct vertex_header *verts
 }
 
 
+struct outside {
+   struct pt_post_vs *post_vs;
+   unsigned stride;
+   bool need_pipeline;
+};
+
+static void
+outside(void *cookie, void *output, unsigned count)
+{
+   struct outside *o = cookie;
+   struct draw_vertex_info info = {
+      .verts = (struct vertex_header *)((char *)output - offsetof(struct vertex_header, data)),
+      .vertex_size = o->stride,
+      .stride = o->stride,
+      .count = count,
+   };
+   o->need_pipeline |= draw_pt_post_vs_run(o->post_vs, &info, NULL);
+}
+
+
 static bool
 draw_vertex_shader_run(struct fetch_pipeline_middle_end *fpme,
                        struct draw_vertex_shader *vshader,
                        const struct draw_buffer_info *constants,
                        const struct draw_fetch_info *fetch_info,
                        const struct draw_vertex_info *input_verts,
-                       struct draw_vertex_info *output_verts)
+                       struct draw_vertex_info *output_verts,
+                       bool clip, bool *clipped, bool *need_pipeline)
 {
    output_verts->vertex_size = input_verts->vertex_size;
    output_verts->stride = input_verts->vertex_size;
@@ -245,6 +266,22 @@ draw_vertex_shader_run(struct fetch_pipeline_middle_end *fpme,
                                                DRAW_EXTRA_VERTICES_PADDING);
    if (!output_verts->verts)
       return false;
+
+   struct outside o = {.post_vs = fpme->post_vs, .stride = input_verts->vertex_size};
+   struct draw_vs_clip how = {.outside = outside, .cookie = &o};
+   if (clip && vshader->run_clipped && draw_pt_post_vs_simple(fpme->post_vs, &how) &&
+       vshader->run_clipped(vshader,
+                            (const float (*)[4])input_verts->verts->data,
+                            (      float (*)[4])output_verts->verts->data,
+                            constants,
+                            input_verts->count,
+                            input_verts->vertex_size,
+                            input_verts->vertex_size,
+                            fetch_info->elts, &how)) {
+      *clipped = true;
+      *need_pipeline = o.need_pipeline;
+      return true;
+   }
 
    vshader->run_linear(vshader,
                        (const float (*)[4])input_verts->verts->data,
@@ -278,6 +315,7 @@ fetch_pipeline_generic(struct draw_pt_middle_end *middle,
    bool free_prim_info = false;
    unsigned opt = fpme->opt;
    int num_vertex_streams = 1;
+   bool clipped = false, need_pipeline = false;
 
    fetched_vert_info.count = fetch_info->count;
    fetched_vert_info.vertex_size = fpme->vertex_size;
@@ -311,7 +349,11 @@ fetch_pipeline_generic(struct draw_pt_middle_end *middle,
                                   draw->pt.user.constants[PIPE_SHADER_VERTEX],
                                   fetch_info,
                                   vert_info,
-                                  &vs_vert_info))
+                                  &vs_vert_info,
+                                  /* Nobody wants the position from before */
+                                  !gshader && !draw->so.num_targets &&
+                                  !draw_prim_assembler_is_required(draw, prim_info, vert_info),
+                                  &clipped, &need_pipeline))
          return;
 
       put_vertices(fpme, vert_info->verts);
@@ -384,7 +426,7 @@ fetch_pipeline_generic(struct draw_pt_middle_end *middle,
     * will try to access non-existent position output.
     */
    if (draw_current_shader_position_output(draw) != -1) {
-      if (draw_pt_post_vs_run(fpme->post_vs, vert_info, prim_info)) {
+      if (clipped ? need_pipeline : draw_pt_post_vs_run(fpme->post_vs, vert_info, prim_info)) {
          opt |= PT_PIPELINE;
       }
 

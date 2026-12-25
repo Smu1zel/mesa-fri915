@@ -236,6 +236,23 @@ run_sse(struct pt_post_vs *pvs, struct draw_vertex_info *info, bool *need_pipeli
 
 
 bool
+draw_pt_post_vs_simple(const struct pt_post_vs *pvs, struct draw_vs_clip *clip)
+{
+   const struct draw_context *draw = pvs->draw;
+   const unsigned xy = pvs->flags & (DO_CLIP_XY | DO_CLIP_XY_GUARD_BAND);
+   const unsigned z = pvs->flags & (DO_CLIP_FULL_Z | DO_CLIP_HALF_Z);
+   if (!xy || !z || pvs->flags != (xy | z | DO_VIEWPORT) ||
+       draw_current_shader_uses_viewport_index(draw) ||
+       draw_current_shader_num_written_clipdistances(draw) ||
+       draw_current_shader_position_output(draw) == -1)
+      return false;
+   clip->guard_band = xy == DO_CLIP_XY_GUARD_BAND;
+   clip->half_z = z == DO_CLIP_HALF_Z;
+   return true;
+}
+
+
+bool
 draw_pt_post_vs_run(struct pt_post_vs *pvs,
                     struct draw_vertex_info *info,
                     const struct draw_prim_info *prim_info)

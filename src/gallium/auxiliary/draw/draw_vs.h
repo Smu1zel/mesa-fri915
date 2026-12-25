@@ -95,6 +95,14 @@ struct draw_vs_variant {
 };
 
 
+/* The clip test of the usual cases, see draw_pt_post_vs_simple */
+struct draw_vs_clip {
+   bool guard_band, half_z;
+   /* Vertices that are not all inside. output is the data of the first one. */
+   void (*outside)(void *cookie, void *output, unsigned count);
+   void *cookie;
+};
+
 /**
  * Private version of the compiled vertex_shader
  */
@@ -136,6 +144,19 @@ struct draw_vertex_shader {
                       unsigned input_stride,
                       unsigned output_stride,
                       const unsigned *fetch_elts);
+
+   /* The same together with the clip test and the viewport. The output belongs to a vertex_header.
+    * May be NULL, and returns false if it cannot do that.
+    */
+   bool (*run_clipped)(struct draw_vertex_shader *shader,
+                       const float (*input)[4],
+                       float (*output)[4],
+                       const struct draw_buffer_info *constants,
+                       unsigned count,
+                       unsigned input_stride,
+                       unsigned output_stride,
+                       const unsigned *fetch_elts,
+                       const struct draw_vs_clip *clip);
 
    void (*delete)(struct draw_vertex_shader *);
 };

@@ -67,6 +67,8 @@ files_libgallium = files(
   'draw/draw_vertex_header.h',
   'draw/draw_vs.c',
   'draw/draw_vs_exec.c',
+  'draw/draw_vs_sse.c',
+  'draw/draw_vs_sse.h',
   'draw/draw_vs.h',
   'draw/draw_vs_variant.c',
   'driver_ddebug/dd_context.c',

@@ -238,6 +238,12 @@ draw_pt_fetch_create(struct draw_context *draw);
  */
 struct pt_post_vs;
 
+struct draw_vs_clip;
+
+/* Can the vertex shader do the clip test and the viewport itself? */
+bool
+draw_pt_post_vs_simple(const struct pt_post_vs *pvs, struct draw_vs_clip *clip);
+
 bool
 draw_pt_post_vs_run(struct pt_post_vs *pvs,
                     struct draw_vertex_info *info,
