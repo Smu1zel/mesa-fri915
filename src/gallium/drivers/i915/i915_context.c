@@ -75,6 +75,17 @@ i915_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
     */
    i915->dirty &= ~I915_NEW_VS_CONSTANTS;
 
+   /* Direct3D 9 draws the visible part of a point whose center is outside. Lines
+    * stay out of this, as the hardware has no guard band.
+    */
+   const bool point_scissor = info->mode == MESA_PRIM_POINTS && i915->rasterizer &&
+                              i915->rasterizer->templ.point_line_tri_clip;
+   if (i915->point_scissor != point_scissor) {
+      draw_set_driver_clipping(draw, false, false, false, point_scissor);
+      i915->point_scissor = point_scissor;
+      i915->dirty |= I915_NEW_SCISSOR;
+   }
+
    if (i915->dirty)
       i915_update_derived(i915);
 

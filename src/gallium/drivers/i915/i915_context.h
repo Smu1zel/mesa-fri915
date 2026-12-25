@@ -286,6 +286,9 @@ struct i915_context {
    struct pipe_sampler_view *fragment_sampler_views[PIPE_MAX_SAMPLERS];
    struct pipe_viewport_state viewport;
 
+   /* Points may reach into the viewport from outside, and end at its edges */
+   bool point_scissor;
+
    unsigned dirty;
 
    unsigned num_samplers;

@@ -1108,14 +1108,16 @@ i915_bind_rasterizer_state(struct pipe_context *pipe, void *raster)
    if (i915->rasterizer == raster)
       return;
 
+   struct i915_rasterizer_state *state = raster;
+
+   /* This flushes the draw module, whose stages for points and lines then bind
+    * the state that it had before. So the new one has to come after that, or the
+    * next draw still culls like the last one.
+    */
+   draw_set_rasterizer_state(i915->draw, state ? &state->templ : NULL, raster);
+
    const bool centers = i915->rasterizer && !i915->rasterizer->templ.half_pixel_center;
-
-   i915->rasterizer = (struct i915_rasterizer_state *)raster;
-
-   /* pass-through to draw module */
-   draw_set_rasterizer_state(
-      i915->draw, (i915->rasterizer ? &(i915->rasterizer->templ) : NULL),
-      raster);
+   i915->rasterizer = state;
 
    if (centers != (i915->rasterizer && !i915->rasterizer->templ.half_pixel_center))
       i915_update_draw_viewport(i915);

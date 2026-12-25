@@ -398,7 +398,7 @@ i915_init_screen_caps(struct i915_screen *is)
    caps->max_line_width_aa = 7.5;
 
    caps->max_point_size =
-   caps->max_point_size_aa = 255.0;
+   caps->max_point_size_aa = 256.0;
 
    caps->max_texture_anisotropy = 4.0;
 
