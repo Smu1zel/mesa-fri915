@@ -1904,7 +1904,9 @@ static HRESULT APIENTRY present(HANDLE h, const D3DDDIARG_PRESENT *arg)
    struct resource *src = arg->hSrcResource;
    TRACE("Present %p.%u -> %p.%u flags %x interval %d", src, arg->SrcSubResourceIndex,
          arg->hDstResource, arg->DstSubResourceIndex, arg->Flags.Value, arg->FlipInterval);
-   if (src && !src->shown && d->rt && video(src) && src->nr_info == 1 && unfenced(src->nine[0]))
+   /* The kernel needs to know the real format, and a texture of ours is described as 32 bits. */
+   const bool vague = src && src->kind == TEXTURE && !src->attached && util_format_get_blocksize(src->pf) != 4;
+   if (src && !src->shown && d->rt && video(src) && src->nr_info == 1 && (vague || unfenced(src->nine[0])))
       failed("Linear copy", create_linear(d, src, 0, NULL, &src->shown));
    if (src && src->shown) {
       struct pipe_box box;
