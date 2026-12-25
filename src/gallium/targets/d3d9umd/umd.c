@@ -1245,7 +1245,9 @@ static HRESULT copy_levels(struct device *d, struct resource *dst, struct resour
 {
    /* The source may start with larger levels than the destination has. */
    unsigned skip = 0;
-   while (skip + 1 < src->mips && src->info[skip].Width > dst->info[0].Width) skip++;
+   while (skip + 1 < src->mips && (src->info[skip].Width > dst->info[0].Width ||
+                                   src->info[skip].Height > dst->info[0].Height ||
+                                   src->info[skip].Depth > dst->info[0].Depth)) skip++;
    const unsigned src_base = src->nr_info > face * src->mips ? face * src->mips : 0;
    const unsigned dst_base = dst->nr_info > face * dst->mips ? face * dst->mips : 0;
    const int bw = util_format_get_blockwidth(dst->pf), bh = util_format_get_blockheight(dst->pf);
