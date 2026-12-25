@@ -270,6 +270,9 @@ void sse2_pshuflw( struct x86_function *p, struct x86_reg dst, struct x86_reg sr
 void sse2_pshufhw( struct x86_function *p, struct x86_reg dst, struct x86_reg src, uint8_t imm );
 void sse2_pshufd( struct x86_function *p, struct x86_reg dst, struct x86_reg src, uint8_t imm );
 
+void sse2_pcmpeqd( struct x86_function *p, struct x86_reg dst, struct x86_reg src );
+void sse2_paddd( struct x86_function *p, struct x86_reg dst, struct x86_reg src );
+void sse2_psubd( struct x86_function *p, struct x86_reg dst, struct x86_reg src );
 void sse2_pcmpgtd( struct x86_function *p, struct x86_reg dst, struct x86_reg src );
 
 void sse_prefetchnta( struct x86_function *p, struct x86_reg ptr);
@@ -281,6 +284,8 @@ void sse_movntps( struct x86_function *p, struct x86_reg dst, struct x86_reg src
 void sse_addps( struct x86_function *p, struct x86_reg dst, struct x86_reg src );
 void sse_addss( struct x86_function *p, struct x86_reg dst, struct x86_reg src );
 void sse_cvtps2pi( struct x86_function *p, struct x86_reg dst, struct x86_reg src );
+void sse_divps( struct x86_function *p, struct x86_reg dst, struct x86_reg src );
+void sse_sqrtps( struct x86_function *p, struct x86_reg dst, struct x86_reg src );
 void sse_divss( struct x86_function *p, struct x86_reg dst, struct x86_reg src );
 void sse_andnps( struct x86_function *p, struct x86_reg dst, struct x86_reg src );
 void sse_andps( struct x86_function *p, struct x86_reg dst, struct x86_reg src );

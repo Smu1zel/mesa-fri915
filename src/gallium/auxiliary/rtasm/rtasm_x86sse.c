@@ -1024,6 +1024,51 @@ void sse_subps( struct x86_function *p,
    emit_modrm( p, dst, src );
 }
 
+void sse_divps( struct x86_function *p,
+                struct x86_reg dst,
+                struct x86_reg src )
+{
+   DUMP_RR( dst, src );
+   emit_2ub(p, X86_TWOB, 0x5e);
+   emit_modrm( p, dst, src );
+}
+
+void sse_sqrtps( struct x86_function *p,
+                 struct x86_reg dst,
+                 struct x86_reg src )
+{
+   DUMP_RR( dst, src );
+   emit_2ub(p, X86_TWOB, 0x51);
+   emit_modrm( p, dst, src );
+}
+
+void sse2_pcmpeqd( struct x86_function *p,
+                   struct x86_reg dst,
+                   struct x86_reg src )
+{
+   DUMP_RR( dst, src );
+   emit_3ub(p, 0x66, X86_TWOB, 0x76);
+   emit_modrm( p, dst, src );
+}
+
+void sse2_paddd( struct x86_function *p,
+                 struct x86_reg dst,
+                 struct x86_reg src )
+{
+   DUMP_RR( dst, src );
+   emit_3ub(p, 0x66, X86_TWOB, 0xfe);
+   emit_modrm( p, dst, src );
+}
+
+void sse2_psubd( struct x86_function *p,
+                 struct x86_reg dst,
+                 struct x86_reg src )
+{
+   DUMP_RR( dst, src );
+   emit_3ub(p, 0x66, X86_TWOB, 0xfa);
+   emit_modrm( p, dst, src );
+}
+
 void sse_mulps( struct x86_function *p,
                 struct x86_reg dst,
                 struct x86_reg src )
