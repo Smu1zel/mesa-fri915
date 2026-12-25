@@ -99,8 +99,18 @@ update_framebuffer(struct i915_context *i915)
 
       x = tex->image_offset[cbuf_surface->u.tex.level][layer].nblocksx;
       y = tex->image_offset[cbuf_surface->u.tex.level][layer].nblocksy;
+      /* The drawing rectangle has to fit into the depth buffer too, which has
+       * the size of the face or level. So start there, except for a few pixels.
+       */
+      if (depth_surface && (x || y) && tex->tiling == I915_TILE_NONE) {
+         const unsigned cpp = util_format_get_blocksize(tex->b.format);
+         const unsigned start = y * tex->stride + x * cpp;
+         i915->current.cbuf_offset = start & ~63;
+         x = (start & 63) / cpp;
+         y = 0;
+      }
       // Use offset if buffer not within max texture size 2048
-      if (y + i915->framebuffer.height >= (1 << (I915_MAX_TEXTURE_2D_LEVELS - 1))) {
+      else if (y + i915->framebuffer.height >= (1 << (I915_MAX_TEXTURE_2D_LEVELS - 1))) {
          // offset should be multiple of 8 to support TILE_X 
          y1 = (y / 8) * 8;
          y -= y1;
