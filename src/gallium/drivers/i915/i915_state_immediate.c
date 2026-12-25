@@ -138,11 +138,20 @@ upload_S5(struct i915_context *i915)
 #endif
 
    set_immediate(i915, I915_IMMEDIATE_S5, LIS5);
+
+   /* The write mask follows the order of the target's channels when it is
+    * emitted, so another order needs the same value again.
+    */
+   if (i915->dirty & I915_NEW_COLOR_SWIZZLE) {
+      i915->immediate_dirty |= 1 << I915_IMMEDIATE_S5;
+      i915->hardware_dirty |= I915_HW_IMMEDIATE;
+   }
 }
 
 const struct i915_tracked_state i915_upload_S5 = {
    "imm S5", upload_S5,
-   I915_NEW_DEPTH_STENCIL | I915_NEW_BLEND | I915_NEW_RASTERIZER};
+   I915_NEW_DEPTH_STENCIL | I915_NEW_BLEND | I915_NEW_RASTERIZER |
+      I915_NEW_COLOR_SWIZZLE};
 
 /***********************************************************************
  */
