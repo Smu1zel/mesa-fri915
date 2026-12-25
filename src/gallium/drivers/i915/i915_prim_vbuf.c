@@ -193,6 +193,14 @@ i915_vbuf_render_new_buf(struct i915_vbuf_render *i915_render, size_t size)
    i915_render->vbo =
       iws->buffer_create(iws, i915_render->vbo_size, I915_NEW_VERTEX);
    i915_render->vbo_ptr = iws->buffer_map(iws, i915_render->vbo, true);
+
+   /* Without memory only this draw is lost. The next one tries again. */
+   if (i915_render->vbo && !i915_render->vbo_ptr) {
+      iws->buffer_destroy(iws, i915_render->vbo);
+      i915_render->vbo = NULL;
+   }
+   if (!i915_render->vbo)
+      i915_render->vbo_size = 0;
 }
 
 /**
