@@ -72,6 +72,7 @@
 #include "lp_bld_conv.h"
 #include "lp_bld_logic.h"
 #include "lp_bld_intr.h"
+#include "lp_bld_misc.h"
 #include "lp_bld_printf.h"
 #include "lp_bld_format.h"
 #include "lp_bld_limits.h"
@@ -217,6 +218,8 @@ lp_build_float_to_half(struct gallivm_state *gallivm,
      unsigned i;
 
      LLVMTypeRef func_type = LLVMFunctionType(i16t, &f32t, 1, 0);
+     if (gallivm->cache)
+        gallivm->cache->dont_cache = true;
      LLVMValueRef func = lp_build_const_int_pointer(gallivm, func_to_pointer((func_pointer)_mesa_float_to_half));
      func = LLVMBuildBitCast(builder, func, LLVMPointerType(func_type, 0), "_mesa_float_to_half");
 

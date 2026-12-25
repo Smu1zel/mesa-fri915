@@ -78,7 +78,7 @@ get_load_resource(nir_instr *instr)
       /* Some drivers that don't support indirect resource indexing lower
        * derefs to the constant texture_index.
        */
-      return (opaque_resource*)(uintptr_t)tex->texture_index;
+      return (opaque_resource*)((uintptr_t)tex->texture_index + 1);
    }
 
    if (instr->type == nir_instr_type_intrinsic) {

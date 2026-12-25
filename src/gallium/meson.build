@@ -155,8 +155,13 @@ else
   driver_iris = declare_dependency()
 endif
 if with_gallium_i915
-  subdir('winsys/i915/drm')
+  if with_i915_drm
+    subdir('winsys/i915/drm')
+  endif
   subdir('drivers/i915')
+  if host_machine.system() == 'windows'
+    subdir('winsys/i915/wddm')
+  endif
 else
   driver_i915 = declare_dependency()
 endif
@@ -229,6 +234,14 @@ if with_dri
 endif
 if with_platform_haiku
   subdir('frontends/hgl')
+endif
+if with_gallium_st_nine
+  subdir('frontends/nine')
+  if not with_platform_windows
+    subdir('targets/d3dadapter9')
+  elif with_gallium_i915
+    subdir('targets/d3d9umd')
+  endif
 endif
 if with_platform_windows
   if with_opengl

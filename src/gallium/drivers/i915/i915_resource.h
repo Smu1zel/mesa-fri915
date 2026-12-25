@@ -36,6 +36,7 @@ struct i915_screen;
 
 struct i915_context;
 struct i915_screen;
+struct i915_upload;
 
 struct i915_buffer {
    struct pipe_resource b;
@@ -48,6 +49,12 @@ struct i915_transfer {
    /* Base class. */
    struct pipe_transfer b;
    struct pipe_resource *staging_texture;
+
+   /* The new contents of the box if the GPU copies them into the texture. */
+   struct i915_upload *upload;
+   unsigned upload_offset;
+
+   void *map;
 };
 
 #define I915_MAX_TEXTURE_2D_LEVELS 12 /* max 2048x2048 */
@@ -79,7 +86,38 @@ struct i915_texture {
    /* The data is held here:
     */
    struct i915_winsys_buffer *buffer;
+
+   /* Windows lets only the creator of a shared surface map it. */
+   bool map_refused;
+
+   /* Tiled without a fence: neither the CPU nor the blitter finds its pixels. */
+   bool unfenced;
+
+   /* Made elsewhere. Others may look at it at any time. */
+   bool shared;
+
+   /* Which parts of a depth buffer (PIPE_CLEAR_) still hold nothing but the last clear.
+    * Programs often clear one again without having drawn into it. */
+   unsigned clean;
+   uint32_t clean_depth;
+   uint8_t clean_stencil;
+
+   uint8_t *copy;
+   bool copied;
 };
+
+unsigned i915_clear_needed(const struct pipe_surface *surf, unsigned buffers,
+                           double depth, unsigned stencil);
+void i915_clear_done(struct pipe_surface *surf, unsigned buffers, double depth,
+                     unsigned stencil, unsigned x, unsigned y, unsigned width,
+                     unsigned height);
+
+static inline void
+i915_texture_drawn(struct i915_texture *tex)
+{
+   tex->clean = 0;
+   tex->copied = false;
+}
 
 unsigned i915_texture_offset(const struct i915_texture *tex, unsigned level,
                              unsigned layer);
@@ -145,6 +183,8 @@ void *i915_texture_transfer_map(struct pipe_context *pipe,
 
 void i915_texture_transfer_unmap(struct pipe_context *pipe,
                                  struct pipe_transfer *transfer);
+
+void i915_upload_release(struct i915_context *i915, struct i915_upload *upload);
 
 void i915_texture_subdata(struct pipe_context *pipe,
                           struct pipe_resource *resource, unsigned level,

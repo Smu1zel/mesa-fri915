@@ -34,6 +34,10 @@
  */
 
 
+#ifdef GALLIUM_I915
+#include "state_tracker/st_context.h" /* Has to come before windows.h */
+#endif
+
 #include <windows.h>
 
 #include "util/u_debug.h"
@@ -42,6 +46,208 @@
 #include "gdi/gdi_sw_winsys.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_context.h"
+
+#ifdef GALLIUM_I915
+#include "i915/i915_public.h"
+#include "i915/i915_resource.h"
+#include "i915/i915_winsys.h"
+#include "i915/wddm/transport.h"
+#include "i915/wddm/profile.h"
+#include <math.h>
+#include <stdio.h>
+#include "stw_context.h"
+#include "util/os_misc.h"
+#include "util/os_time.h"
+#include "util/u_inlines.h"
+#include "util/u_memory.h"
+static bool use_i915;
+static struct i915_winsys *i915_ws;
+static fri915_stats_fn i915_profile;
+
+static struct pipe_screen *
+create_i915(void)
+{
+   // Keep the bridge loaded for the lifetime of the screen callbacks.
+   static HMODULE bridge;
+   if (!bridge) {
+      /* The bridge is installed next to this DLL, not next to the program. */
+      WCHAR path[MAX_PATH];
+      HMODULE self;
+      if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                              (LPCWSTR)&use_i915, &self))
+         return NULL;
+      DWORD len = GetModuleFileNameW(self, path, ARRAY_SIZE(path));
+      if (!len || len >= ARRAY_SIZE(path))
+         return NULL;
+      WCHAR *name = wcsrchr(path, L'\\');
+      if (!name || (name + 1 - path) + ARRAY_SIZE(L"fri915-kmt.dll") > ARRAY_SIZE(path))
+         return NULL;
+      wcscpy(name + 1, L"fri915-kmt.dll");
+      bridge = LoadLibraryW(path);
+   }
+   i915_open_fn open = bridge ? (i915_open_fn)(void *)GetProcAddress(bridge, "fri915_open") : NULL;
+   struct i915_transport io = {.version = I915_TRANSPORT_VERSION};
+   if (!open || !open(&io))
+      return NULL;
+   i915_profile = (fri915_stats_fn)(void *)GetProcAddress(bridge, "fri915_profile");
+   struct i915_winsys *ws = i915_wddm_create(&io);
+   if (!ws) {
+      io.close(io.device);
+      return NULL;
+   }
+   struct pipe_screen *screen = i915_screen_create(ws);
+   if (screen)
+      i915_ws = ws;
+   else
+      ws->destroy(ws);
+   return screen;
+}
+
+static bool
+presentable(const struct pipe_resource *res)
+{
+   return res && res->width0 && res->height0 &&
+          (res->format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+           res->format == PIPE_FORMAT_B8G8R8X8_UNORM);
+}
+
+static struct stw_shared_surface *
+shared_open_i915(struct pipe_screen *screen, HANDLE share)
+{
+   const struct i915_transport *io = use_i915 ? i915_wddm_transport(i915_ws) : NULL;
+   struct i915_shared *surface = io ? CALLOC_STRUCT(i915_shared) : NULL;
+   /* On failure the surface stays empty: composing then only uses up the token. */
+   if (surface)
+      io->open_shared(io->device, share, surface);
+   return (struct stw_shared_surface *)surface;
+}
+
+static void
+shared_close_i915(struct pipe_screen *screen, struct stw_shared_surface *surface)
+{
+   const struct i915_transport *io = i915_wddm_transport(i915_ws);
+   io->close_shared(io->device, (struct i915_shared *)surface);
+   FREE(surface);
+}
+
+static bool
+vblank_i915(struct pipe_screen *screen)
+{
+   if (!use_i915)
+      return false;
+   const struct i915_transport *io = i915_wddm_transport(i915_ws);
+   return io->vblank && io->vblank(io->device);
+}
+
+/* FRI915_ICD_STATS=<file> writes a line about the frame times every second. */
+static void
+count_frame(void)
+{
+   static int state;
+   static int64_t start, last, worst, square;
+   static unsigned frames;
+   const char *path = state >= 0 ? os_get_option("FRI915_ICD_STATS") : NULL;
+   if (!path) {
+      state = -1;
+      return;
+   }
+   const int64_t now = os_time_get_nano() / 1000, cost = now - last;
+   if (last) {
+      frames++;
+      worst = MAX2(worst, cost);
+      square += cost * cost;
+   } else {
+      start = now;
+   }
+   last = now;
+   if (now - start < 1000000)
+      return;
+   FILE *f = fopen(path, "a");
+   if (f) {
+      const double mean = (double)(now - start) / frames;
+      fprintf(f, "%.1f frames/s, worst %.1f ms, deviation %.2f ms\n", 1e6 / mean, worst / 1e3,
+              sqrt(MAX2((double)square / frames - mean * mean, 0)) / 1e3);
+      fclose(f);
+   }
+   start = now;
+   worst = square = frames = 0;
+}
+
+/* With desktop composition on, a window can't be drawn to directly. */
+static void
+compose_i915(struct pipe_screen *screen, struct pipe_resource *res,
+             struct stw_shared_surface *dest, LPCRECT rect, ULONGLONG token)
+{
+   const struct i915_transport *io = i915_wddm_transport(i915_ws);
+   struct stw_context *current = stw_current_context();
+   struct i915_frame frame = {.token = token};
+   struct fri915_stats *stats = i915_profile ? i915_profile(sizeof(*stats)) : NULL;
+   count_frame();
+   if (current)
+      current->st->pipe->flush(current->st->pipe, NULL, 0);
+   if (presentable(res)) {
+      frame.handle = i915_wddm_handle(i915_texture(res)->buffer);
+      frame.pitch = i915_texture(res)->stride;
+      frame.width = MIN2(res->width0, (unsigned)MAX2(rect->right - rect->left, 0));
+      frame.height = MIN2(res->height0, (unsigned)MAX2(rect->bottom - rect->top, 0));
+      frame.x = rect->left;
+      frame.y = rect->top;
+   }
+   if (io->compose(io->device, &frame, (struct i915_shared *)dest) && stats && stats->active)
+      stats->presents++;
+}
+
+static bool
+luid_i915(struct pipe_screen *screen, HDC dc, LUID *luid)
+{
+   if (!use_i915)
+      return false;
+   const struct i915_transport *io = i915_wddm_transport(i915_ws);
+   luid->LowPart = io->luid[0];
+   luid->HighPart = (LONG)io->luid[1];
+   return true;
+}
+
+static void
+present_i915(struct pipe_context *ctx, struct pipe_resource *res, HDC dc)
+{
+   if (!ctx || !presentable(res))
+      return;
+   struct fri915_stats *stats = i915_profile ? i915_profile(sizeof(*stats)) : NULL;
+   count_frame();
+   ctx->flush(ctx, NULL, 0);
+   if (i915_wddm_present(i915_ws, i915_texture(res)->buffer, WindowFromDC(dc),
+                         res->width0, res->height0)) {
+      if (stats && stats->active)
+         stats->presents++;
+      return;
+   }
+   /* Bitmaps and other targets without a window go through GDI. */
+   struct pipe_transfer *transfer = NULL;
+   void *pixels = pipe_texture_map(ctx, res, 0, 0, PIPE_MAP_READ,
+                                   0, 0, res->width0, res->height0, &transfer);
+   if (!pixels)
+      return;
+   BITMAPINFO info = {0};
+   info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+   info.bmiHeader.biWidth = transfer->stride / 4;
+   info.bmiHeader.biHeight = -(LONG)res->height0;
+   info.bmiHeader.biPlanes = 1;
+   info.bmiHeader.biBitCount = 32;
+   int64_t start = stats && stats->active ? fri915_now() : 0;
+   int lines = SetDIBitsToDevice(dc, 0, 0, res->width0, res->height0, 0, 0,
+                                 0, res->height0, pixels, &info, DIB_RGB_COLORS);
+   if (stats && stats->active) {
+      stats->gdi += fri915_now() - start;
+      stats->presents++;
+      if (!lines) stats->errors++;
+   }
+   if (!lines)
+      fprintf(stderr, "i915 GDI present failed\n");
+   pipe_texture_unmap(ctx, transfer);
+}
+#endif
 
 #ifdef GALLIUM_SOFTPIPE
 #include "softpipe/sp_texture.h"
@@ -119,6 +325,20 @@ wgl_screen_create(HDC hDC)
    struct sw_winsys *winsys;
    UNUSED bool sw_only = debug_get_bool_option("LIBGL_ALWAYS_SOFTWARE", false);
 
+#ifdef GALLIUM_I915
+   const char *name = debug_get_option("GALLIUM_DRIVER", "");
+   if (!sw_only && (!name[0] || !strcmp(name, "i915"))) {
+      struct pipe_screen *screen = create_i915();
+      if (screen) {
+         created_driver_name = "i915";
+         use_i915 = true;
+         return screen;
+      }
+      fprintf(stderr, "Cannot open Fri915 WDDM screen\n");
+      if (name[0])
+         return NULL;
+   }
+#endif
    winsys = gdi_create_sw_winsys(gdi_sw_acquire_hdc_by_value, gdi_sw_release_hdc_by_value);
    if (!winsys)
       return NULL;
@@ -163,6 +383,12 @@ wgl_present(struct pipe_screen *screen,
             struct pipe_resource *res,
             HDC hDC)
 {
+#ifdef GALLIUM_I915
+   if (use_i915) {
+      present_i915(ctx, res, hDC);
+      return;
+   }
+#endif
    /* This will fail if any interposing layer (trace, debug, etc) has
     * been introduced between the gallium frontends and the pipe driver.
     *
@@ -209,7 +435,7 @@ wgl_present(struct pipe_screen *screen,
 }
 
 
-#if WINVER >= 0xA00
+#if WINVER >= 0xA00 && !defined(GALLIUM_I915)
 static bool
 wgl_get_adapter_luid(struct pipe_screen* screen,
    HDC hDC,
@@ -246,16 +472,27 @@ wgl_get_name(void)
 static const struct stw_winsys stw_winsys = {
    &wgl_screen_create,
    &wgl_present,
-#if WINVER >= 0xA00
+#ifdef GALLIUM_I915
+   &luid_i915,
+#elif WINVER >= 0xA00
    &wgl_get_adapter_luid,
 #else
    NULL, /* get_adapter_luid */
 #endif
+#ifdef GALLIUM_I915
+   &shared_open_i915,
+   &shared_close_i915,
+   &compose_i915,
+#else
    NULL, /* shared_surface_open */
    NULL, /* shared_surface_close */
    NULL, /* compose */
+#endif
    &wgl_create_framebuffer,
    &wgl_get_name,
+#ifdef GALLIUM_I915
+   &vblank_i915,
+#endif
 };
 
 

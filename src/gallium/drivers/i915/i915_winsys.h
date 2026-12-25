@@ -83,6 +83,10 @@ struct i915_winsys_batchbuffer {
 struct i915_winsys {
 
    unsigned pci_id; /**< PCI ID for the device */
+   bool require_draw_flush; /**< Start each new 3D batch with a cache flush. */
+   /** There are tiled surfaces but no fences, so only the 3D engine can use them. */
+   bool unfenced_tiles;
+   bool append_vertices; /**< A mapped vertex buffer outlives a batch. */
 
    /**
     * Batchbuffer functions.
@@ -214,6 +218,13 @@ struct i915_winsys {
     */
    bool (*buffer_is_busy)(struct i915_winsys *iws,
                           struct i915_winsys_buffer *buffer);
+
+   /**
+    * Optional: check if commands that were not sent yet use a buffer. Linear
+    * textures are then updated on the GPU instead of waiting for it.
+    */
+   bool (*batchbuffer_uses)(struct i915_winsys_batchbuffer *batch,
+                            struct i915_winsys_buffer *buffer);
    /*@}*/
 
    /**
@@ -238,6 +249,17 @@ struct i915_winsys {
     */
    int (*fence_finish)(struct i915_winsys *iws,
                        struct pipe_fence_handle *fence);
+   /*@}*/
+
+   /**
+    * Optional: keep compiled vertex shaders for the next run. The result of
+    * shader_load is freed with free().
+    */
+   /*@{*/
+   void *(*shader_load)(struct i915_winsys *iws, const uint8_t key[32],
+                        size_t *size);
+   void (*shader_store)(struct i915_winsys *iws, const uint8_t key[32],
+                        const void *data, size_t size);
    /*@}*/
 
    /**

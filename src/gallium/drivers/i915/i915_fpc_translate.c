@@ -135,6 +135,10 @@ src_vector(struct i915_fp_compile *p,
    uint32_t src = 0, sem_name, sem_ind;
 
    switch (source->Register.File) {
+   case TGSI_FILE_NULL:
+      /* Only 0 and 1 */
+      src = UREG(REG_TYPE_R, 0);
+      break;
    case TGSI_FILE_TEMPORARY:
       if (source->Register.Index >= I915_MAX_TEMPORARY) {
          i915_program_error(p, "Exceeded max temporary reg");
@@ -514,6 +518,20 @@ i915_translate_instruction(struct i915_fp_compile *p,
       emit_simple_arith(p, inst, A0_DP4, 2, fs);
       break;
 
+   case TGSI_OPCODE_DST:
+      src0 = src_vector(p, &inst->Src[0], fs);
+      src1 = src_vector(p, &inst->Src[1], fs);
+
+      /* result[0] = 1    * 1;
+       * result[1] = a[1] * b[1];
+       * result[2] = a[2] * 1;
+       * result[3] = 1    * b[3];
+       */
+      i915_emit_arith(p, A0_MUL, get_result_vector(p, &inst->Dst[0]),
+                      get_result_flags(inst), 0, swizzle(src0, ONE, Y, Z, ONE),
+                      swizzle(src1, ONE, Y, ONE, W), 0);
+      break;
+
    case TGSI_OPCODE_END:
       /* no-op */
       break;
@@ -566,6 +584,37 @@ i915_translate_instruction(struct i915_fp_compile *p,
       i915_emit_arith(p, A0_LOG, get_result_vector(p, &inst->Dst[0]),
                       get_result_flags(inst), 0, swizzle(src0, X, X, X, X), 0,
                       0);
+      break;
+
+   case TGSI_OPCODE_LIT:
+      src0 = src_vector(p, &inst->Src[0], fs);
+      tmp = i915_get_utemp(p);
+
+      /* tmp = max( a.xyzw, a.00zw )
+       * XXX: Clamp tmp.w to -128..128
+       * tmp.y = log(tmp.y)
+       * tmp.y = tmp.w * tmp.y
+       * tmp.y = exp(tmp.y)
+       * result = cmp (a.11-x1, a.1x01, a.1xy1 )
+       */
+      i915_emit_arith(p, A0_MAX, tmp, A0_DEST_CHANNEL_ALL, 0, src0,
+                      swizzle(src0, ZERO, ZERO, Z, W), 0);
+
+      i915_emit_arith(p, A0_LOG, tmp, A0_DEST_CHANNEL_Y, 0,
+                      swizzle(tmp, Y, Y, Y, Y), 0, 0);
+
+      i915_emit_arith(p, A0_MUL, tmp, A0_DEST_CHANNEL_Y, 0,
+                      swizzle(tmp, ZERO, Y, ZERO, ZERO),
+                      swizzle(tmp, ZERO, W, ZERO, ZERO), 0);
+
+      i915_emit_arith(p, A0_EXP, tmp, A0_DEST_CHANNEL_Y, 0,
+                      swizzle(tmp, Y, Y, Y, Y), 0, 0);
+
+      i915_emit_arith(
+         p, A0_CMP, get_result_vector(p, &inst->Dst[0]), get_result_flags(inst),
+         0, negate(swizzle(tmp, ONE, ONE, X, ONE), 0, 0, 1, 0),
+         swizzle(tmp, ONE, X, ZERO, ONE), swizzle(tmp, ONE, X, Y, ONE));
+
       break;
 
    case TGSI_OPCODE_LRP:
@@ -795,6 +844,8 @@ i915_translate_token(struct i915_fp_compile *p,
              token->FullProperty.Property.PropertyName ==
                 TGSI_PROPERTY_FS_COLOR0_WRITES_ALL_CBUFS ||
              token->FullProperty.Property.PropertyName ==
+                TGSI_PROPERTY_LEGACY_MATH_RULES ||
+             token->FullProperty.Property.PropertyName ==
                 TGSI_PROPERTY_SEPARABLE_PROGRAM);
       break;
 
@@ -871,6 +922,55 @@ i915_translate_token(struct i915_fp_compile *p,
    }
 }
 
+/** Registers which an instruction reads. */
+static uint32_t
+i915_temps_read(const struct i915_full_instruction *inst)
+{
+   uint32_t mask = 0;
+   for (int i = 0; i < inst->Instruction.NumSrcRegs; i++) {
+      if (inst->Src[i].Register.File == TGSI_FILE_TEMPORARY &&
+          inst->Src[i].Register.Index < I915_MAX_TEMPORARY)
+         mask |= 1u << inst->Src[i].Register.Index;
+   }
+   return mask;
+}
+
+/**
+ * Find the registers whose contents matter around each instruction. There is no
+ * control flow, so one walk from the end is enough. The others are free for
+ * i915_get_temp().
+ */
+static uint32_t *
+i915_find_live_temps(const struct i915_token_list *tokens)
+{
+   uint32_t *used = CALLOC(tokens->NumTokens, sizeof(*used));
+   uint32_t live = 0;
+   if (!used)
+      return NULL;
+
+   for (int i = tokens->NumTokens - 1; i >= 0; i--) {
+      if (tokens->Tokens[i].Token.Type != TGSI_TOKEN_TYPE_INSTRUCTION)
+         continue;
+
+      const struct i915_full_instruction *inst =
+         &tokens->Tokens[i].FullInstruction;
+      uint32_t written = 0;
+      if (inst->Instruction.Opcode != TGSI_OPCODE_NOP &&
+          inst->Instruction.NumDstRegs &&
+          inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
+          inst->Dst[0].Register.Index < I915_MAX_TEMPORARY)
+         written = 1u << inst->Dst[0].Register.Index;
+
+      used[i] = live | written;
+      if (inst->Dst[0].Register.WriteMask == TGSI_WRITEMASK_XYZW)
+         live &= ~written;
+      if (inst->Instruction.Opcode != TGSI_OPCODE_NOP)
+         live |= i915_temps_read(inst);
+      used[i] |= live;
+   }
+   return used;
+}
+
 /**
  * Translate TGSI fragment shader into i915 hardware instructions.
  * \param p  the translation state
@@ -881,10 +981,14 @@ i915_translate_instructions(struct i915_fp_compile *p,
                             const struct i915_token_list *tokens,
                             struct i915_fragment_shader *fs)
 {
+   uint32_t *used = i915_find_live_temps(tokens);
    int i;
    for (i = 0; i < tokens->NumTokens && !p->error[0]; i++) {
+      if (used && tokens->Tokens[i].Token.Type == TGSI_TOKEN_TYPE_INSTRUCTION)
+         p->temp_flag = (~0x0U << I915_MAX_TEMPORARY) | used[i];
       i915_translate_token(p, &tokens->Tokens[i], fs);
    }
+   FREE(used);
 }
 
 static struct i915_fp_compile *
@@ -907,8 +1011,11 @@ i915_init_compile(struct i915_fragment_shader *ifs)
 
    memset(&p->register_phases, 0, sizeof(p->register_phases));
 
-   for (i = 0; i < I915_TEX_UNITS; i++)
-      ifs->texcoords[i].semantic = -1;
+   /* The plain version of a shader takes the vertices of the full one. */
+   if (!ifs->layout_fixed) {
+      for (i = 0; i < I915_TEX_UNITS; i++)
+         ifs->texcoords[i].semantic = -1;
+   }
 
    p->first_instruction = true;
 
@@ -969,6 +1076,7 @@ i915_fini_compile(struct i915_context *i915, struct i915_fp_compile *p)
       i915_program_error(p, "Empty fragment shader");
 
    if (strlen(p->error) != 0) {
+
       i915_use_passthrough_shader(ifs);
    } else {
       /* patch in the program length */
@@ -978,6 +1086,7 @@ i915_fini_compile(struct i915_context *i915, struct i915_fp_compile *p)
        */
       assert(!ifs->program);
 
+      ifs->num_alu = p->nr_alu_insn;
       ifs->program_len = decl_size + program_size;
       ifs->program = (uint32_t *)MALLOC(ifs->program_len * sizeof(uint32_t));
       memcpy(ifs->program, p->declarations, decl_size * sizeof(uint32_t));

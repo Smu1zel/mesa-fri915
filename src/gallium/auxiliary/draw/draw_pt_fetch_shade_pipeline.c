@@ -50,6 +50,14 @@ struct fetch_pipeline_middle_end {
    unsigned vertex_size;
    unsigned input_prim;
    unsigned opt;
+
+   /* Fetched and shaded vertices. They are kept, because the heap of Windows returns memory of
+    * this size to the system, and touching new pages takes longer than small shaders.
+    */
+   struct {
+      char *memory;
+      size_t size;
+   } spare[2];
 };
 
 
@@ -107,6 +115,8 @@ fetch_pipeline_prepare(struct draw_pt_middle_end *middle,
     * viewport code in draw_pt_post_vs.c.
     */
    fpme->vertex_size = sizeof(struct vertex_header) + nr * 4 * sizeof(float);
+   /* Vectors should not cross cache lines, see get_vertices */
+   fpme->vertex_size = align(fpme->vertex_size, 16);
 
    draw_pt_fetch_prepare(fpme->fetch,
                          vs->info.num_inputs,
@@ -155,14 +165,15 @@ fetch_pipeline_bind_parameters(struct draw_pt_middle_end *middle)
 static void
 fetch(struct pt_fetch *fetch,
       const struct draw_fetch_info *fetch_info,
+      unsigned first, unsigned count,
       char *output)
 {
    if (fetch_info->linear) {
-      draw_pt_fetch_run_linear(fetch, fetch_info->start,
-                               fetch_info->count, output);
+      draw_pt_fetch_run_linear(fetch, fetch_info->start + first,
+                               count, output);
    }
    else {
-      draw_pt_fetch_run(fetch, fetch_info->elts, fetch_info->count, output);
+      draw_pt_fetch_run(fetch, fetch_info->elts + first, count, output);
    }
 }
 
@@ -193,30 +204,108 @@ emit(struct pt_emit *emit,
 }
 
 
+/* The attributes lie at a multiple of 16 bytes, and so does clip_pos. */
+#define VERTEX_SHIFT (-(int)offsetof(struct vertex_header, data) & 15)
+
+static struct vertex_header *
+get_vertices(struct fetch_pipeline_middle_end *fpme, unsigned which, size_t size)
+{
+   if (fpme->spare[which].size < size) {
+      align_free(fpme->spare[which].memory);
+      fpme->spare[which].memory = align_malloc(size + VERTEX_SHIFT, 16);
+      fpme->spare[which].size = fpme->spare[which].memory ? size : 0;
+   }
+   char *memory = fpme->spare[which].memory;
+   return memory ? (struct vertex_header *)(memory + VERTEX_SHIFT) : NULL;
+}
+
+
 static void
-draw_vertex_shader_run(struct draw_context *draw,
+put_vertices(struct fetch_pipeline_middle_end *fpme, struct vertex_header *verts)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(fpme->spare); i++)
+      if ((char *)verts == fpme->spare[i].memory + VERTEX_SHIFT)
+         return;
+   FREE(verts);
+}
+
+
+struct outside {
+   struct pt_post_vs *post_vs;
+   unsigned stride;
+   bool need_pipeline;
+};
+
+static void
+outside(void *cookie, void *output, unsigned count)
+{
+   struct outside *o = cookie;
+   struct draw_vertex_info info = {
+      .verts = (struct vertex_header *)((char *)output - offsetof(struct vertex_header, data)),
+      .vertex_size = o->stride,
+      .stride = o->stride,
+      .count = count,
+   };
+   o->need_pipeline |= draw_pt_post_vs_run(o->post_vs, &info, NULL);
+}
+
+
+/* How many vertices are fetched before they are shaded. A few of them stay in the first cache. */
+static unsigned
+block_size(const struct fetch_pipeline_middle_end *fpme, unsigned count)
+{
+   const struct tgsi_shader_info *info = &fpme->draw->vs.vertex_shader->info;
+   const unsigned block = MAX2(12288 / fpme->vertex_size, 16) & ~3;
+   if (!(fpme->opt & PT_SHADE) || info->uses_vertexid || info->uses_vertexid_nobase || count <= block * 3 / 2)
+      return count;
+   return block;
+}
+
+
+/* Fetches and shades the vertices. There is memory for one block of input. */
+static bool
+draw_vertex_shader_run(struct fetch_pipeline_middle_end *fpme,
                        struct draw_vertex_shader *vshader,
                        const struct draw_buffer_info *constants,
                        const struct draw_fetch_info *fetch_info,
                        const struct draw_vertex_info *input_verts,
-                       struct draw_vertex_info *output_verts)
+                       unsigned block,
+                       struct draw_vertex_info *output_verts,
+                       bool clip, bool *clipped, bool *need_pipeline)
 {
    output_verts->vertex_size = input_verts->vertex_size;
    output_verts->stride = input_verts->vertex_size;
    output_verts->count = input_verts->count;
-   output_verts->verts =
-      (struct vertex_header *)MALLOC(output_verts->vertex_size *
-                                     align(output_verts->count, 4) +
-                                     DRAW_EXTRA_VERTICES_PADDING);
+   output_verts->verts = get_vertices(fpme, 1, output_verts->vertex_size *
+                                               align(output_verts->count, 4) +
+                                               DRAW_EXTRA_VERTICES_PADDING);
+   if (!output_verts->verts)
+      return false;
 
-   vshader->run_linear(draw, vshader,
-                       (const float (*)[4])input_verts->verts->data,
-                       (      float (*)[4])output_verts->verts->data,
-                       constants,
-                       input_verts->count,
-                       input_verts->vertex_size,
-                       input_verts->vertex_size,
-                       fetch_info->elts);
+   struct outside o = {.post_vs = fpme->post_vs, .stride = input_verts->vertex_size};
+   struct draw_vs_clip how = {.outside = outside, .cookie = &o};
+   const bool simple = clip && vshader->run_clipped && draw_pt_post_vs_simple(fpme->post_vs, &how);
+   const unsigned stride = input_verts->vertex_size;
+   bool done = false;
+   for (unsigned first = 0, count; first < input_verts->count; first += count) {
+      const float (*in)[4] = (const float (*)[4])input_verts->verts->data;
+      float (*out)[4] = (float (*)[4])((char *)output_verts->verts->data + first * stride);
+      const unsigned *elts = fetch_info->elts ? fetch_info->elts + first : NULL;
+      count = MIN2(input_verts->count - first, block);
+
+      fetch(fpme->fetch, fetch_info, first, count, (char *)input_verts->verts);
+      vshader->more = first > 0;
+      if (first ? done : simple)
+         done = vshader->run_clipped(fpme->draw, vshader, in, out, constants, count, stride, stride, elts, &how);
+      if (!done)
+         vshader->run_linear(fpme->draw, vshader, in, out, constants, count, stride, stride, elts);
+      vshader->more = false;
+   }
+   if (done) {
+      *clipped = true;
+      *need_pipeline = o.need_pipeline;
+   }
+   return true;
 }
 
 
@@ -240,14 +329,14 @@ fetch_pipeline_generic(struct draw_pt_middle_end *middle,
    bool free_prim_info = false;
    unsigned opt = fpme->opt;
    int num_vertex_streams = 1;
+   bool clipped = false, need_pipeline = false;
 
    fetched_vert_info.count = fetch_info->count;
    fetched_vert_info.vertex_size = fpme->vertex_size;
    fetched_vert_info.stride = fpme->vertex_size;
-   fetched_vert_info.verts =
-      (struct vertex_header *)MALLOC(fpme->vertex_size *
-                                     align(fetch_info->count,  4) +
-                                     DRAW_EXTRA_VERTICES_PADDING);
+   const unsigned block = block_size(fpme, fetch_info->count);
+   fetched_vert_info.verts = get_vertices(fpme, 0, fpme->vertex_size * align(block, 4) +
+                                                   DRAW_EXTRA_VERTICES_PADDING);
    if (!fetched_vert_info.verts) {
       assert(0);
       return;
@@ -259,25 +348,28 @@ fetch_pipeline_generic(struct draw_pt_middle_end *middle,
       draw->statistics.vs_invocations += fetch_info->count;
    }
 
-   /* Fetch into our vertex buffer.
-    */
-   fetch(fpme->fetch, fetch_info, (char *)fetched_vert_info.verts);
-
    vert_info = &fetched_vert_info;
 
-   /* Run the shader, note that this overwrites the data[] parts of
-    * the pipeline verts.
+   /* Fetch and run the shader.
     * Need fetch info to get vertex id correct.
     */
    if (fpme->opt & PT_SHADE) {
-      draw_vertex_shader_run(draw, vshader,
-                             draw->pt.user.constants[MESA_SHADER_VERTEX],
-                             fetch_info,
-                             vert_info,
-                             &vs_vert_info);
+      if (!draw_vertex_shader_run(fpme, vshader,
+                                  draw->pt.user.constants[MESA_SHADER_VERTEX],
+                                  fetch_info,
+                                  vert_info,
+                                  block,
+                                  &vs_vert_info,
+                                  /* Nobody wants the position from before */
+                                  !gshader && !draw->so.num_targets &&
+                                  !draw_prim_assembler_is_required(draw, prim_info, vert_info),
+                                  &clipped, &need_pipeline))
+         return;
 
-      FREE(vert_info->verts);
+      put_vertices(fpme, vert_info->verts);
       vert_info = &vs_vert_info;
+   } else {
+      fetch(fpme->fetch, fetch_info, 0, fetch_info->count, (char *)fetched_vert_info.verts);
    }
 
    /* Finished with fetch:
@@ -294,7 +386,7 @@ fetch_pipeline_generic(struct draw_pt_middle_end *middle,
                                gs_vert_info,
                                gs_prim_info);
 
-      FREE(vert_info->verts);
+      put_vertices(fpme, vert_info->verts);
       vert_info = &gs_vert_info[0];
       prim_info = &gs_prim_info[0];
       num_vertex_streams = gshader->num_vertex_streams;
@@ -314,7 +406,7 @@ fetch_pipeline_generic(struct draw_pt_middle_end *middle,
                                  &ia_prim_info, &ia_vert_info);
 
          if (ia_vert_info.count) {
-            FREE(vert_info->verts);
+            put_vertices(fpme, vert_info->verts);
             vert_info = &ia_vert_info;
             prim_info = &ia_prim_info;
             free_prim_info = true;
@@ -324,7 +416,7 @@ fetch_pipeline_generic(struct draw_pt_middle_end *middle,
    if (prim_info->count == 0) {
 //      debug_printf("GS/IA didn't emit any vertices!\n");
 
-      FREE(vert_info->verts);
+      put_vertices(fpme, vert_info->verts);
       if (free_prim_info) {
          FREE(prim_info->primitive_lengths);
       }
@@ -355,12 +447,13 @@ fetch_pipeline_generic(struct draw_pt_middle_end *middle,
     * will try to access non-existent position output.
     */
    if (draw_current_shader_position_output(draw) != -1) {
-      if (draw_pt_post_vs_run(fpme->post_vs, vert_info, prim_info)) {
+      if (clipped ? need_pipeline : draw_pt_post_vs_run(fpme->post_vs, vert_info, prim_info)) {
          opt |= PT_PIPELINE;
       }
 
       /* Do we need to run the pipeline?
        */
+      draw_pt_choose_variant(draw, vert_info);
       if (opt & PT_PIPELINE) {
          pipeline(fpme, vert_info, prim_info);
       }
@@ -368,12 +461,7 @@ fetch_pipeline_generic(struct draw_pt_middle_end *middle,
          emit(fpme->emit, vert_info, prim_info);
       }
    }
-   if ((fpme->opt & PT_SHADE) && gshader) {
-      for (unsigned i = 0; i < gshader->num_vertex_streams; i++)
-         FREE(gs_vert_info[i].verts);
-   } else {
-      FREE(vert_info->verts);
-   }
+   put_vertices(fpme, vert_info->verts);
    if (free_prim_info) {
       FREE(prim_info->primitive_lengths);
    }
@@ -504,6 +592,9 @@ fetch_pipeline_destroy(struct draw_pt_middle_end *middle)
 
    if (fpme->post_vs)
       draw_pt_post_vs_destroy(fpme->post_vs);
+
+   align_free(fpme->spare[0].memory);
+   align_free(fpme->spare[1].memory);
 
    FREE(middle);
 }

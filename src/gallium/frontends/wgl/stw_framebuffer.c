@@ -720,6 +720,20 @@ wait_swap_interval(struct stw_framebuffer *fb, int interval)
        * Note that it's possible for the delta to be negative because of
        * rollover.  See https://bugs.freedesktop.org/show_bug.cgi?id=102241
        */
+      if (delta >= 0 && delta < min_swap_period && stw_dev->stw_winsys->wait_vblank) {
+         /* Half a period of slack, or a wakeup that is a little early would
+          * add a whole frame.
+          */
+         const int64_t enough = min_swap_period - min_swap_period / interval / 2;
+         while (stw_dev->stw_winsys->wait_vblank(stw_dev->screen)) {
+            cur_time = os_time_get_nano() / 1000;
+            delta = cur_time - fb->prev_swap_time;
+            if (delta < 0 || delta >= enough) {
+               fb->prev_swap_time = cur_time;
+               return;
+            }
+         }
+      }
       if ((delta >= 0) && (delta < min_swap_period)) {
          float fudge = 1.75f;  /* emperical fudge factor */
          int64_t wait = (min_swap_period - delta) * fudge;

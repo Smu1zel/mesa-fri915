@@ -56,6 +56,7 @@ i915_resource_destroy(struct pipe_screen *screen,
 
       if (tex->buffer)
          iws->buffer_destroy(iws, tex->buffer);
+      align_free(tex->copy);
 
       for (i = 0; i < ARRAY_SIZE(tex->image_offset); i++)
          FREE(tex->image_offset[i]);

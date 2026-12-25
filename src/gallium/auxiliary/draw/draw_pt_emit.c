@@ -124,8 +124,29 @@ draw_pt_emit_prepare(struct pt_emit *emit,
    if (!vinfo->size)
       *max_vertices = 0;
    else
-      *max_vertices = (draw->render->max_vertex_buffer_bytes /
-                       (vinfo->size * 4));
+      *max_vertices = MIN2(draw->render->max_vertex_buffer_bytes /
+                           (vinfo->size * 4),
+                           draw->render->max_indices / 2);
+}
+
+
+void
+draw_pt_choose_variant(struct draw_context *draw,
+                       const struct draw_vertex_info *vert_info)
+{
+   struct vbuf_render *render = draw->render;
+   if (!render || !render->choose_variant)
+      return;
+
+   const unsigned variant =
+      vert_info ? render->choose_variant(render,
+                                         (const float (*)[4])vert_info->verts->data,
+                                         vert_info->stride, vert_info->count)
+                : render->choose_variant(render, NULL, 0, 0);
+   if (variant != render->variant) {
+      draw_do_flush(draw, DRAW_FLUSH_BACKEND);
+      render->variant = variant;
+   }
 }
 
 

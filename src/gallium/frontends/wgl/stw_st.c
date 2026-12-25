@@ -56,6 +56,9 @@ struct stw_st_framebuffer {
    bool needs_fake_front;
    unsigned texture_width, texture_height;
    unsigned texture_mask;
+
+   /* The end of the last frame */
+   struct pipe_fence_handle *last_frame;
 };
 
 static uint32_t stwfb_ID = 0;
@@ -431,12 +434,23 @@ stw_st_flush(struct st_context *st,
    /* zink presents from its own queue in submission order, so only presents
     * that read the image on the cpu need the frame to be finished
     */
-   if (flags & ST_FLUSH_END_OF_FRAME && !stwfb->fb->winsys_framebuffer && !stw_dev->zink)
-      flags |= ST_FLUSH_WAIT;
+   const bool frame = flags & ST_FLUSH_END_OF_FRAME && !stwfb->fb->winsys_framebuffer && !stw_dev->zink;
 
-   if (flags & ST_FLUSH_WAIT)
+   if (frame || flags & ST_FLUSH_WAIT)
       pfence = &fence;
    st_context_flush(st, flags, pfence, notify_before_flush_cb, &args);
+
+   if (frame) {
+      /* Wait for the frame before this one, so that the GPU can draw while the program prepares
+       * the next. The copy to the window comes after this frame in the queue.
+       */
+      struct pipe_screen *screen = st->screen;
+      if (stwfb->last_frame)
+         screen->fence_finish(screen, NULL, stwfb->last_frame, OS_TIMEOUT_INFINITE);
+      screen->fence_reference(screen, &stwfb->last_frame, fence);
+   }
+   if (fence)
+      st->screen->fence_reference(st->screen, &fence, NULL);
 
    /* TODO: remove this if the framebuffer state doesn't change. */
    st_context_invalidate_state(st, ST_INVALIDATE_FB_STATE);
@@ -565,6 +579,8 @@ stw_st_destroy_framebuffer_locked(struct pipe_frontend_drawable *drawable)
       pipe_resource_reference(&stwfb->textures[i], NULL);
    }
    pipe_resource_reference(&stwfb->back_texture, NULL);
+   if (stwfb->last_frame)
+      stw_dev->screen->fence_reference(stw_dev->screen, &stwfb->last_frame, NULL);
 
    /* Notify the st manager that the framebuffer interface is no
     * longer valid.

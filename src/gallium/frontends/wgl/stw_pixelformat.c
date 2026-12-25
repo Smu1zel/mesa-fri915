@@ -142,8 +142,8 @@ stw_pixelformat_add(struct stw_device *stw_dev,
    assert(util_format_get_component_bits(color->format, UTIL_FORMAT_COLORSPACE_RGB, 1) == color->bits.green);
    assert(util_format_get_component_bits(color->format, UTIL_FORMAT_COLORSPACE_RGB, 2) == color->bits.blue);
    assert(util_format_get_component_bits(color->format, UTIL_FORMAT_COLORSPACE_RGB, 3) == color->bits.alpha);
-   assert(util_format_get_component_bits(depth->format, UTIL_FORMAT_COLORSPACE_ZS, 0) == depth->bits.depth);
-   assert(util_format_get_component_bits(depth->format, UTIL_FORMAT_COLORSPACE_ZS, 1) == depth->bits.stencil);
+   assert(depth->format == PIPE_FORMAT_NONE || util_format_get_component_bits(depth->format, UTIL_FORMAT_COLORSPACE_ZS, 0) == depth->bits.depth);
+   assert(depth->format == PIPE_FORMAT_NONE || util_format_get_component_bits(depth->format, UTIL_FORMAT_COLORSPACE_ZS, 1) == depth->bits.stencil);
 
    pfi = util_dynarray_grow(&stw_dev->pixelformats,
                             struct stw_pixelformat_info,
@@ -241,6 +241,9 @@ add_color_format_variants(const struct stw_pf_color_info *color_formats,
    unsigned bind_flags = PIPE_BIND_RENDER_TARGET;
    unsigned num_added = 0;
    int force_samples = 0;
+   /* The i915 WDDM present path copies 32-bit BGRA surfaces only. */
+   const char *driver = stw_dev->stw_winsys->get_name ? stw_dev->stw_winsys->get_name() : NULL;
+   bool bgra_only = driver && !strcmp(driver, "i915");
 
    /* Since GLUT for Windows doesn't support MSAA we have an env var
     * to force all pixel formats to have a particular number of samples.
@@ -275,6 +278,9 @@ add_color_format_variants(const struct stw_pf_color_info *color_formats,
          continue;
 
       for (cfmt = 0; cfmt < num_color_formats; cfmt++) {
+         if (bgra_only && color_formats[cfmt].format != PIPE_FORMAT_B8G8R8A8_UNORM &&
+             color_formats[cfmt].format != PIPE_FORMAT_B8G8R8X8_UNORM)
+            continue;
          if (!screen->is_format_supported(screen, color_formats[cfmt].format,
                                           PIPE_TEXTURE_2D, samples, samples,
                                           bind_flags)) {

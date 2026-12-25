@@ -38,6 +38,44 @@
 #include "i915_screen.h"
 #include "i915_state.h"
 
+/* The depth and stencil buffers of a clear that do not hold these values already */
+unsigned
+i915_clear_needed(const struct pipe_surface *surf, unsigned buffers,
+                  double depth, unsigned stencil)
+{
+   const struct i915_texture *tex = i915_texture(surf->texture);
+
+   if (tex->clean & buffers & PIPE_CLEAR_DEPTH &&
+       tex->clean_depth == util_pack_z_stencil(surf->format, depth, 0))
+      buffers &= ~PIPE_CLEAR_DEPTH;
+   if (tex->clean & buffers & PIPE_CLEAR_STENCIL &&
+       tex->clean_stencil == (stencil & 0xff))
+      buffers &= ~PIPE_CLEAR_STENCIL;
+   return buffers;
+}
+
+void
+i915_clear_done(struct pipe_surface *surf, unsigned buffers, double depth,
+                unsigned stencil, unsigned x, unsigned y, unsigned width,
+                unsigned height)
+{
+   struct i915_texture *tex = i915_texture(surf->texture);
+
+   tex->copied = false;
+   buffers &= PIPE_CLEAR_DEPTHSTENCIL;
+   if (x || y || width < tex->b.width0 || height < tex->b.height0 ||
+       tex->b.last_level || tex->b.depth0 > 1 || tex->b.array_size > 1 ||
+       tex->shared) {
+      tex->clean &= ~buffers;
+      return;
+   }
+   tex->clean |= buffers;
+   if (buffers & PIPE_CLEAR_DEPTH)
+      tex->clean_depth = util_pack_z_stencil(surf->format, depth, 0);
+   if (buffers & PIPE_CLEAR_STENCIL)
+      tex->clean_stencil = stencil;
+}
+
 void
 i915_clear_emit(struct pipe_context *pipe, unsigned buffers,
                 const union pipe_color_union *color, double depth,
@@ -55,6 +93,10 @@ i915_clear_emit(struct pipe_context *pipe, unsigned buffers,
    cbuf_tex = depth_tex = NULL;
    clear_params = 0;
    depth_clear_bbp = color_clear_bbp = 0;
+   if (i915->fb_cbufs[0])
+      i915_texture(i915->fb_cbufs[0]->texture)->copied = false;
+   if (i915->fb_zsbuf)
+      i915_texture(i915->fb_zsbuf->texture)->copied = false;
 
    if (buffers & PIPE_CLEAR_COLOR) {
       struct pipe_surface *cbuf = &i915->framebuffer.cbufs[0];
@@ -225,7 +267,18 @@ i915_clear_blitter(struct pipe_context *pipe, unsigned buffers,
 {
    struct pipe_framebuffer_state *framebuffer =
       &i915_context(pipe)->framebuffer;
+   struct pipe_surface *cbuf = i915_context(pipe)->fb_cbufs[0];
+   struct pipe_surface *zsbuf = i915_context(pipe)->fb_zsbuf;
    unsigned i;
+
+   /* The 3D engine clears tiled buffers, and it can do both at once. */
+   if ((buffers & PIPE_CLEAR_COLOR0) && (buffers & PIPE_CLEAR_DEPTHSTENCIL) &&
+       cbuf && zsbuf && i915_texture(cbuf->texture)->unfenced &&
+       i915_texture(zsbuf->texture)->unfenced) {
+      i915_clear_render(pipe, buffers, color_clear_mask, stencil_clear_mask,
+                        scissor_state, color, depth, stencil);
+      return;
+   }
 
    for (i = 0; i < framebuffer->nr_cbufs; i++) {
       if (buffers & (PIPE_CLEAR_COLOR0 << i)) {
@@ -258,10 +311,23 @@ i915_clear_render(struct pipe_context *pipe, unsigned buffers,
                   unsigned stencil)
 {
    struct i915_context *i915 = i915_context(pipe);
+   struct pipe_surface *zsbuf = i915->fb_zsbuf;
 
-   if (i915->dirty)
-      i915_update_derived(i915);
+   if (zsbuf)
+      buffers = i915_clear_needed(zsbuf, buffers, depth, stencil);
+   if (!buffers)
+      return;
+
+   i915->clearing = true;
+   i915->dirty |= I915_NEW_FRAMEBUFFER;
+   i915_update_derived(i915);
 
    i915_clear_emit(pipe, buffers, color, depth, stencil, 0, 0,
                    i915->framebuffer.width, i915->framebuffer.height);
+   if (zsbuf)
+      i915_clear_done(zsbuf, buffers, depth, stencil, 0, 0,
+                      i915->framebuffer.width, i915->framebuffer.height);
+
+   i915->clearing = false;
+   i915->dirty |= I915_NEW_FRAMEBUFFER;
 }

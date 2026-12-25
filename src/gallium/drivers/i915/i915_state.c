@@ -353,13 +353,14 @@ i915_bind_sampler_states(struct pipe_context *pipe,
                          mesa_shader_stage shader, unsigned start,
                          unsigned num, void **samplers)
 {
-   if (shader != MESA_SHADER_FRAGMENT) {
-      assert(num == 0);
-      return;
-   }
-
    struct i915_context *i915 = i915_context(pipe);
    unsigned i;
+
+   if (shader != MESA_SHADER_FRAGMENT) {
+      for (i = 0; shader == MESA_SHADER_VERTEX && i < num; i++)
+         i915->vertex_samplers[start + i] = samplers ? samplers[i] : NULL;
+      return;
+   }
 
    /* Check for no-op */
    if (num == i915->num_samplers &&
@@ -546,6 +547,81 @@ static const struct nir_to_tgsi_options ntt_options = {
    .lower_fabs = true,
 };
 
+/* Each phase of computing coordinates and then sampling with them counts
+ * against I915_MAX_TEX_INDIRECT. Large groups of texture instructions need few
+ * phases and many temporaries, small ones the reverse. These are tried until
+ * the shader fits. nir_to_tgsi can move the coordinates back between the
+ * texture instructions, so it groups them again after the first try.
+ */
+static const struct {
+   unsigned before, after;
+} group_tex_distances[] = {{~0u, 0}, {~0u, ~0u}, {0, 64}, {0, 48},
+                           {0, 32},  {0, 24},    {0, 16}, {0, 8}};
+
+/* The clamps come from Nine, which wants the largest float for 1/0. */
+static const unsigned max_fs_attempts = 2 * ARRAY_SIZE(group_tex_distances);
+
+/* Save arithmetic instructions: !(a < b) needs three and a >= b one. They
+ * differ only for NaN. With drop_clamps, values can also become infinite.
+ */
+static bool
+i915_simplify_alu(nir_builder *b, nir_alu_instr *alu, void *drop_clamps)
+{
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *def = NULL;
+
+   if (alu->op == nir_op_inot) {
+      nir_alu_instr *cmp = nir_src_as_alu(alu->src[0].src);
+      if (!cmp || (cmp->op != nir_op_flt && cmp->op != nir_op_fge))
+         return false;
+      nir_def *x = nir_ssa_for_alu_src(b, cmp, 0);
+      nir_def *y = nir_ssa_for_alu_src(b, cmp, 1);
+      def = cmp->op == nir_op_flt ? nir_fge(b, x, y) : nir_flt(b, x, y);
+      unsigned swizzle[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned c = 0; c < alu->def.num_components; c++)
+         swizzle[c] = alu->src[0].swizzle[c];
+      def = nir_swizzle(b, def, swizzle, alu->def.num_components);
+   } else if (*(const bool *)drop_clamps &&
+              (alu->op == nir_op_fmin || alu->op == nir_op_fmax)) {
+      for (unsigned i = 0; i < 2 && !def; i++) {
+         if (!nir_src_is_const(alu->src[i].src))
+            continue;
+         bool huge = true;
+         for (unsigned c = 0; c < alu->def.num_components; c++) {
+            const double v = nir_src_comp_as_float(alu->src[i].src,
+                                                   alu->src[i].swizzle[c]);
+            huge &= alu->op == nir_op_fmin ? v > 1e38 : v < -1e38;
+         }
+         if (huge)
+            def = nir_ssa_for_alu_src(b, alu, 1 - i);
+      }
+   }
+   if (!def)
+      return false;
+   nir_def_replace(&alu->def, def);
+   return true;
+}
+
+static const struct tgsi_token *
+i915_fs_to_tgsi(struct pipe_screen *screen, nir_shader *s, unsigned attempt)
+{
+   struct nir_to_tgsi_options options = ntt_options;
+   bool progress, drop_clamps = attempt >= ARRAY_SIZE(group_tex_distances);
+   attempt %= ARRAY_SIZE(group_tex_distances);
+
+   progress = nir_shader_alu_pass(s, i915_simplify_alu,
+                                  nir_metadata_control_flow, &drop_clamps);
+   if (progress) {
+      nir_opt_copy_prop(s);
+      nir_opt_dce(s);
+   }
+
+   options.group_tex = group_tex_distances[attempt].after;
+   if (group_tex_distances[attempt].before)
+      nir_opt_group_loads(s, nir_group_all, group_tex_distances[attempt].before);
+   return nir_to_tgsi_options(s, screen, &options);
+}
+
 static char *
 i915_check_control_flow(nir_shader *s)
 {
@@ -569,6 +645,128 @@ i915_check_control_flow(nir_shader *s)
    return NULL;
 }
 
+/* Translate a shader. original stays as it is. */
+static void
+i915_compile_nir(struct i915_context *i915, struct i915_fragment_shader *ifs,
+                 const nir_shader *original)
+{
+   struct pipe_screen *screen = i915->base.screen;
+
+   ifs->state.type = PIPE_SHADER_IR_TGSI;
+   for (unsigned i = 0; i < max_fs_attempts; i++) {
+      if (i) {
+         ralloc_free(ifs->error);
+         ifs->error = NULL;
+         FREE(ifs->program);
+         ifs->program = NULL;
+         FREE((struct tgsi_token *)ifs->state.tokens);
+      }
+      ifs->state.tokens =
+         i915_fs_to_tgsi(screen, nir_shader_clone(NULL, original), i);
+      tgsi_scan_shader(ifs->state.tokens, &ifs->info);
+      i915_translate_fragment_program(i915, ifs);
+      if (!ifs->error || ifs->info.num_instructions <= 1)
+         break;
+   }
+}
+
+static bool
+i915_fog_is_one(nir_builder *b, nir_intrinsic_instr *intr, void *unused)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_deref: {
+      nir_variable *var = nir_intrinsic_get_var(intr, 0);
+      if (!var || var->data.mode != nir_var_shader_in ||
+          var->data.location != VARYING_SLOT_FOGC)
+         return false;
+      break;
+   }
+   case nir_intrinsic_load_input:
+   case nir_intrinsic_load_interpolated_input:
+      if (nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_FOGC)
+         return false;
+      break;
+   default:
+      return false;
+   }
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_replicate(b, nir_imm_float(b, 1.0f),
+                                             intr->def.num_components));
+   return true;
+}
+
+static bool
+i915_is_alu(nir_scalar s, nir_op op)
+{
+   return nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == op;
+}
+
+/* The square of sat(x * rsq(x)) is sat(x). That is what remains of fog in sRGB
+ * space without the fog, see nine_ureg_fog().
+ */
+static bool
+i915_square_of_root(nir_builder *b, nir_alu_instr *alu, void *unused)
+{
+   nir_scalar result[NIR_MAX_VEC_COMPONENTS];
+   if (alu->op != nir_op_fmul)
+      return false;
+   for (unsigned c = 0; c < alu->def.num_components; c++) {
+      const nir_scalar s = nir_get_scalar(&alu->def, c);
+      const nir_scalar root = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      if (!nir_scalar_equal(root, nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1))) ||
+          !i915_is_alu(root, nir_op_fsat))
+         return false;
+      const nir_scalar product =
+         nir_scalar_chase_movs(nir_scalar_chase_alu_src(root, 0));
+      if (!i915_is_alu(product, nir_op_fmul))
+         return false;
+      const nir_scalar factor[2] = {
+         nir_scalar_chase_movs(nir_scalar_chase_alu_src(product, 0)),
+         nir_scalar_chase_movs(nir_scalar_chase_alu_src(product, 1))};
+      unsigned r = i915_is_alu(factor[1], nir_op_frsq);
+      if (!i915_is_alu(factor[r], nir_op_frsq) ||
+          !nir_scalar_equal(factor[1 - r],
+                            nir_scalar_chase_movs(nir_scalar_chase_alu_src(factor[r], 0))))
+         return false;
+      result[c] = factor[1 - r];
+   }
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def_replace(&alu->def, nir_fsat(b, nir_vec_scalars(b, result, alu->def.num_components)));
+   return true;
+}
+
+/* Returns whether the bound fragment shader has a plain version, see
+ * struct i915_fragment_shader.
+ */
+bool
+i915_compile_plain_fs(struct i915_context *i915)
+{
+   struct i915_fragment_shader *fs = i915->fs;
+   if (!fs->nir)
+      return fs->plain != NULL;
+
+   nir_shader *s = fs->nir;
+   fs->nir = NULL;
+   struct i915_fragment_shader *plain = CALLOC_STRUCT(i915_fragment_shader);
+   if (plain && nir_shader_intrinsics_pass(s, i915_fog_is_one,
+                                           nir_metadata_control_flow, NULL)) {
+      i915->base.screen->finalize_nir(i915->base.screen, s, true);
+      if (nir_shader_alu_pass(s, i915_square_of_root, nir_metadata_control_flow, NULL))
+         i915->base.screen->finalize_nir(i915->base.screen, s, true);
+
+      plain->internal = fs->internal;
+      plain->layout_fixed = true;
+      memcpy(plain->texcoords, fs->texcoords, sizeof(fs->texcoords));
+      i915_compile_nir(i915, plain, s);
+      if (!plain->error && plain->num_alu < fs->num_alu)
+         fs->plain = plain;
+   }
+   if (plain && !fs->plain)
+      i915_delete_fs_state(NULL, plain);
+   ralloc_free(s);
+   return fs->plain != NULL;
+}
+
 static void *
 i915_create_fs_state(struct pipe_context *pipe,
                      const struct pipe_shader_state *templ)
@@ -580,6 +778,7 @@ i915_create_fs_state(struct pipe_context *pipe,
 
    ifs->draw_data = draw_create_fragment_shader(i915->draw, templ);
 
+   nir_shader *original = NULL;
    if (templ->type == PIPE_SHADER_IR_NIR) {
       nir_shader *s = templ->ir.nir;
       ifs->internal = s->info.internal;
@@ -592,6 +791,8 @@ i915_create_fs_state(struct pipe_context *pipe,
             nir_log_shaderi(s);
          }
          if (templ->report_compile_error) {
+            if (!ifs->internal)
+               mesa_loge("i915: rejected pixel shader: %s", msg);
             ((struct pipe_shader_state *)templ)->error_message = strdup(msg);
             ralloc_free(s);
             i915_delete_fs_state(NULL, ifs);
@@ -599,20 +800,32 @@ i915_create_fs_state(struct pipe_context *pipe,
          }
       }
 
-      ifs->state.tokens = nir_to_tgsi_options(s, pipe->screen, &ntt_options);
+      original = s;
+      i915_compile_nir(i915, ifs, original);
    } else {
       assert(templ->type == PIPE_SHADER_IR_TGSI);
       /* we need to keep a local copy of the tokens */
       ifs->state.tokens = tgsi_dup_tokens(templ->tokens);
       ifs->internal = i915->no_log_program_errors;
+      ifs->state.type = PIPE_SHADER_IR_TGSI;
+      tgsi_scan_shader(ifs->state.tokens, &ifs->info);
+
+      /* The shader's compiled to i915 instructions here */
+      i915_translate_fragment_program(i915, ifs);
    }
 
-   ifs->state.type = PIPE_SHADER_IR_TGSI;
+   if (ifs->error && original && ifs->info.num_instructions > 1 &&
+       !ifs->internal)
+      mesa_loge("i915: %s, pixel shader does not fit: %s",
+                templ->report_compile_error ? "rejected" : "drawing red", ifs->error);
 
-   tgsi_scan_shader(ifs->state.tokens, &ifs->info);
-
-   /* The shader's compiled to i915 instructions here */
-   i915_translate_fragment_program(i915, ifs);
+   for (unsigned i = 0; i < ifs->info.num_inputs && original && !ifs->error; i++) {
+      if (ifs->info.input_semantic_name[i] == TGSI_SEMANTIC_FOG && !ifs->nir) {
+         ifs->nir = original;
+         original = NULL;
+      }
+   }
+   ralloc_free(original);
    if (ifs->error && templ->report_compile_error) {
       ((struct pipe_shader_state *)templ)->error_message = strdup(ifs->error);
       i915_delete_fs_state(NULL, ifs);
@@ -648,6 +861,9 @@ i915_delete_fs_state(struct pipe_context *pipe, void *shader)
    struct i915_context *i915 = i915_context(pipe);
    struct i915_fragment_shader *ifs = (struct i915_fragment_shader *)shader;
 
+   if (ifs->plain)
+      i915_delete_fs_state(NULL, ifs->plain);
+   ralloc_free(ifs->nir);
    ralloc_free(ifs->error);
    FREE(ifs->program);
    ifs->program = NULL;
@@ -716,7 +932,7 @@ i915_set_constant_buffer(struct pipe_context *pipe,
 {
    struct i915_context *i915 = i915_context(pipe);
    struct pipe_resource *buf = cb ? cb->buffer : NULL;
-   unsigned new_num = 0;
+   unsigned new_size = 0;
    bool diff = true;
 
    /* XXX don't support geom shaders now */
@@ -733,12 +949,17 @@ i915_set_constant_buffer(struct pipe_context *pipe,
       struct i915_buffer *ibuf = i915_buffer(buf);
       struct pipe_resource *old_buf = i915->constants[shader];
       struct i915_buffer *old = old_buf ? i915_buffer(old_buf) : NULL;
-      unsigned old_num = i915->current.num_user_constants[shader];
+      unsigned old_size = i915->current.constants_size[shader];
 
-      new_num = ibuf->b.width0 / 4 * sizeof(float);
+      /* The buffer may hold much more than these constants. Draw needs the size to keep
+       * relative addresses from reading behind them.
+       */
+      new_size = ibuf->b.width0;
+      if (!cb->user_buffer)
+         new_size = MIN2(cb->buffer_size, new_size - MIN2(cb->buffer_offset, new_size));
 
-      if (old_num == new_num) {
-         if (old_num == 0)
+      if (old_size == new_size) {
+         if (old_size == 0)
             diff = false;
 #if 0
          /* XXX no point in running this code since st/mesa only uses user buffers */
@@ -750,11 +971,13 @@ i915_set_constant_buffer(struct pipe_context *pipe,
 #endif
       }
    } else {
-      diff = i915->current.num_user_constants[shader] != 0;
+      diff = i915->current.constants_size[shader] != 0;
    }
 
    pipe_resource_reference(&i915->constants[shader], buf);
-   i915->current.num_user_constants[shader] = new_num;
+   i915->current.constants_size[shader] = new_size;
+   i915->constants_offset[shader] =
+      cb && !cb->user_buffer ? cb->buffer_offset : 0;
 
    if (diff)
       i915->dirty |= shader == MESA_SHADER_VERTEX ? I915_NEW_VS_CONSTANTS
@@ -771,16 +994,15 @@ i915_set_sampler_views(struct pipe_context *pipe, mesa_shader_stage shader,
                        unsigned unbind_num_trailing_slots,
                        struct pipe_sampler_view **views)
 {
-   if (shader != MESA_SHADER_FRAGMENT) {
-      /* No support for VS samplers, because it would mean accessing the
-       * write-combined maps of the textures, which is very slow.  VS samplers
-       * are not a required feature of GL2.1 or GLES2.
-       */
-      assert(num == 0);
-      return;
-   }
    struct i915_context *i915 = i915_context(pipe);
    uint32_t i;
+
+   if (shader != MESA_SHADER_FRAGMENT) {
+      for (i = 0; shader == MESA_SHADER_VERTEX && i < PIPE_MAX_SAMPLERS; i++)
+         pipe_sampler_view_reference(&i915->vertex_sampler_views[i],
+                                     views && i < num ? views[i] : NULL);
+      return;
+   }
 
    assert(num <= PIPE_MAX_SAMPLERS);
 
@@ -893,9 +1115,16 @@ i915_set_framebuffer_state(struct pipe_context *pipe,
 {
    struct i915_context *i915 = i915_context(pipe);
 
+   /* The WDDM kernel checks every bound buffer against the drawing rectangle.
+    * There is no packet to unbind one, so start a new batch instead. */
+   if (i915->iws->require_draw_flush &&
+       ((i915->fb_cbufs[0] && !(fb->nr_cbufs && fb->cbufs[0].texture)) ||
+        (i915->fb_zsbuf && !fb->zsbuf.texture)))
+      pipe->flush(pipe, NULL, 0);
+
    i915_framebuffer_init(pipe, fb, i915->fb_cbufs, &i915->fb_zsbuf);
    util_copy_framebuffer_state(&i915->framebuffer, fb);
-   if (fb->nr_cbufs) {
+   if (fb->nr_cbufs && fb->cbufs[0].texture) {
       struct i915_surface *surf = i915_surface(i915->fb_cbufs[0]);
       if (i915->current.fixup_swizzle != surf->oc_swizzle) {
          i915->current.fixup_swizzle = surf->oc_swizzle;
@@ -923,6 +1152,21 @@ i915_set_clip_state(struct pipe_context *pipe,
    i915->dirty |= I915_NEW_CLIP;
 }
 
+/* The hardware samples pixels at x.5. Vertices move when the API puts the
+ * centers at whole numbers, as Direct3D 9 does. */
+static void
+i915_update_draw_viewport(struct i915_context *i915)
+{
+   struct pipe_viewport_state viewport = i915->viewport;
+
+   if (i915->rasterizer && !i915->rasterizer->templ.half_pixel_center) {
+      viewport.translate[0] += 0.5f;
+      viewport.translate[1] += 0.5f;
+   }
+
+   draw_set_viewport_states(i915->draw, 0, 1, &viewport);
+}
+
 /* Called when gallium frontends notice changes to the viewport
  * matrix:
  */
@@ -935,9 +1179,7 @@ i915_set_viewport_states(struct pipe_context *pipe, unsigned start_slot,
 
    i915->viewport = *viewport; /* struct copy */
 
-   /* pass the viewport info to the draw module */
-   draw_set_viewport_states(i915->draw, start_slot, num_viewports,
-                            &i915->viewport);
+   i915_update_draw_viewport(i915);
 
    i915->dirty |= I915_NEW_VIEWPORT;
 }
@@ -1018,12 +1260,19 @@ i915_bind_rasterizer_state(struct pipe_context *pipe, void *raster)
    if (i915->rasterizer == raster)
       return;
 
-   i915->rasterizer = (struct i915_rasterizer_state *)raster;
+   struct i915_rasterizer_state *state = raster;
 
-   /* pass-through to draw module */
-   draw_set_rasterizer_state(
-      i915->draw, (i915->rasterizer ? &(i915->rasterizer->templ) : NULL),
-      raster);
+   /* This flushes the draw module, whose stages for points and lines then bind
+    * the state that it had before. So the new one has to come after that, or the
+    * next draw still culls like the last one.
+    */
+   draw_set_rasterizer_state(i915->draw, state ? &state->templ : NULL, raster);
+
+   const bool centers = i915->rasterizer && !i915->rasterizer->templ.half_pixel_center;
+   i915->rasterizer = state;
+
+   if (centers != (i915->rasterizer && !i915->rasterizer->templ.half_pixel_center))
+      i915_update_draw_viewport(i915);
 
    i915->dirty |= I915_NEW_RASTERIZER;
 }
@@ -1047,6 +1296,32 @@ i915_set_vertex_buffers(struct pipe_context *pipe, unsigned count,
                                  &draw->pt.nr_vertex_buffers, buffers, count);
 }
 
+static enum pipe_format
+i915_float_vertex_format(enum pipe_format format)
+{
+   const struct util_format_description *desc = util_format_description(format);
+   const int first = util_format_get_first_non_void_channel(format);
+
+   if (!util_format_is_pure_integer(format))
+      return format;
+   switch (format) {
+   case PIPE_FORMAT_R10G10B10A2_UINT:
+      return PIPE_FORMAT_R10G10B10A2_USCALED;
+   case PIPE_FORMAT_R10G10B10A2_SINT:
+      return PIPE_FORMAT_R10G10B10A2_SSCALED;
+   case PIPE_FORMAT_B10G10R10A2_UINT:
+      return PIPE_FORMAT_B10G10R10A2_USCALED;
+   case PIPE_FORMAT_B10G10R10A2_SINT:
+      return PIPE_FORMAT_B10G10R10A2_SSCALED;
+   default: {
+      const enum pipe_format scaled =
+         util_format_get_array(desc->channel[first].type, desc->channel[first].size,
+                               desc->nr_channels, false, false);
+      return scaled != PIPE_FORMAT_NONE ? scaled : format;
+   }
+   }
+}
+
 static void *
 i915_create_vertex_elements_state(struct pipe_context *pipe, unsigned count,
                                   const struct pipe_vertex_element *attribs)
@@ -1058,6 +1333,8 @@ i915_create_vertex_elements_state(struct pipe_context *pipe, unsigned count,
    if (velems) {
       velems->count = count;
       memcpy(velems->velem, attribs, sizeof(*attribs) * count);
+      for (unsigned i = 0; i < count; i++)
+         velems->velem[i].src_format = i915_float_vertex_format(attribs[i].src_format);
    }
    return velems;
 }

@@ -1,6 +1,6 @@
 /**************************************************************************
  *
- * Copyright © 2010 Jakob Bornecrantz
+ * Copyright Â© 2010 Jakob Bornecrantz
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -39,6 +39,7 @@ translate_format(enum pipe_format format)
    case PIPE_FORMAT_B8G8R8A8_UNORM:
    case PIPE_FORMAT_B8G8R8A8_SRGB:
    case PIPE_FORMAT_B8G8R8X8_UNORM:
+   case PIPE_FORMAT_B8G8R8X8_SRGB:
    case PIPE_FORMAT_R8G8B8A8_UNORM:
    case PIPE_FORMAT_R8G8B8X8_UNORM:
       return COLOR_BUF_ARGB8888;
@@ -98,8 +99,18 @@ update_framebuffer(struct i915_context *i915)
 
       x = tex->image_offset[cbuf_surface->level][layer].nblocksx;
       y = tex->image_offset[cbuf_surface->level][layer].nblocksy;
+      /* The drawing rectangle has to fit into the depth buffer too, which has
+       * the size of the face or level. So start there, except for a few pixels.
+       */
+      if (depth_surface && (x || y) && tex->tiling == I915_TILE_NONE) {
+         const unsigned cpp = util_format_get_blocksize(tex->b.format);
+         const unsigned start = y * tex->stride + x * cpp;
+         i915->current.cbuf_offset = start & ~63;
+         x = (start & 63) / cpp;
+         y = 0;
+      }
       // Use offset if buffer not within max texture size 2048
-      if (y + i915->framebuffer.height >= (1 << (I915_MAX_TEXTURE_2D_LEVELS - 1))) {
+      else if (y + i915->framebuffer.height >= (1 << (I915_MAX_TEXTURE_2D_LEVELS - 1))) {
          // offset should be multiple of 8 to support TILE_X 
          y1 = (y / 8) * 8;
          y -= y1;
@@ -163,6 +174,9 @@ update_dst_buf_vars(struct i915_context *i915)
       cformat = cbuf_surface->format;
    else
       cformat = PIPE_FORMAT_B8G8R8A8_UNORM; /* arbitrary */
+   /* Blend in linear space, store with gamma */
+   const uint32_t gamma =
+      util_format_is_srgb(cformat) ? LINEAR_GAMMA_BLEND_32BPP : 0;
    cformat = translate_format(cformat);
 
    if (depth_surface) {
@@ -172,14 +186,14 @@ update_dst_buf_vars(struct i915_context *i915)
       zformat = translate_depth_format(depth_surface->format);
 
       if (is->is_i945 && tex->tiling != I915_TILE_NONE &&
-          (i915->fs && !i915->fs->info.writes_z))
+          !i915->clearing && (i915->fs && !i915->fs->info.writes_z))
          early_z = CLASSIC_EARLY_DEPTH;
    } else
       zformat = 0;
 
    dst_buf_vars = DSTORG_HORT_BIAS(0x8) | /* .5 */
                   DSTORG_VERT_BIAS(0x8) | /* .5 */
-                  LOD_PRECLAMP_OGL | TEX_DEFAULT_COLOR_OGL | cformat | zformat |
+                  LOD_PRECLAMP_OGL | TEX_DEFAULT_COLOR_OGL | cformat | zformat | gamma |
                   early_z;
 
    if (i915->current.dst_buf_vars != dst_buf_vars) {

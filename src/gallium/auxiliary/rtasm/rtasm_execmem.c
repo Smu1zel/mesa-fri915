@@ -133,17 +133,29 @@ rtasm_exec_free(void *addr)
  * Avoid Data Execution Prevention.
  */
 
+/* A heap, because VirtualAlloc takes 64 KB of address space for every shader. */
+static HANDLE exec_heap;
+static once_flag exec_once = ONCE_FLAG_INIT;
+
+static void
+init_heap(void)
+{
+   exec_heap = HeapCreate(HEAP_CREATE_ENABLE_EXECUTE, 0, 0);
+}
+
 void *
 rtasm_exec_malloc(size_t size)
 {
-   return VirtualAlloc(NULL, size, MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+   call_once(&exec_once, init_heap);
+   return exec_heap ? HeapAlloc(exec_heap, 0, size) : NULL;
 }
 
 
 void
 rtasm_exec_free(void *addr)
 {
-   VirtualFree(addr, 0, MEM_RELEASE);
+   if (addr)
+      HeapFree(exec_heap, 0, addr);
 }
 
 

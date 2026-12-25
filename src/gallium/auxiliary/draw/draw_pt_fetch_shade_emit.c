@@ -81,6 +81,7 @@ fse_prepare(struct draw_pt_middle_end *middle,
     */
    assert(!draw->gs.geometry_shader);
 
+   draw_pt_choose_variant(draw, NULL);
    draw->render->set_primitive(draw->render, prim);
 
    /* Must do this after set_primitive() above:

@@ -42,6 +42,8 @@ files_i915 = files(
   'i915_state_static.c',
   'i915_surface.c',
   'i915_surface.h',
+  'i915_vs_texture.c',
+  'i915_vs_texture.h',
   'i915_winsys.h',
 )
 
@@ -50,10 +52,20 @@ libi915 = static_library(
   files_i915,
   gnu_symbol_visibility : 'hidden',
   include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux],
-  dependencies : [idep_nir, idep_mesautil],
+  dependencies : [idep_nir, idep_mesautil, dep_llvm],
 )
 
 driver_i915 = declare_dependency(
   compile_args : '-DGALLIUM_I915',
-  link_with : [libi915, libi915drm],
+  link_with : with_i915_drm ? [libi915, libi915drm] : [libi915],
 )
+
+if host_machine.system() == 'windows'
+  executable(
+    'i915-screen-check', 'i915_screen_check.c',
+    build_by_default : false,
+    include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux],
+    link_with : [libgallium],
+    dependencies : [driver_i915, idep_nir, idep_mesautil, dep_ws2_32],
+  )
+endif

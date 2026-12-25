@@ -41,6 +41,9 @@ struct i915_screen {
 
    struct i915_winsys *iws;
 
+   /* The frontend asks for PIPE_BIND_RENDER_TARGET only if it means to render. */
+   bool exact_binds;
+
    bool is_i945;
 
    struct {

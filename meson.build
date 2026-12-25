@@ -227,6 +227,7 @@ with_gallium_tegra = gallium_drivers.contains('tegra')
 with_gallium_crocus = gallium_drivers.contains('crocus')
 with_gallium_iris = gallium_drivers.contains('iris')
 with_gallium_i915 = gallium_drivers.contains('i915')
+with_i915_drm = with_gallium_i915 and host_machine.system() != 'windows'
 with_gallium_svga = gallium_drivers.contains('svga')
 with_gallium_virgl = gallium_drivers.contains('virgl')
 with_gallium_lima = gallium_drivers.contains('lima')
@@ -244,7 +245,6 @@ if with_gallium_r300 and r300_needs_draw and not draw_with_llvm
   warning('r300 built without LLVM will be slow on integrated chipsets requiring software vertex processing.')
 endif
 with_llvm = with_llvm \
-  .enable_if(with_gallium_i915, error_message : 'i915 Gallium driver requires LLVM for vertex shaders') \
   .enable_if(with_gallium_llvmpipe, error_message : 'LLVMPipe Gallium driver requires LLVM') \
   .enable_if(with_gallium_r300 and r300_needs_draw and draw_with_llvm, error_message : 'R300 Gallium driver requires LLVM for vertex shaders on IGP parts') \
   .enable_if(with_gallium_radeonsi and amd_with_llvm, error_message : 'RadeonSI Gallium driver configured to require LLVM')
@@ -791,7 +791,7 @@ _drm_ver = '2.4.109'
 _libdrm_checks = {
   'intel': {
     'version': '2.4.75',
-    'enabled': with_gallium_i915,
+    'enabled': with_i915_drm,
   },
   'amdgpu': {
     'version': '2.4.133',
@@ -895,6 +895,11 @@ endif
 _mediafoundation_drivers = [
   with_gallium_d3d12_video,
 ]
+
+with_gallium_st_nine = get_option('gallium-nine')
+if with_gallium_st_nine and not (with_gallium_softpipe or with_gallium_llvmpipe)
+  error('The nine state tracker requires gallium softpipe/llvmpipe.')
+endif
 
 with_gallium_mediafoundation = get_option('gallium-mediafoundation') \
   .require(host_machine.system() == 'windows', error_message : 'mediafoundation only supported on Windows') \
@@ -2691,6 +2696,9 @@ if with_gallium
   gallium_frontends = ['mesa']
   if with_gallium_va
     gallium_frontends += 'va'
+  endif
+  if with_gallium_st_nine
+    gallium_frontends += 'nine'
   endif
   if with_gallium_mediafoundation
     gallium_frontends += 'mediafoundation'

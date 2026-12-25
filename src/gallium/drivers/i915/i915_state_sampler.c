@@ -61,6 +61,17 @@
  * Samplers
  */
 
+/* The highest level that may be used, in quarters of a level. */
+static unsigned
+max_lod(const struct i915_sampler_state *sampler,
+        const struct pipe_sampler_view *view)
+{
+   if (sampler->templ.min_mip_filter == PIPE_TEX_MIPFILTER_NONE)
+      return view->u.tex.first_level * 4;
+   return MIN2((sampler->maxlod >> 2) + view->u.tex.first_level * 4,
+               view->u.tex.last_level * 4);
+}
+
 /**
  * Compute i915 texture sampling state.
  *
@@ -85,7 +96,7 @@ update_sampler(struct i915_context *i915, uint32_t unit,
    if (pt->format == PIPE_FORMAT_UYVY || pt->format == PIPE_FORMAT_YUYV)
       state[0] |= SS2_COLORSPACE_CONVERSION;
 
-   if (util_format_is_srgb(pt->format)) {
+   if (util_format_is_srgb(view->format)) {
       state[0] |= SS2_REVERSE_GAMMA_ENABLE;
    }
 
@@ -159,6 +170,12 @@ update_sampler(struct i915_context *i915, uint32_t unit,
    else 
       minlod = MIN2(sampler->minlod + view->u.tex.first_level * 16, view->u.tex.last_level * 16);
 
+   /* update_map() raises a max_lod of 0 to a quarter of a level, which must not
+    * blend in a level that the texture doesn't have.
+    */
+   if (max_lod(sampler, view) == 0)
+      state[0] &= ~SS2_MIP_FILTER_MASK;
+
    state[1] |= (minlod << SS3_MIN_LOD_SHIFT);
    state[1] |= (unit << SS3_TEXTUREMAP_INDEX_SHIFT);
 }
@@ -201,11 +218,22 @@ translate_texture_format(enum pipe_format pipeFormat,
    case PIPE_FORMAT_B8G8R8A8_SRGB:
       return MAPSURF_32BIT | MT_32BIT_ARGB8888;
    case PIPE_FORMAT_B8G8R8X8_UNORM:
+   case PIPE_FORMAT_B8G8R8X8_SRGB:
       return MAPSURF_32BIT | MT_32BIT_XRGB8888;
    case PIPE_FORMAT_R8G8B8A8_UNORM:
       return MAPSURF_32BIT | MT_32BIT_ABGR8888;
    case PIPE_FORMAT_R8G8B8X8_UNORM:
       return MAPSURF_32BIT | MT_32BIT_XBGR8888;
+   case PIPE_FORMAT_R8G8_SNORM:
+      return MAPSURF_16BIT | MT_16BIT_88DVDU;
+   case PIPE_FORMAT_R8G8B8A8_SNORM:
+      return MAPSURF_32BIT | MT_32BIT_QWVU8888;
+   case PIPE_FORMAT_R16G16_SNORM:
+      return MAPSURF_32BIT | MT_32BIT_VU1616;
+   case PIPE_FORMAT_R16G16_UNORM:
+      return MAPSURF_32BIT | MT_32BIT_GR1616;
+   case PIPE_FORMAT_L16_UNORM:
+      return MAPSURF_16BIT | MT_16BIT_L16;
    case PIPE_FORMAT_YUYV:
       return (MAPSURF_422 | MT_422_YCRCB_NORMAL);
    case PIPE_FORMAT_UYVY:
@@ -292,7 +320,7 @@ update_map(struct i915_context *i915, uint32_t unit,
    assert(height);
    assert(depth);
 
-   format = translate_texture_format(pt->format, view);
+   format = translate_texture_format(view->format, view);
    pitch = tex->stride;
 
    assert(format);
@@ -303,10 +331,7 @@ update_map(struct i915_context *i915, uint32_t unit,
       (((height - 1) << MS3_HEIGHT_SHIFT) | ((width - 1) << MS3_WIDTH_SHIFT) |
        format | ms3_tiling_bits(tex->tiling));
 
-   if (sampler->templ.min_mip_filter == PIPE_TEX_MIPFILTER_NONE)
-      maxlod = view->u.tex.first_level * 4;
-   else 
-      maxlod = MIN2((sampler->maxlod >> 2) + view->u.tex.first_level * 4, view->u.tex.last_level * 4);
+   maxlod = max_lod(sampler, view);
 
    /*
     * XXX When min_filter != mag_filter and there's just one mipmap level,
@@ -331,9 +356,9 @@ update_samplers(struct i915_context *i915)
    i915->current.sampler_enable_nr = 0;
    i915->current.sampler_enable_flags = 0x0;
 
-   for (unit = 0;
-        unit < i915->num_fragment_sampler_views && unit < i915->num_samplers;
-        unit++) {
+   const uint32_t units = MIN3(i915->num_fragment_sampler_views,
+                               i915->num_samplers, I915_SAMPLERS);
+   for (unit = 0; unit < units; unit++) {
       /* determine unit enable/disable by looking for a bound texture */
       /* could also examine the fragment program? */
       if (i915->fragment_sampler_views[unit]) {

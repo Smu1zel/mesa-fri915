@@ -113,6 +113,12 @@ static void
 upload_S5(struct i915_context *i915)
 {
    unsigned LIS5 = 0;
+
+   /* A buffer can be cleared before everything is bound, see i915_update_derived().
+    * Binding the rest calls this again.
+    */
+   if (!i915->depth_stencil || !i915->rasterizer || !i915->blend)
+      return;
    bool stencil_ccw = i915_stencil_ccw(i915);
 
    /* I915_NEW_DEPTH_STENCIL
@@ -124,6 +130,13 @@ upload_S5(struct i915_context *i915)
    /* hope it's safe to set stencil ref value even if stencil test is disabled?
     */
    LIS5 |= i915->stencil_ref.ref_value[stencil_ccw] << S5_STENCIL_REF_SHIFT;
+
+   /* I915_NEW_FRAMEBUFFER
+    * Without a depth buffer the test always passes. The WDDM kernel refuses
+    * streams that enable it then, and the hardware would use an old buffer.
+    */
+   if (!i915->fb_zsbuf)
+      LIS5 &= ~(S5_STENCIL_TEST_ENABLE | S5_STENCIL_WRITE_ENABLE);
 
    /* I915_NEW_BLEND
     */
@@ -138,11 +151,20 @@ upload_S5(struct i915_context *i915)
 #endif
 
    set_immediate(i915, I915_IMMEDIATE_S5, LIS5);
+
+   /* The write mask follows the order of the target's channels when it is
+    * emitted, so another order needs the same value again.
+    */
+   if (i915->dirty & I915_NEW_COLOR_SWIZZLE) {
+      i915->immediate_dirty |= 1 << I915_IMMEDIATE_S5;
+      i915->hardware_dirty |= I915_HW_IMMEDIATE;
+   }
 }
 
 const struct i915_tracked_state i915_upload_S5 = {
    "imm S5", upload_S5,
-   I915_NEW_DEPTH_STENCIL | I915_NEW_BLEND | I915_NEW_RASTERIZER};
+   I915_NEW_DEPTH_STENCIL | I915_NEW_BLEND | I915_NEW_RASTERIZER |
+      I915_NEW_COLOR_SWIZZLE | I915_NEW_FRAMEBUFFER};
 
 /***********************************************************************
  */
@@ -153,7 +175,7 @@ upload_S6(struct i915_context *i915)
 
    /* I915_NEW_FRAMEBUFFER
     */
-   if (i915->framebuffer.cbufs[0].texture)
+   if (i915->fb_cbufs[0])
       LIS6 |= S6_COLOR_WRITE_ENABLE;
 
    /* I915_NEW_BLEND
@@ -172,6 +194,10 @@ upload_S6(struct i915_context *i915)
     */
    if (i915->depth_stencil)
       LIS6 |= i915->depth_stencil->depth_LIS6;
+
+   /* No depth buffer, no depth test. See upload_S5. */
+   if (!i915->fb_zsbuf)
+      LIS6 &= ~(S6_DEPTH_TEST_ENABLE | S6_DEPTH_WRITE_ENABLE);
 
    if (i915->rasterizer)
       LIS6 |= i915->rasterizer->LIS6;

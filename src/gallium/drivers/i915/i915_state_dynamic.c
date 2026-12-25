@@ -31,6 +31,7 @@
 #include "i915_state.h"
 #include "i915_state_inlines.h"
 
+#include "util/u_math.h"
 #include "util/u_memory.h"
 #include "util/u_pack_color.h"
 
@@ -243,11 +244,15 @@ const struct i915_tracked_state i915_upload_STIPPLE = {
 static void
 upload_SCISSOR_ENABLE(struct i915_context *i915)
 {
-   set_dynamic(i915, I915_DYNAMIC_SC_ENA_0, i915->rasterizer->sc[0]);
+   set_dynamic(i915, I915_DYNAMIC_SC_ENA_0,
+               i915->point_scissor
+                  ? _3DSTATE_SCISSOR_ENABLE_CMD | ENABLE_SCISSOR_RECT
+                  : i915->rasterizer->sc[0]);
 }
 
 const struct i915_tracked_state i915_upload_SCISSOR_ENABLE = {
-   "SCISSOR ENABLE", upload_SCISSOR_ENABLE, I915_NEW_RASTERIZER};
+   "SCISSOR ENABLE", upload_SCISSOR_ENABLE,
+   I915_NEW_RASTERIZER | I915_NEW_SCISSOR};
 
 /***********************************************************************
  * Scissor rect
@@ -255,11 +260,32 @@ const struct i915_tracked_state i915_upload_SCISSOR_ENABLE = {
 static void
 upload_SCISSOR_RECT(struct i915_context *i915)
 {
-   unsigned x1 = i915->scissor.minx;
-   unsigned y1 = i915->scissor.miny;
-   unsigned x2 = i915->scissor.maxx - 1;
-   unsigned y2 = i915->scissor.maxy - 1;
+   int x1 = i915->scissor.minx;
+   int y1 = i915->scissor.miny;
+   int x2 = i915->scissor.maxx - 1;
+   int y2 = i915->scissor.maxy - 1;
    unsigned sc[3];
+
+   if (i915->point_scissor) {
+      const float *scale = i915->viewport.scale;
+      const float *center = i915->viewport.translate;
+
+      if (!i915->rasterizer->templ.scissor) {
+         x1 = y1 = 0;
+         x2 = y2 = 2047; /* The largest render target */
+      }
+
+      x1 = MAX2(x1, lroundf(center[0] - fabsf(scale[0])));
+      y1 = MAX2(y1, lroundf(center[1] - fabsf(scale[1])));
+      x2 = MIN2(x2, lroundf(center[0] + fabsf(scale[0])) - 1);
+      y2 = MIN2(y2, lroundf(center[1] + fabsf(scale[1])) - 1);
+   }
+
+   /* An empty rectangle at the edge must not wrap around to a full one. */
+   if (x2 < x1 || y2 < y1) {
+      x1 = y1 = 1;
+      x2 = y2 = 0;
+   }
 
    sc[0] = _3DSTATE_SCISSOR_RECT_0_CMD;
    sc[1] = (y1 << 16) | (x1 & 0xffff);
@@ -269,7 +295,8 @@ upload_SCISSOR_RECT(struct i915_context *i915)
 }
 
 const struct i915_tracked_state i915_upload_SCISSOR_RECT = {
-   "SCISSOR RECT", upload_SCISSOR_RECT, I915_NEW_SCISSOR};
+   "SCISSOR RECT", upload_SCISSOR_RECT,
+   I915_NEW_SCISSOR | I915_NEW_VIEWPORT | I915_NEW_RASTERIZER};
 
 /***********************************************************************
  */

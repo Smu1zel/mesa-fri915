@@ -497,7 +497,7 @@
                          */
 #define REG_TYPE_U    6 /* unpreserved temporaries */
 #define REG_TYPE_MASK 0x7
-#define REG_NR_MASK   0xf
+#define REG_NR_MASK   0x1f /* 32 constants */
 
 /* REG_TYPE_T:
  */
@@ -943,6 +943,7 @@
 #define BLENDFACT_MASK               0x0f
 
 #define PCI_CHIP_I915_G     0x2582
+#define PCI_CHIP_E7221_G    0x258A
 #define PCI_CHIP_I915_GM    0x2592
 #define PCI_CHIP_I945_G     0x2772
 #define PCI_CHIP_I945_GM    0x27A2

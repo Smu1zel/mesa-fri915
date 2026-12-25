@@ -135,6 +135,45 @@ i915_vbuf_render_get_vertex_info(struct vbuf_render *render)
 }
 
 /**
+ * Without fog the plain version of the fragment shader does.
+ */
+static unsigned
+i915_vbuf_render_choose_variant(struct vbuf_render *render,
+                                const float (*vertices)[4], unsigned stride,
+                                unsigned count)
+{
+   struct i915_context *i915 = i915_vbuf_render(render)->i915;
+   const int fog = i915->fog_output;
+
+   if (!vertices || fog < 0 || (!i915->fs->plain && !i915->fs->nir))
+      return false;
+   for (unsigned i = 0; i < count; i++) {
+      if (vertices[fog][0] != 1.0f)
+         return false;
+      vertices = (const float (*)[4])((const char *)vertices + stride);
+   }
+   return i915_compile_plain_fs(i915);
+}
+
+/** Bring the state of the context up to date before a draw. */
+static void
+i915_vbuf_render_validate(struct vbuf_render *render)
+{
+   struct i915_context *i915 = i915_vbuf_render(render)->i915;
+
+   if (i915->dirty)
+      i915_update_derived(i915);
+
+   if (i915->plain != render->variant) {
+      i915->plain = render->variant;
+      i915->hardware_dirty |= I915_HW_PROGRAM | I915_HW_CONSTANTS;
+   }
+
+   if (i915->hardware_dirty)
+      i915_emit_hardware_state(i915);
+}
+
+/**
  * Reserve space in the vbo for vertices.
  *
  * Side effects:
@@ -148,7 +187,10 @@ i915_vbuf_render_reserve(struct i915_vbuf_render *i915_render, size_t size)
    if (i915_render->vbo_size < size + i915_render->vbo_sw_offset)
       return false;
 
-   if (i915->vbo_flushed)
+   /* The space behind the last vertex is unused, so the GPU may still be
+    * reading the rest of the buffer.
+    */
+   if (i915->vbo_flushed && !i915->iws->append_vertices)
       return false;
 
    return true;
@@ -190,6 +232,14 @@ i915_vbuf_render_new_buf(struct i915_vbuf_render *i915_render, size_t size)
    i915_render->vbo =
       iws->buffer_create(iws, i915_render->vbo_size, I915_NEW_VERTEX);
    i915_render->vbo_ptr = iws->buffer_map(iws, i915_render->vbo, true);
+
+   /* Without memory only this draw is lost. The next one tries again. */
+   if (i915_render->vbo && !i915_render->vbo_ptr) {
+      iws->buffer_destroy(iws, i915_render->vbo);
+      i915_render->vbo = NULL;
+   }
+   if (!i915_render->vbo)
+      i915_render->vbo_size = 0;
 }
 
 /**
@@ -244,7 +294,7 @@ i915_vbuf_render_map_vertices(struct vbuf_render *render)
    struct i915_vbuf_render *i915_render = i915_vbuf_render(render);
    struct i915_context *i915 = i915_render->i915;
 
-   if (i915->vbo_flushed)
+   if (i915->vbo_flushed && !i915->iws->append_vertices)
       debug_printf("%s bad vbo flush occurred stalling on hw\n", __func__);
 
    return (unsigned char *)i915_render->vbo_ptr + i915_render->vbo_sw_offset;
@@ -274,7 +324,7 @@ i915_vbuf_ensure_index_bounds(struct vbuf_render *render, unsigned max_index)
 {
    struct i915_vbuf_render *i915_render = i915_vbuf_render(render);
 
-   if (max_index + i915_render->vbo_index < ((1 << 17) - 1))
+   if (max_index + i915_render->vbo_index <= 0xffff)
       return;
 
    i915_render->vbo_hw_offset = i915_render->vbo_sw_offset;
@@ -416,11 +466,7 @@ draw_arrays_fallback(struct vbuf_render *render, unsigned start, uint32_t nr)
 
    i915_vbuf_ensure_index_bounds(render, start + nr_indices);
 
-   if (i915->dirty)
-      i915_update_derived(i915);
-
-   if (i915->hardware_dirty)
-      i915_emit_hardware_state(i915);
+   i915_vbuf_render_validate(render);
 
    if (!BEGIN_BATCH(1 + (nr_indices + 1) / 2)) {
       FLUSH_BATCH(NULL, I915_FLUSH_ASYNC);
@@ -463,11 +509,7 @@ i915_vbuf_render_draw_arrays(struct vbuf_render *render, unsigned start,
    i915_vbuf_ensure_index_bounds(render, start + nr);
    start += i915_render->vbo_index;
 
-   if (i915->dirty)
-      i915_update_derived(i915);
-
-   if (i915->hardware_dirty)
-      i915_emit_hardware_state(i915);
+   i915_vbuf_render_validate(render);
 
    if (!BEGIN_BATCH(2)) {
       FLUSH_BATCH(NULL, I915_FLUSH_ASYNC);
@@ -577,11 +619,7 @@ i915_vbuf_render_draw_elements(struct vbuf_render *render,
 
    i915_vbuf_ensure_index_bounds(render, i915_render->vbo_max_index);
 
-   if (i915->dirty)
-      i915_update_derived(i915);
-
-   if (i915->hardware_dirty)
-      i915_emit_hardware_state(i915);
+   i915_vbuf_render_validate(render);
 
    if (!BEGIN_BATCH(1 + (nr_indices + 1) / 2)) {
       FLUSH_BATCH(NULL, I915_FLUSH_ASYNC);
@@ -650,14 +688,14 @@ i915_vbuf_render_create(struct i915_context *i915)
 
    i915_render->i915 = i915;
 
-   i915_render->base.max_vertex_buffer_bytes = 4 * 4096;
-
-   /* NOTE: it must be such that state and vertices indices fit in a single
-    * batch buffer. 4096 is one batch buffer and 430 is the max amount of
-    * state in dwords. The result is the number of 16-bit indices which can
-    * fit in a single batch buffer.
+   /* The state and all indices of one call must fit into a single batch. The
+    * state takes up to 1200 dwords, a dword holds two 16-bit indices and Draw
+    * passes at most max_indices / 2 vertices of line loops, which take two
+    * indices each.
     */
-   i915_render->base.max_indices = (4096 - 430 * 4) / 2;
+   const unsigned words = i915->batch->size / 4;
+   i915_render->base.max_indices = MIN2((words - 1200) * 2, 12288);
+   i915_render->base.max_vertex_buffer_bytes = 128 * 1024;
 
    i915_render->base.get_vertex_info = i915_vbuf_render_get_vertex_info;
    i915_render->base.allocate_vertices = i915_vbuf_render_allocate_vertices;
@@ -668,13 +706,14 @@ i915_vbuf_render_create(struct i915_context *i915)
    i915_render->base.draw_arrays = i915_vbuf_render_draw_arrays;
    i915_render->base.release_vertices = i915_vbuf_render_release_vertices;
    i915_render->base.destroy = i915_vbuf_render_destroy;
+   i915_render->base.choose_variant = i915_vbuf_render_choose_variant;
 
    i915_render->vbo = NULL;
    i915_render->vbo_ptr = NULL;
    i915_render->vbo_size = 0;
    i915_render->vbo_hw_offset = 0;
    i915_render->vbo_sw_offset = 0;
-   i915_render->vbo_alloc_size = i915_render->base.max_vertex_buffer_bytes * 4;
+   i915_render->vbo_alloc_size = i915_render->base.max_vertex_buffer_bytes * 8;
 
    return &i915_render->base;
 }

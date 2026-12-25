@@ -83,6 +83,7 @@ with_nir_headers_only = not with_gfx_compute or (
   get_option('gallium-d3d12-graphics').disabled() and
   not [
     with_gallium_va,
+    with_gallium_st_nine,
     with_any_vk,
     with_gallium_rusticl,
     with_microsoft_clc,

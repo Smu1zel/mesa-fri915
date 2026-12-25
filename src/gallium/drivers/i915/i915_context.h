@@ -47,7 +47,9 @@ struct i915_winsys;
 struct i915_winsys_buffer;
 struct i915_winsys_batchbuffer;
 
-#define I915_TEX_UNITS 8
+#define I915_TEX_UNITS 8 /* texture coordinates */
+#define I915_SAMPLERS  16
+#define I915_VS_SAMPLERS 16
 
 #define I915_DYNAMIC_MODES4       0
 #define I915_DYNAMIC_DEPTHSCALE_0 1 /* just the header */
@@ -140,6 +142,16 @@ struct i915_fragment_shader {
    bool internal;
 
    char *error; /* Any error message from compiling this shader (or NULL) */
+
+   uint32_t num_alu;
+   bool layout_fixed; /* texcoords is given */
+
+   /* A shorter version for vertices whose fog input is 1 everywhere, which is no
+    * fog in Direct3D 9. It takes the same vertices. The first such vertices have
+    * it compiled from nir.
+    */
+   struct i915_fragment_shader *plain;
+   struct nir_shader *nir;
 };
 
 struct i915_cache_context;
@@ -151,16 +163,16 @@ struct i915_state {
    unsigned immediate[I915_MAX_IMMEDIATE];
    unsigned dynamic[I915_MAX_DYNAMIC];
 
-   /** number of constants passed in through a constant buffer */
-   uint32_t num_user_constants[MESA_SHADER_STAGES];
+   /** bytes of constants passed in through a constant buffer */
+   uint32_t constants_size[MESA_SHADER_STAGES];
 
    /* texture sampler state */
-   unsigned sampler[I915_TEX_UNITS][3];
+   unsigned sampler[I915_SAMPLERS][3];
    unsigned sampler_enable_flags;
    unsigned sampler_enable_nr;
 
    /* texture image buffers */
-   unsigned texbuffer[I915_TEX_UNITS][3];
+   unsigned texbuffer[I915_SAMPLERS][3];
 
    /** Describes the current hardware vertex layout */
    struct i915_vertex_info {
@@ -265,11 +277,13 @@ struct i915_context {
     */
    const struct i915_blend_state *blend;
    const struct i915_sampler_state *fragment_sampler[PIPE_MAX_SAMPLERS];
-   struct pipe_sampler_state *vertex_samplers[PIPE_MAX_SAMPLERS];
+   const struct i915_sampler_state *vertex_samplers[PIPE_MAX_SAMPLERS];
    const struct i915_depth_stencil_state *depth_stencil;
    const struct i915_rasterizer_state *rasterizer;
 
    struct i915_fragment_shader *fs;
+   bool plain;     /* Use the plain version of the fragment shader. */
+   int fog_output; /* of the vertex shader, or -1 */
 
    void *vs;
 
@@ -279,12 +293,18 @@ struct i915_context {
    struct pipe_stencil_ref stencil_ref;
    struct pipe_clip_state clip;
    struct pipe_resource *constants[MESA_SHADER_STAGES];
+   unsigned constants_offset[MESA_SHADER_STAGES]; /* in bytes */
    PIPE_FB_SURFACES; //STOP USING THIS
    struct pipe_framebuffer_state framebuffer;
    struct pipe_poly_stipple poly_stipple;
    struct pipe_scissor_state scissor;
    struct pipe_sampler_view *fragment_sampler_views[PIPE_MAX_SAMPLERS];
+   struct pipe_sampler_view *vertex_sampler_views[PIPE_MAX_SAMPLERS];
+   struct tgsi_sampler *vs_sampler;
    struct pipe_viewport_state viewport;
+
+   /* Points may reach into the viewport from outside, and end at its edges */
+   bool point_scissor;
 
    unsigned dirty;
 
@@ -297,6 +317,7 @@ struct i915_context {
    struct i915_winsys_buffer *vbo;
    size_t vbo_offset;
    unsigned vbo_flushed;
+   bool clearing; /* A clear rectangle comes next, the early depth test slows it down */
 
    struct i915_state current;
    unsigned hardware_dirty;
@@ -305,11 +326,17 @@ struct i915_context {
    unsigned static_dirty : 4;
    unsigned flush_dirty : 2;
 
-   struct i915_winsys_buffer *validation_buffers[2 + 1 + I915_TEX_UNITS];
+   /* This batch has drawn since its last flush. */
+   bool unflushed_drawing;
+
+   struct i915_winsys_buffer *validation_buffers[2 + 1 + I915_SAMPLERS];
    int num_validation_buffers;
 
    struct slab_mempool transfer_pool;
    struct slab_mempool texture_transfer_pool;
+
+   /** Memory for texture updates, filled from start to end */
+   struct i915_upload *upload;
 
    /* state for tracking flushes */
    int last_fired_vertices;
@@ -323,6 +350,12 @@ struct i915_context {
 
    struct util_debug_callback debug;
 };
+
+static inline const struct i915_fragment_shader *
+i915_current_fs(const struct i915_context *i915)
+{
+   return i915->plain && i915->fs->plain ? i915->fs->plain : i915->fs;
+}
 
 /* A flag for each frontend state object:
  */
@@ -359,7 +392,7 @@ struct i915_context {
 #define I915_HW_CONSTANTS (1 << I915_CACHE_CONSTANTS)
 #define I915_HW_IMMEDIATE (1 << (I915_MAX_CACHE + 0))
 #define I915_HW_INVARIANT (1 << (I915_MAX_CACHE + 1))
-#define I915_HW_FLUSH     (1 << (I915_MAX_CACHE + 1))
+#define I915_HW_FLUSH     (1 << (I915_MAX_CACHE + 2))
 
 /* hw flush handling */
 #define I915_FLUSH_CACHE    1
@@ -424,6 +457,7 @@ void i915_clear_emit(struct pipe_context *pipe, unsigned buffers,
  *
  */
 void i915_init_state_functions(struct i915_context *i915);
+bool i915_compile_plain_fs(struct i915_context *i915);
 void i915_init_flush_functions(struct i915_context *i915);
 void i915_init_string_functions(struct i915_context *i915);
 

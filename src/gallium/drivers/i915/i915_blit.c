@@ -30,6 +30,29 @@
 #include "i915_debug.h"
 #include "i915_reg.h"
 
+/* The blitter does not see the render cache. Drawing has to finish with the
+ * surfaces and leave it. Flushing waits for the 3D engine, so do it only for
+ * surfaces that this batch has used. The kernel flushes between two batches.
+ */
+static void
+finish_drawing(struct i915_context *i915, struct i915_winsys_buffer *dst,
+               struct i915_winsys_buffer *src)
+{
+   struct i915_winsys *iws = i915->iws;
+
+   if (!i915->unflushed_drawing)
+      return;
+   if (iws->batchbuffer_uses && !iws->batchbuffer_uses(i915->batch, dst) &&
+       !(src && iws->batchbuffer_uses(i915->batch, src)))
+      return;
+   if (BEGIN_BATCH(1)) {
+      OUT_BATCH(MI_FLUSH);
+      i915->unflushed_drawing = false;
+   } else {
+      FLUSH_BATCH(NULL, I915_FLUSH_ASYNC);
+   }
+}
+
 void
 i915_fill_blit(struct i915_context *i915, unsigned cpp, unsigned rgba_mask,
                unsigned short dst_pitch, struct i915_winsys_buffer *dst_buffer,
@@ -60,6 +83,7 @@ i915_fill_blit(struct i915_context *i915, unsigned cpp, unsigned rgba_mask,
       return;
    }
 
+   finish_drawing(i915, dst_buffer, NULL);
    i915_winsys_batchbuffer_emit_start(i915->batch);
    while (true) {
       if (!BEGIN_BATCH(6)) {
@@ -129,6 +153,7 @@ i915_copy_blit(struct i915_context *i915, unsigned cpp,
     */
    assert(dst_pitch > 0 && src_pitch > 0);
    
+   finish_drawing(i915, dst_buffer, src_buffer);
    i915_winsys_batchbuffer_emit_start(i915->batch);
    while (true) {
       if (!BEGIN_BATCH(8)) {

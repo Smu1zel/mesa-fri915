@@ -3985,6 +3985,11 @@ const void *nir_to_tgsi_options(struct nir_shader *s,
 
    NIR_PASS(_, s, nir_opt_move, move_all);
 
+   /* nir_opt_move puts the vecs that build coordinates back between the
+    * texture instructions. */
+   if (options->group_tex)
+      NIR_PASS(_, s, nir_opt_group_loads, nir_group_all, options->group_tex);
+
    NIR_PASS(_, s, nir_convert_from_ssa, true, false);
    NIR_PASS(_, s, nir_lower_vec_to_regs, ntt_vec_to_mov_writemask_cb, NULL);
 

@@ -39,6 +39,11 @@ struct nir_to_tgsi_options {
    bool lower_ssbo_bindings;
    bool non_compute_membar_needs_all_modes;
    bool keep_double_immediates;
+   /* Compute all texture coordinates of an indirection level before its first
+    * texture instruction, at the cost of more temporaries. The value is the
+    * largest distance between the first and the last texture instruction of a
+    * group. 0 leaves them where they are, ~0 makes one group per level. */
+   unsigned group_tex;
    uint32_t ubo_vec4_max;
 };
 

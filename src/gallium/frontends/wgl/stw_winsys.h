@@ -135,6 +135,13 @@ struct stw_winsys
     */
    const char *
    (*get_name)(void);
+
+   /**
+    * Wait for the next vertical blank of the display (optional).
+    * Returns false if there is none to wait for.
+    */
+   bool
+   (*wait_vblank)(struct pipe_screen *screen);
 };
 
 bool

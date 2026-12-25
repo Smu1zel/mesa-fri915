@@ -70,6 +70,9 @@ i915_get_name(struct pipe_screen *screen)
    case PCI_CHIP_I915_G:
       chipset = "915G";
       break;
+   case PCI_CHIP_E7221_G:
+      chipset = "E7221";
+      break;
    case PCI_CHIP_I915_GM:
       chipset = "915GM";
       break;
@@ -116,6 +119,7 @@ static const nir_shader_compiler_options i915_compiler_options = {
    .lower_fdph = true,
    .lower_flrp32 = true,
    .lower_fmod = true,
+   .lower_fpow = true, /* one multiplication for up to four of them */
    .lower_sincos = true,
    .lower_uniforms_to_ubo = true,
    .force_indirect_unrolling = nir_var_all,
@@ -211,11 +215,6 @@ i915_optimize_nir(struct nir_shader *s)
 
    NIR_PASS(progress, s, nir_remove_dead_variables, nir_var_function_temp,
             NULL);
-
-   /* Group texture loads together to try to avoid hitting the
-    * texture indirection phase limit.
-    */
-   NIR_PASS(_, s, nir_opt_group_loads, nir_group_all, ~0);
 }
 
 static void
@@ -270,8 +269,8 @@ i915_init_shader_caps(struct i915_screen *is)
     * if ladders.
     */
    caps->indirect_temp_addr = false;
-   caps->max_texture_samplers = false;
-   caps->max_sampler_views = false;
+   caps->max_texture_samplers = I915_VS_SAMPLERS;
+   caps->max_sampler_views = I915_VS_SAMPLERS;
    caps->max_shader_buffers = false;
    caps->max_shader_images = false;
 
@@ -290,7 +289,7 @@ i915_init_shader_caps(struct i915_screen *is)
    /* 16 inter-phase temps, 3 intra-phase temps.  i915c reported 16. too. */
    caps->max_temps = 16;
    caps->max_texture_samplers =
-   caps->max_sampler_views = I915_TEX_UNITS;
+   caps->max_sampler_views = I915_SAMPLERS;
 }
 
 static void
@@ -311,9 +310,12 @@ i915_init_screen_caps(struct i915_screen *is)
    caps->vs_instanceid = true;
    caps->vertex_color_clamped = true;
    caps->user_vertex_buffers = true;
+   caps->clip_halfz = true; /* draw module */
    caps->mixed_color_depth_bits = true;
    caps->tgsi_texcoord = true;
    caps->polygon_stipple = true;
+   /* 0 times infinity is 0, and infinity minus infinity too. */
+   caps->legacy_math_rules = true;
 
    caps->texture_transfer_modes =
    caps->pci_group =
@@ -385,7 +387,7 @@ i915_init_screen_caps(struct i915_screen *is)
    caps->max_line_width_aa = 7.5;
 
    caps->max_point_size =
-   caps->max_point_size_aa = 255.0;
+   caps->max_point_size_aa = 256.0;
 
    caps->max_texture_anisotropy = 4.0;
 
@@ -399,7 +401,8 @@ i915_is_format_supported(struct pipe_screen *screen, enum pipe_format format,
 {
    static const enum pipe_format tex_supported[] = {
       PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_B8G8R8A8_SRGB,
-      PIPE_FORMAT_B8G8R8X8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM,
+      PIPE_FORMAT_B8G8R8X8_UNORM, PIPE_FORMAT_B8G8R8X8_SRGB,
+      PIPE_FORMAT_R8G8B8A8_UNORM,
       PIPE_FORMAT_R8G8B8X8_UNORM, PIPE_FORMAT_B4G4R4A4_UNORM,
       PIPE_FORMAT_B5G6R5_UNORM, PIPE_FORMAT_B5G5R5A1_UNORM,
       PIPE_FORMAT_B10G10R10A2_UNORM, PIPE_FORMAT_L8_UNORM, PIPE_FORMAT_A8_UNORM,
@@ -411,10 +414,14 @@ i915_is_format_supported(struct pipe_screen *screen, enum pipe_format format,
       PIPE_FORMAT_DXT1_SRGBA, PIPE_FORMAT_DXT3_RGBA, PIPE_FORMAT_DXT3_SRGBA,
       PIPE_FORMAT_DXT5_RGBA, PIPE_FORMAT_DXT5_SRGBA, PIPE_FORMAT_Z24X8_UNORM,
       PIPE_FORMAT_FXT1_RGB, PIPE_FORMAT_FXT1_RGBA,
-      PIPE_FORMAT_Z24_UNORM_S8_UINT, PIPE_FORMAT_NONE /* list terminator */
+      PIPE_FORMAT_Z24_UNORM_S8_UINT, PIPE_FORMAT_R8G8_SNORM,
+      PIPE_FORMAT_R8G8B8A8_SNORM, PIPE_FORMAT_R16G16_SNORM,
+      PIPE_FORMAT_R16G16_UNORM, PIPE_FORMAT_L16_UNORM,
+      PIPE_FORMAT_NONE /* list terminator */
    };
    static const enum pipe_format render_supported[] = {
       PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_B8G8R8X8_UNORM,
+      PIPE_FORMAT_B8G8R8A8_SRGB,  PIPE_FORMAT_B8G8R8X8_SRGB,
       PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8X8_UNORM,
       PIPE_FORMAT_B5G6R5_UNORM,   PIPE_FORMAT_B5G5R5A1_UNORM,
       PIPE_FORMAT_B4G4R4A4_UNORM, PIPE_FORMAT_B10G10R10A2_UNORM,
@@ -514,6 +521,7 @@ i915_screen_create(struct i915_winsys *iws)
 
    switch (iws->pci_id) {
    case PCI_CHIP_I915_G:
+   case PCI_CHIP_E7221_G:
    case PCI_CHIP_I915_GM:
       is->is_i945 = false;
       break;

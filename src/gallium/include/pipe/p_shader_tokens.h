@@ -342,16 +342,16 @@ struct tgsi_property_data {
 enum tgsi_opcode {
    TGSI_OPCODE_ARL                = 0,
    TGSI_OPCODE_MOV                = 1,
-   /* gap */
+   TGSI_OPCODE_LIT                = 2,
    TGSI_OPCODE_RCP                = 3,
    TGSI_OPCODE_RSQ                = 4,
-   /* gap */
-   /* gap */
+   TGSI_OPCODE_EXP                = 5,
+   TGSI_OPCODE_LOG                = 6,
    TGSI_OPCODE_MUL                = 7,
    TGSI_OPCODE_ADD                = 8,
    TGSI_OPCODE_DP3                = 9,
    TGSI_OPCODE_DP4                = 10,
-   /* gap */
+   TGSI_OPCODE_DST                = 11,
    TGSI_OPCODE_MIN                = 12,
    TGSI_OPCODE_MAX                = 13,
    TGSI_OPCODE_SLT                = 14,

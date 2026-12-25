@@ -169,9 +169,12 @@ TAG(do_cliptest)(struct pt_post_vs *pvs,
 
       /*
        * Transform the vertex position from clip coords to window coords,
-       * if the vertex is unclipped.
+       * if the vertex is unclipped. Points outside the guard band may still
+       * reach the rasterizer, as with the LLVM code, which transforms them all.
        */
-      if ((flags & DO_VIEWPORT) && mask == 0) {
+      if ((flags & DO_VIEWPORT) &&
+          (mask == 0 ||
+           ((flags & DO_CLIP_XY_GUARD_BAND) && !(mask & ~0xfu)))) {
          /* divide by w */
          float w = 1.0f / position[3];
 

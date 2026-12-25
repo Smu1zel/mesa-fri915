@@ -133,6 +133,27 @@ widepoint_point(struct draw_stage *stage,
 
    struct prim_header tri;
 
+   /* point size is either per-vertex or fixed size */
+   if (wide->psize_slot >= 0) {
+      half_size = header->v[0]->data[wide->psize_slot][0];
+      half_size *= 0.5f;
+   }
+   else {
+      half_size = wide->half_point_size;
+   }
+
+   /* The clipper lets points pass whose center is outside. Drop those that end
+    * before the viewport, so that no far away coordinates reach the driver.
+    */
+   if (stage->draw->guard_band_points_lines_xy && !stage->draw->bypass_viewport) {
+      const struct pipe_viewport_state *vp = &stage->draw->viewports[0];
+      const float *center = header->v[0]->data[pos];
+
+      if (!(fabsf(center[0] - vp->translate[0]) < fabsf(vp->scale[0]) + half_size + 1.0f) ||
+          !(fabsf(center[1] - vp->translate[1]) < fabsf(vp->scale[1]) + half_size + 1.0f))
+         return;
+   }
+
    /* four dups of original vertex */
    struct vertex_header *v0 = dup_vert(stage, header->v[0], 0);
    struct vertex_header *v1 = dup_vert(stage, header->v[0], 1);
@@ -143,15 +164,6 @@ widepoint_point(struct draw_stage *stage,
    float *pos1 = v1->data[pos];
    float *pos2 = v2->data[pos];
    float *pos3 = v3->data[pos];
-
-   /* point size is either per-vertex or fixed size */
-   if (wide->psize_slot >= 0) {
-      half_size = header->v[0]->data[wide->psize_slot][0];
-      half_size *= 0.5f;
-   }
-   else {
-      half_size = wide->half_point_size;
-   }
 
    left_adj = -half_size + wide->xbias;
    right_adj = half_size + wide->xbias;

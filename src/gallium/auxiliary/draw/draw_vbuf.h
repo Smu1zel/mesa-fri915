@@ -140,6 +140,18 @@ struct vbuf_render {
    void (*pipeline_statistics)(
       struct vbuf_render *vbufr,
       const struct pipe_query_data_pipeline_statistics *stats);
+
+   /**
+    * Optional. Look at the shaded vertices before they are drawn, to choose
+    * between versions of the fragment shader. The result goes into variant,
+    * after everything drawn before was handed over. Without vertices nothing
+    * is known about them.
+    */
+   unsigned (*choose_variant)(struct vbuf_render *,
+                              const float (*vertices)[4],
+                              unsigned stride,
+                              unsigned count);
+   unsigned variant;
 };
 
 

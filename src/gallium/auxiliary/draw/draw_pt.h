@@ -165,6 +165,11 @@ draw_pt_emit_prepare(struct pt_emit *emit,
                      enum mesa_prim prim,
                      unsigned *max_vertices);
 
+/* See choose_variant in struct vbuf_render. */
+void
+draw_pt_choose_variant(struct draw_context *draw,
+                       const struct draw_vertex_info *vert_info);
+
 void
 draw_pt_emit(struct pt_emit *emit,
              const struct draw_vertex_info *vert_info,
@@ -237,6 +242,12 @@ draw_pt_fetch_create(struct draw_context *draw);
  * Post-VS: cliptest, rhw, viewport
  */
 struct pt_post_vs;
+
+struct draw_vs_clip;
+
+/* Can the vertex shader do the clip test and the viewport itself? */
+bool
+draw_pt_post_vs_simple(const struct pt_post_vs *pvs, struct draw_vs_clip *clip);
 
 bool
 draw_pt_post_vs_run(struct pt_post_vs *pvs,

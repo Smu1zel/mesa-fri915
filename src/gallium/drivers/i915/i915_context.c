@@ -29,12 +29,17 @@
 #include "i915_batch.h"
 #include "i915_debug.h"
 #include "i915_query.h"
+#if DRAW_LLVM_AVAILABLE
+#include "gallivm/lp_bld_misc.h"
+#endif
 #include "i915_resource.h"
 #include "i915_screen.h"
 #include "i915_state.h"
 #include "i915_surface.h"
+#include "i915_vs_texture.h"
 
 #include "draw/draw_context.h"
+#include "draw/draw_vs.h"
 #include "pipe/p_defines.h"
 #include "pipe/p_screen.h"
 #include "util/u_draw.h"
@@ -72,8 +77,35 @@ i915_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
     */
    i915->dirty &= ~I915_NEW_VS_CONSTANTS;
 
+   /* Direct3D 9 draws the visible part of a point whose center is outside. Lines
+    * stay out of this, as the hardware has no guard band.
+    */
+   const bool point_scissor = info->mode == MESA_PRIM_POINTS && i915->rasterizer &&
+                              i915->rasterizer->templ.point_line_tri_clip;
+   if (i915->point_scissor != point_scissor) {
+      draw_set_driver_clipping(draw, false, false, false, point_scissor);
+      i915->point_scissor = point_scissor;
+      i915->dirty |= I915_NEW_SCISSOR;
+   }
+
+   if (i915->vs && ((struct draw_vertex_shader *)i915->vs)->info.file_mask[TGSI_FILE_SAMPLER])
+      i915_vs_textures_prepare(i915);
+
    if (i915->dirty)
       i915_update_derived(i915);
+
+   /* What a clear has left behind, see i915_clear_needed() */
+   if (i915->fb_zsbuf && i915->depth_stencil) {
+      struct i915_texture *zs = i915_texture(i915->fb_zsbuf->texture);
+      zs->copied = false;
+      if (i915->depth_stencil->depth_LIS6 & S6_DEPTH_WRITE_ENABLE)
+         zs->clean &= ~PIPE_CLEAR_DEPTH;
+      if ((i915->depth_stencil->stencil_LIS5_cw | i915->depth_stencil->stencil_LIS5_ccw) &
+          S5_STENCIL_WRITE_ENABLE)
+         zs->clean &= ~PIPE_CLEAR_STENCIL;
+   }
+   if (i915->framebuffer.nr_cbufs && i915->fb_cbufs[0])
+      i915_texture_drawn(i915_texture(i915->fb_cbufs[0]->texture));
 
    /*
     * Map vertex buffers
@@ -103,9 +135,9 @@ i915_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
    if (i915->constants[MESA_SHADER_VERTEX])
       draw_set_mapped_constant_buffer(
          draw, MESA_SHADER_VERTEX, 0,
-         i915_buffer(i915->constants[MESA_SHADER_VERTEX])->data,
-         (i915->current.num_user_constants[MESA_SHADER_VERTEX] * 4 *
-          sizeof(float)));
+         i915_buffer(i915->constants[MESA_SHADER_VERTEX])->data +
+            i915->constants_offset[MESA_SHADER_VERTEX],
+         i915->current.constants_size[MESA_SHADER_VERTEX]);
    else
       draw_set_mapped_constant_buffer(draw, MESA_SHADER_VERTEX, 0, NULL, 0);
 
@@ -144,9 +176,13 @@ i915_destroy(struct pipe_context *pipe)
       util_blitter_destroy(i915->blitter);
 
    draw_destroy(i915->draw);
+   i915_vs_textures_destroy(i915);
 
    if (i915->base.stream_uploader)
       u_upload_destroy(i915->base.stream_uploader);
+
+   if (i915->upload)
+      i915_upload_release(i915, i915->upload);
 
    if (i915->batch)
       i915->iws->batchbuffer_destroy(i915->batch);
@@ -176,6 +212,28 @@ i915_set_debug_callback(struct pipe_context *pipe,
       i915->debug = *cb;
    else
       memset(&i915->debug, 0, sizeof(i915->debug));
+}
+
+static void
+i915_find_shader(void *cookie, struct lp_cached_code *cache,
+                 unsigned char key[32])
+{
+#if DRAW_LLVM_AVAILABLE
+   struct i915_winsys *iws = cookie;
+   cache->data_size = 0;
+   cache->data = iws->shader_load(iws, key, &cache->data_size);
+#endif
+}
+
+static void
+i915_insert_shader(void *cookie, struct lp_cached_code *cache,
+                   unsigned char key[32])
+{
+#if DRAW_LLVM_AVAILABLE
+   struct i915_winsys *iws = cookie;
+   if (cache->data_size && !cache->dont_cache)
+      iws->shader_store(iws, key, cache->data, cache->data_size);
+#endif
 }
 
 struct pipe_context *
@@ -217,11 +275,14 @@ i915_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
     */
    i915->draw = draw_create(&i915->base);
    assert(i915->draw);
-   draw_set_constant_buffer_stride(i915->draw, sizeof(float));
-   if (i915_debug & DBG_VBUF) {
-      draw_set_rasterize_stage(i915->draw, i915_draw_vbuf_stage(i915));
-   } else {
+   i915_vs_textures_init(i915);
+   if (i915->iws->shader_load)
+      draw_set_disk_cache_callbacks(i915->draw, i915->iws, i915_find_shader,
+                                    i915_insert_shader);
+   if (i915_debug & DBG_INLINE) {
       draw_set_rasterize_stage(i915->draw, i915_draw_render_stage(i915));
+   } else {
+      draw_set_rasterize_stage(i915->draw, i915_draw_vbuf_stage(i915));
    }
 
    i915_init_surface_functions(i915);

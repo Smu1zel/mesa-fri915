@@ -20,11 +20,12 @@ libgallium_wgl = shared_library(
   ],
   link_whole : [libwgl],
   link_with : [
+    with_gallium_i915 ? [libi915wddm] : [],
     libgallium, libglsl, libmesa, libwsgdi, libglapi_bridge, libglapi, libgalliumvl_stub,
   ],
   dependencies : [
     dep_ws2_32, idep_nir, idep_mesautil, driver_swrast,
-    driver_d3d12, driver_zink, winsys_d3d12_wgl
+    driver_i915, driver_d3d12, driver_zink, winsys_d3d12_wgl
   ],
   link_args : gallium_wgl_link_args,
   name_prefix : '',

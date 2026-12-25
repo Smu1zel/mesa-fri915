@@ -41,6 +41,7 @@
 #include "draw_private.h"
 #include "draw_context.h"
 #include "draw_vs.h"
+#include "draw_vs_sse.h"
 
 #include "tgsi/tgsi_parse.h"
 #include "tgsi/tgsi_scan.h"
@@ -50,6 +51,9 @@
 struct exec_vertex_shader {
    struct draw_vertex_shader base;
    struct tgsi_exec_machine *machine;
+   /* Compiled when they are needed: colors clamped, and the clip test that belongs to it */
+   struct vs_sse *sse[2][5];
+   bool sse_failed;
 };
 
 
@@ -57,6 +61,25 @@ static struct exec_vertex_shader *
 exec_vertex_shader(struct draw_vertex_shader *vs)
 {
    return (struct exec_vertex_shader *)vs;
+}
+
+
+static struct vs_sse *
+get_sse(struct exec_vertex_shader *vs, bool clamp_color, const struct draw_vs_clip *clip)
+{
+   struct vs_sse **sse = &vs->sse[clamp_color][clip ? 1 + clip->guard_band + 2 * clip->half_z : 0];
+   if (!*sse && !vs->sse_failed) {
+      const struct vs_sse_options options = {
+         .clamp_color = clamp_color,
+         .clip = clip != NULL,
+         .guard_band = clip && clip->guard_band,
+         .half_z = clip && clip->half_z,
+         .position = vs->base.position_output,
+      };
+      *sse = vs_sse_create(vs->base.state.tokens, &vs->base.info, &options);
+      vs->sse_failed = !*sse;
+   }
+   return *sse;
 }
 
 
@@ -68,7 +91,6 @@ vs_exec_prepare(struct draw_vertex_shader *shader,
 {
    struct exec_vertex_shader *evs = exec_vertex_shader(shader);
 
-   assert(!draw->llvm);
    /* Specify the vertex program to interpret/execute.
     * Avoid rebinding when possible.
     */
@@ -105,7 +127,21 @@ vs_exec_run_linear(struct draw_context *draw,
    unsigned slot;
    bool clamp_vertex_color = draw->rasterizer->clamp_vertex_color;
 
-   assert(!draw->llvm);
+   struct vs_sse *sse = get_sse(evs, clamp_vertex_color, NULL);
+   if (sse) {
+      const int basevertex = draw->pt.user.eltSize ? draw->pt.user.eltBias : draw->start_index;
+      const struct vs_sse_ids ids = {
+         .instance = draw->instance_id,
+         .base_vertex = basevertex,
+         .start = basevertex,
+         .elts = fetch_elts,
+         .sampler = draw->vs.tgsi.sampler,
+         .more = shader->more,
+      };
+      vs_sse_run(sse, input, output, constants, count, input_stride, output_stride, &ids, NULL);
+      return;
+   }
+
    tgsi_exec_set_constant_buffers(machine, PIPE_MAX_CONSTANT_BUFFERS,
                                   (const struct tgsi_exec_consts_info *)constants);
 
@@ -207,9 +243,51 @@ vs_exec_run_linear(struct draw_context *draw,
 }
 
 
+static bool
+vs_exec_run_clipped(struct draw_context *draw,
+                    struct draw_vertex_shader *shader,
+                    const float (*input)[4],
+                    float (*output)[4],
+                    const struct draw_buffer_info *constants,
+                    unsigned count,
+                    unsigned input_stride,
+                    unsigned output_stride,
+                    const unsigned *fetch_elts,
+                    const struct draw_vs_clip *clip)
+{
+   struct vs_sse *sse = get_sse(exec_vertex_shader(shader), draw->rasterizer->clamp_vertex_color, clip);
+   if (!sse)
+      return false;
+   const int basevertex = draw->pt.user.eltSize ? draw->pt.user.eltBias : draw->start_index;
+   const struct vs_sse_ids ids = {
+      .instance = draw->instance_id,
+      .base_vertex = basevertex,
+      .start = basevertex,
+      .elts = fetch_elts,
+      .sampler = draw->vs.tgsi.sampler,
+      .more = shader->more,
+   };
+   const struct vs_sse_clip c = {
+      .scale = draw->viewports[0].scale,
+      .translate = draw->viewports[0].translate,
+      .outside = clip->outside,
+      .cookie = clip->cookie,
+   };
+   return vs_sse_run(sse, input, output, constants, count, input_stride, output_stride, &ids, &c);
+}
+
+
 static void
 vs_exec_delete(UNUSED struct draw_context *draw, struct draw_vertex_shader *dvs)
 {
+   struct tgsi_exec_machine *machine = exec_vertex_shader(dvs)->machine;
+
+   /* The next shader may get its tokens at the same address */
+   if (machine->Tokens == dvs->state.tokens)
+      machine->Tokens = NULL;
+   for (unsigned i = 0; i < 2; i++)
+      for (unsigned j = 0; j < 5; j++)
+         vs_sse_destroy(exec_vertex_shader(dvs)->sse[i][j]);
    FREE((void*) dvs->state.tokens);
    FREE(dvs);
 }
@@ -247,6 +325,8 @@ draw_create_vs_exec(struct draw_context *draw,
    vs->base.delete = vs_exec_delete;
    vs->base.create_variant = draw_vs_create_variant_generic;
    vs->machine = draw->vs.tgsi.machine;
+   vs->base.run_clipped = vs_exec_run_clipped;
+   vs->sse_failed = !debug_get_bool_option("DRAW_USE_SSE", true);
 
    return &vs->base;
 }

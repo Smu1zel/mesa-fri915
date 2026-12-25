@@ -1,0 +1,2 @@
+option('llvm-dir', type : 'string', value : '',
+       description : 'Folder with include/ and lib/ of a static MinGW x86 LLVM build')
