@@ -2388,8 +2388,8 @@ CSMT_ITEM_NO_WAIT(nine_context_clear_fb,
         cbuf = NineSurface9_GetSurface(rt, sRGB);
         for (r = 0; r < Count; ++r) {
             /* Don't trust users to pass these in the right order. */
-            unsigned x1 = MIN2(pRects[r].x1, pRects[r].x2);
-            unsigned y1 = MIN2(pRects[r].y1, pRects[r].y2);
+            unsigned x1 = MAX2(MIN2(pRects[r].x1, pRects[r].x2), 0);
+            unsigned y1 = MAX2(MIN2(pRects[r].y1, pRects[r].y2), 0);
             unsigned x2 = MAX2(pRects[r].x1, pRects[r].x2);
             unsigned y2 = MAX2(pRects[r].y1, pRects[r].y2);
 #ifndef NINE_LAX
@@ -2415,8 +2415,8 @@ CSMT_ITEM_NO_WAIT(nine_context_clear_fb,
     bufs &= PIPE_CLEAR_DEPTHSTENCIL;
 
     for (r = 0; r < Count; ++r) {
-        unsigned x1 = MIN2(pRects[r].x1, pRects[r].x2);
-        unsigned y1 = MIN2(pRects[r].y1, pRects[r].y2);
+        unsigned x1 = MAX2(MIN2(pRects[r].x1, pRects[r].x2), 0);
+        unsigned y1 = MAX2(MIN2(pRects[r].y1, pRects[r].y2), 0);
         unsigned x2 = MAX2(pRects[r].x1, pRects[r].x2);
         unsigned y2 = MAX2(pRects[r].y1, pRects[r].y2);
 #ifndef NINE_LAX
