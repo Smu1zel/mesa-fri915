@@ -134,6 +134,7 @@ vs_exec_run_linear(struct draw_vertex_shader *shader,
          .base_vertex = basevertex,
          .start = basevertex,
          .elts = fetch_elts,
+         .more = shader->more,
       };
       vs_sse_run(sse, input, output, constants, count, input_stride, output_stride, &ids, NULL);
       return;
@@ -261,6 +262,7 @@ vs_exec_run_clipped(struct draw_vertex_shader *shader,
       .base_vertex = basevertex,
       .start = basevertex,
       .elts = fetch_elts,
+      .more = shader->more,
    };
    const struct vs_sse_clip c = {
       .scale = draw->viewports[0].scale,

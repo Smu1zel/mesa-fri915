@@ -27,6 +27,7 @@ struct vs_sse_ids {
    int base_vertex;
    unsigned start;          /* First vertex if elts is NULL */
    const unsigned *elts;
+   bool more;               /* The constants are the same as in the last run. */
 };
 
 /* The output then belongs to a vertex_header. Vertices that may be outside go to a function. */
@@ -36,7 +37,9 @@ struct vs_sse_clip {
    void *cookie;
 };
 
-/* Input and output have room for a multiple of four vertices. False if there is no memory. */
+/* Input and output have room for a multiple of four vertices. With a clip test, they are not the same
+ * and all vectors lie at multiples of 16 bytes. False if there is no memory.
+ */
 bool
 vs_sse_run(struct vs_sse *vs, const void *input, void *output,
            const struct draw_buffer_info *constants, unsigned count,

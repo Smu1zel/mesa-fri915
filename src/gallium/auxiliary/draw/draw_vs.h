@@ -133,6 +133,9 @@ struct draw_vertex_shader {
    void (*prepare)(struct draw_vertex_shader *shader,
                    struct draw_context *draw);
 
+   /* The next run is for more vertices of the same draw, and calls the same function. */
+   bool more;
+
    /* Run the shader - this interface will get cleaned up in the
     * future:
     */
