@@ -299,7 +299,7 @@ static bool read_caps(struct adapter *a)
     * crashes fullscreen programs. */
    c->Caps |= DDCAPS_3D | DDCAPS_BLT | DDCAPS_BLTSTRETCH | DDCAPS_GDI |
               DDCAPS_BLTCOLORFILL;
-   /* Feature level 9_1 needs the gamma flag. The kernel driver ignores ramps. */
+   /* Feature level 9_1 needs the gamma flag. Windows gives ramps to the kernel driver. */
    c->Caps2 = D3DCAPS2_FULLSCREENGAMMA | D3DCAPS2_DYNAMICTEXTURES | D3DCAPS2_CANAUTOGENMIPMAP | D3DCAPS2_CANSHARERESOURCE;
    c->Caps3 = D3DCAPS3_COPY_TO_VIDMEM | D3DCAPS3_COPY_TO_SYSTEMMEM;
    c->DevCaps2 = D3DDEVCAPS2_STREAMOFFSET | D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES |
@@ -517,7 +517,12 @@ static HRESULT APIENTRY get_caps(HANDLE h, const D3DDDIARG_GETCAPS *arg)
          ms->QualityLevels = ms->MsType == D3DDDIMULTISAMPLE_NONE;
       }
       return S_OK;
-   default: /* No overlays, video, encryption or gamma */
+   case D3DDDICAPS_GETGAMMARAMPCAPS:
+      count = GAMMA_CAP_RGB256x3x16;
+      from = &count;
+      bytes = sizeof(count);
+      break;
+   default: /* No overlays, video or encryption */
       memset(arg->pData, 0, arg->DataSize);
       return S_OK;
    }
