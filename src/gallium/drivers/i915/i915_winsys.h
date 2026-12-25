@@ -218,6 +218,13 @@ struct i915_winsys {
     */
    bool (*buffer_is_busy)(struct i915_winsys *iws,
                           struct i915_winsys_buffer *buffer);
+
+   /**
+    * Optional: check if commands that were not sent yet use a buffer. Linear
+    * textures are then updated on the GPU instead of waiting for it.
+    */
+   bool (*batchbuffer_uses)(struct i915_winsys_batchbuffer *batch,
+                            struct i915_winsys_buffer *buffer);
    /*@}*/
 
    /**

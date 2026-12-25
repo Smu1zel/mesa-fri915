@@ -36,6 +36,7 @@ struct i915_screen;
 
 struct i915_context;
 struct i915_screen;
+struct i915_upload;
 
 struct i915_buffer {
    struct pipe_resource b;
@@ -48,6 +49,10 @@ struct i915_transfer {
    /* Base class. */
    struct pipe_transfer b;
    struct pipe_resource *staging_texture;
+
+   /* The new contents of the box if the GPU copies them into the texture. */
+   struct i915_upload *upload;
+   unsigned upload_offset;
 };
 
 #define I915_MAX_TEXTURE_2D_LEVELS 12 /* max 2048x2048 */
@@ -85,6 +90,9 @@ struct i915_texture {
 
    /* Tiled without a fence: neither the CPU nor the blitter finds its pixels. */
    bool unfenced;
+
+   /* Made elsewhere. Others may look at it at any time. */
+   bool shared;
 };
 
 unsigned i915_texture_offset(const struct i915_texture *tex, unsigned level,
@@ -151,6 +159,8 @@ void *i915_texture_transfer_map(struct pipe_context *pipe,
 
 void i915_texture_transfer_unmap(struct pipe_context *pipe,
                                  struct pipe_transfer *transfer);
+
+void i915_upload_release(struct i915_context *i915, struct i915_upload *upload);
 
 void i915_texture_subdata(struct pipe_context *pipe,
                           struct pipe_resource *resource, unsigned level,

@@ -114,7 +114,8 @@ struct nine_ff_ps_key
             uint32_t specular : 1;
             uint32_t alpha_test_emulation : 3;
             uint32_t flatshade : 1;
-            uint32_t pad1 : 7; /* 9 32-bit words with this */
+            uint32_t fog_srgb : 1;
+            uint32_t pad1 : 6; /* 9 32-bit words with this */
             uint8_t colorarg_b4[3];
             uint8_t colorarg_b5[3];
             uint8_t alphaarg_b4[3]; /* 11 32-bit words plus a byte */
@@ -1584,12 +1585,12 @@ nine_ff_build_ps(struct NineDevice9 *device, struct nine_ff_ps_key *key)
             ureg_ADD(ureg, rFog, _XXXX(_CONST(22)), ureg_negate(_X(rFog)));
             ureg_MUL(ureg, ureg_saturate(rFog), _X(rFog), _YYYY(_CONST(22)));
         }
-        ureg_LRP(ureg, ureg_writemask(oCol, TGSI_WRITEMASK_XYZ), _X(rFog), ps.rCurSrc, _CONST(21));
+        nine_ureg_fog(ureg, oCol, _X(rFog), ps.rCurSrc, _CONST(21), key->fog_srgb);
         ureg_MOV(ureg, ureg_writemask(oCol, TGSI_WRITEMASK_W), ps.rCurSrc);
     } else
     if (key->fog) {
         struct ureg_src vFog = ureg_DECL_fs_input(ureg, TGSI_SEMANTIC_FOG, 0, TGSI_INTERPOLATE_PERSPECTIVE);
-        ureg_LRP(ureg, ureg_writemask(oCol, TGSI_WRITEMASK_XYZ), _XXXX(vFog), ps.rCurSrc, _CONST(21));
+        nine_ureg_fog(ureg, oCol, _XXXX(vFog), ps.rCurSrc, _CONST(21), key->fog_srgb);
         ureg_MOV(ureg, ureg_writemask(oCol, TGSI_WRITEMASK_W), ps.rCurSrc);
     } else {
         ureg_MOV(ureg, oCol, ps.rCurSrc);
@@ -1866,6 +1867,7 @@ nine_ff_get_ps(struct NineDevice9 *device)
     if (context->rs[D3DRS_FOGENABLE])
         key.fog_mode = context->rs[D3DRS_FOGTABLEMODE];
     key.fog = !!context->rs[D3DRS_FOGENABLE];
+    key.fog_srgb = key.fog && nine_context_srgb_write(context);
     if (key.fog_mode && key.fog)
         key.fog_source = !context->zfog;
     key.alpha_test_emulation = context->rs[NINED3DRS_EMULATED_ALPHATEST] & 0x7;
@@ -2042,7 +2044,7 @@ nine_ff_load_ps_params(struct NineDevice9 *device)
     }
 
     d3dcolor_to_rgba(&dst[20].x, context->rs[D3DRS_TEXTUREFACTOR]);
-    d3dcolor_to_rgba(&dst[21].x, context->rs[D3DRS_FOGCOLOR]);
+    nine_context_fog_color(context, (float *)&dst[21]);
     dst[22].x = asfloat(context->rs[D3DRS_FOGEND]);
     dst[22].y = 1.0f / (asfloat(context->rs[D3DRS_FOGEND]) - asfloat(context->rs[D3DRS_FOGSTART]));
     dst[22].z = asfloat(context->rs[D3DRS_FOGDENSITY]);

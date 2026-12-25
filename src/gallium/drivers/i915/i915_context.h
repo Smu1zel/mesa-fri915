@@ -312,6 +312,9 @@ struct i915_context {
    struct slab_mempool transfer_pool;
    struct slab_mempool texture_transfer_pool;
 
+   /** Memory for texture updates, filled from start to end */
+   struct i915_upload *upload;
+
    /* state for tracking flushes */
    int last_fired_vertices;
    int fired_vertices;

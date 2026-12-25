@@ -3775,6 +3775,34 @@ shader_add_vs_viewport_transform(struct shader_translator *tx)
     ureg_MOV(ureg, ureg_writemask(tx->regs.oPos_out, TGSI_WRITEMASK_XYZ), ureg_src(tx->regs.oPos));
 }
 
+void
+nine_ureg_fog(struct ureg_program *ureg, struct ureg_dst dst, struct ureg_src factor,
+              struct ureg_src color, struct ureg_src fog, bool srgb)
+{
+    struct ureg_dst tmp;
+
+    dst = ureg_writemask(dst, TGSI_WRITEMASK_XYZ);
+    if (!srgb) {
+        ureg_LRP(ureg, dst, factor, color, fog);
+        return;
+    }
+
+    /* A square root is close enough to the sRGB curve, and squaring undoes it exactly.
+     * The fog constant is already the root. */
+    tmp = ureg_writemask(ureg_DECL_temporary(ureg), TGSI_WRITEMASK_XYZ);
+    if (ureg_get_instruction_number(ureg) > 44) {
+        /* Not enough room in small GPUs: at least the fog color is right. */
+        ureg_MUL(ureg, tmp, fog, fog);
+        ureg_LRP(ureg, dst, factor, color, ureg_src(tmp));
+        return;
+    }
+    for (unsigned i = 0; i < 3; ++i)
+        ureg_RSQ(ureg, ureg_writemask(tmp, TGSI_WRITEMASK_X << i), ureg_scalar(color, i));
+    ureg_MUL(ureg, ureg_saturate(tmp), color, ureg_src(tmp));
+    ureg_LRP(ureg, tmp, factor, ureg_src(tmp), fog);
+    ureg_MUL(ureg, dst, ureg_src(tmp), ureg_src(tmp));
+}
+
 static void
 shader_add_ps_fog_stage(struct shader_translator *tx, struct ureg_dst dst_col, struct ureg_src src_col)
 {
@@ -3823,8 +3851,7 @@ shader_add_ps_fog_stage(struct shader_translator *tx, struct ureg_dst dst_col, s
         ureg_MOV(ureg, fog_factor, fog_vs);
     }
 
-    ureg_LRP(ureg, ureg_writemask(dst_col, TGSI_WRITEMASK_XYZ),
-             tx_src_scalar(fog_factor), src_col, fog_color);
+    nine_ureg_fog(ureg, dst_col, tx_src_scalar(fog_factor), src_col, fog_color, tx->info->fog_srgb);
     ureg_MOV(ureg, ureg_writemask(dst_col, TGSI_WRITEMASK_W), src_col);
 }
 

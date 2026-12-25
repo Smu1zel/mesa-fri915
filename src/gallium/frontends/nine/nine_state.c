@@ -22,6 +22,7 @@
 #include "pipe/p_context.h"
 #include "pipe/p_state.h"
 #include "cso_cache/cso_context.h"
+#include "util/format_srgb.h"
 #include "util/u_atomic.h"
 #include "util/u_upload_mgr.h"
 #include "util/u_math.h"
@@ -556,6 +557,23 @@ prepare_vs_constants_userbuf(struct NineDevice9 *device)
     context->commit |= NINE_STATE_COMMIT_CONST_VS;
 }
 
+bool
+nine_context_srgb_write(const struct nine_context *context)
+{
+    return context->rs[D3DRS_SRGBWRITEENABLE] && context->rt[0] &&
+           util_format_is_srgb(context->rt[0]->surface[1]->format);
+}
+
+void
+nine_context_fog_color(const struct nine_context *context, float dst[4])
+{
+    d3dcolor_to_rgba(dst, context->rs[D3DRS_FOGCOLOR]);
+    if (nine_context_srgb_write(context)) {
+        for (unsigned i = 0; i < 3; ++i)
+            dst[i] = sqrtf(util_format_srgb_to_linear_float(dst[i]));
+    }
+}
+
 static void
 prepare_ps_constants_userbuf(struct NineDevice9 *device)
 {
@@ -587,7 +605,7 @@ prepare_ps_constants_userbuf(struct NineDevice9 *device)
         context->rs[D3DRS_FOGENABLE]) {
         float *dst = &context->ps_const_f[4 * (NINE_MAX_CONST_PS_SPE_OFFSET + 12)];
 
-        d3dcolor_to_rgba(dst, context->rs[D3DRS_FOGCOLOR]);
+        nine_context_fog_color(context, dst);
         if (context->rs[D3DRS_FOGTABLEMODE] == D3DFOG_LINEAR) {
             dst[4] = asfloat(context->rs[D3DRS_FOGEND]);
             dst[5] = 1.0f / (asfloat(context->rs[D3DRS_FOGEND]) - asfloat(context->rs[D3DRS_FOGSTART]));
@@ -1910,8 +1928,11 @@ CSMT_ITEM_NO_WAIT(nine_context_set_render_target,
     }
 
     if (context->rt[i] != rt) {
+       const bool srgb_write = nine_context_srgb_write(context);
        nine_bind(&context->rt[i], rt);
        context->changed.group |= NINE_STATE_FB;
+       if (srgb_write != nine_context_srgb_write(context))
+           context->changed.group |= nine_render_state_group[D3DRS_SRGBWRITEENABLE];
     }
 }
 
@@ -3634,7 +3655,7 @@ const uint32_t nine_render_state_group[NINED3DRS_LAST + 1] =
     [D3DRS_COLORWRITEENABLE2] = NINE_STATE_BLEND,
     [D3DRS_COLORWRITEENABLE3] = NINE_STATE_BLEND,
     [D3DRS_BLENDFACTOR] = NINE_STATE_BLEND_COLOR,
-    [D3DRS_SRGBWRITEENABLE] = NINE_STATE_FB,
+    [D3DRS_SRGBWRITEENABLE] = NINE_STATE_FB | NINE_STATE_PS_PARAMS_MISC | NINE_STATE_PS_CONST | NINE_STATE_FF_PS_CONSTS, /* the last three for fog */
     [D3DRS_DEPTHBIAS] = NINE_STATE_RASTERIZER,
     [D3DRS_WRAP8] = NINE_STATE_UNHANDLED, /* cylwrap has to be done via GP */
     [D3DRS_WRAP9] = NINE_STATE_UNHANDLED,

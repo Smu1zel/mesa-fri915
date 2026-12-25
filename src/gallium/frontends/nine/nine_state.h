@@ -343,6 +343,14 @@ struct nine_clipplane {
  */
 extern const uint32_t nine_render_state_group[NINED3DRS_COUNT];
 
+/* Whether render target 0 converts to sRGB on writes */
+bool
+nine_context_srgb_write(const struct nine_context *context);
+
+/* The fog color for shaders. It is what nine_ureg_fog expects. */
+void
+nine_context_fog_color(const struct nine_context *context, float dst[4]);
+
 /* for D3DSBT_PIXEL/VERTEX:
  */
 extern const uint32_t nine_render_states_pixel[(NINED3DRS_COUNT + 31) / 32];

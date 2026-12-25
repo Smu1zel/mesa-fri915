@@ -521,6 +521,13 @@ NineDevice9_ctor( struct NineDevice9 *This,
         if (!This->dummy_texture)
             return D3DERR_DRIVERINTERNALERROR;
 
+        /* i915 ignores the swizzles below, so the texel itself has to be opaque black. */
+        {
+            static const uint32_t texel = 0xff000000;
+            const struct pipe_box box = { .width = 1, .height = 1, .depth = 1 };
+            This->context.pipe->texture_subdata(This->context.pipe, This->dummy_texture, 0,
+                                                PIPE_MAP_WRITE, &box, &texel, sizeof(texel), 0);
+        }
         templ.format = PIPE_FORMAT_B8G8R8A8_UNORM;
         templ.u.tex.first_layer = 0;
         templ.u.tex.last_layer = 0;

@@ -98,6 +98,7 @@ NinePixelShader9_UpdateKey( struct NinePixelShader9 *ps,
         key |= 1 << 20;
         key |= ((uint64_t)context->rs[D3DRS_FOGTABLEMODE]) << 21; /* 2 bits */
         key |= ((uint64_t)context->zfog) << 23;
+        key |= ((uint64_t)nine_context_srgb_write(context)) << 53;
     }
 
     if ((ps->const_int_slots > 0 || ps->const_bool_slots > 0) && context->inline_constants)

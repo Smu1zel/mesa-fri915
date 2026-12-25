@@ -9,14 +9,15 @@
 #include "shaders.h"
 #include "transport.h"
 
-// Vertex buffers are replaced after every flush, so idle ones are kept.
-enum { CACHE = 32 };
+// Buffers for vertices and texture updates are replaced all the time, so idle ones are kept.
+enum { CACHE = 32, CACHE_BYTES = 48 << 20 };
 
 struct wddm {
    struct i915_winsys base;
    struct i915_transport io;
    CRITICAL_SECTION guard; // Cache only
    struct i915_winsys_buffer *cache[CACHE];
+   unsigned cached; // Bytes
    volatile LONG errors, submitted, completed;
 };
 
@@ -69,6 +70,7 @@ create(struct i915_winsys *ws, unsigned size, enum i915_winsys_buffer_type type)
          if (!w->io.idle(w->io.device, old->handle)) break;
          memmove(&w->cache[i], &w->cache[i + 1], (CACHE - 1 - i) * sizeof(old));
          w->cache[CACHE - 1] = NULL;
+         w->cached -= old->size;
          bo = old;
          bo->refs = 1;
          break;
@@ -111,20 +113,23 @@ static void release(struct i915_winsys *ws, struct i915_winsys_buffer *bo)
 {
    struct wddm *w = wddm(ws);
    if (!bo || InterlockedDecrement(&bo->refs)) return;
-   if (bo->vertex) {
-      EnterCriticalSection(&w->guard);
-      struct i915_winsys_buffer *oldest = w->cache[CACHE - 1] ? w->cache[0] : NULL;
-      if (oldest) {
-         memmove(w->cache, w->cache + 1, (CACHE - 1) * sizeof(bo));
-         w->cache[CACHE - 1] = NULL;
-      }
-      unsigned i = 0;
-      while (w->cache[i]) i++;
-      w->cache[i] = bo;
-      LeaveCriticalSection(&w->guard);
-      bo = oldest;
+   if (!bo->vertex || bo->size > CACHE_BYTES / 2) {
+      destroy_buffer(w, bo);
+      return;
    }
-   if (bo) destroy_buffer(w, bo);
+   EnterCriticalSection(&w->guard);
+   while (w->cache[CACHE - 1] || (w->cache[0] && w->cached + bo->size > CACHE_BYTES)) {
+      struct i915_winsys_buffer *oldest = w->cache[0];
+      memmove(w->cache, w->cache + 1, (CACHE - 1) * sizeof(bo));
+      w->cache[CACHE - 1] = NULL;
+      w->cached -= oldest->size;
+      destroy_buffer(w, oldest);
+   }
+   unsigned i = 0;
+   while (w->cache[i]) i++;
+   w->cache[i] = bo;
+   w->cached += bo->size;
+   LeaveCriticalSection(&w->guard);
 }
 
 static void *map(struct i915_winsys *ws, struct i915_winsys_buffer *bo, bool write)
@@ -208,6 +213,9 @@ static int reloc(struct i915_winsys_batchbuffer *bb, struct i915_winsys_buffer *
    bb->ptr += 4;
    return 0;
 }
+
+static bool uses(struct i915_winsys_batchbuffer *bb, struct i915_winsys_buffer *bo)
+{ return find((struct batch *)bb, bo) >= 0; }
 
 static void start(struct i915_winsys_batchbuffer *bb)
 {
@@ -350,6 +358,7 @@ struct i915_winsys *i915_wddm_create(const struct i915_transport *io)
       .buffer_is_busy = busy, .buffer_from_handle = import_bo, .buffer_get_handle = export_bo,
       .batchbuffer_create = new_batch, .batchbuffer_destroy = destroy_batch,
       .batchbuffer_reloc = reloc, .validate_buffers = validate, .batchbuffer_flush = flush,
+      .batchbuffer_uses = uses,
       .emit_start = start, .emit_restart = restart, .fence_reference = reference,
       .shader_load = i915_wddm_load_shader, .shader_store = i915_wddm_store_shader,
       .fence_finish = done, .fence_signalled = done,

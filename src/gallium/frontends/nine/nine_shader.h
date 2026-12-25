@@ -53,6 +53,7 @@ struct nine_shader_info
 
     uint8_t fog_enable;
     uint8_t fog_mode;
+    bool fog_srgb; /* in, see nine_ureg_fog */
     uint8_t zfog;
     uint8_t force_color_in_centroid;
     uint8_t color_flatshade;
@@ -98,6 +99,13 @@ struct nine_vs_output_info
     int mask;
     int output_index;
 };
+
+/* Mixes color and fog into the xyz of dst: factor 1 is the pure color.
+ * srgb: the render target converts to sRGB. The fog units of Direct3D 9 hardware
+ * came after that conversion, and games of the time count on it. */
+void
+nine_ureg_fog(struct ureg_program *ureg, struct ureg_dst dst, struct ureg_src factor,
+              struct ureg_src color, struct ureg_src fog, bool srgb);
 
 void *
 nine_create_shader_with_so_and_destroy(struct ureg_program *p,

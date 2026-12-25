@@ -122,7 +122,7 @@ struct resource {
    struct pipe_transfer *persistent;
    struct lock {
       struct pipe_transfer *transfer;
-      uint8_t *copy; /* Slices of volumes are not adjacent in i915 memory */
+      uint8_t *copy; /* Instead of the texture itself, see needs_copy */
       struct pipe_box box;
       unsigned pitch, slice;
       bool write;
@@ -617,7 +617,7 @@ static void free_resource(struct device *d, struct resource *r)
    if (r->locks) {
       for (unsigned i = 0; i < r->nr_info; i++) {
          if (r->locks[i].transfer) d->pipe->texture_unmap(d->pipe, r->locks[i].transfer);
-         free(r->locks[i].copy);
+         align_free(r->locks[i].copy);
       }
       free(r->locks);
    }
@@ -950,6 +950,15 @@ static unsigned offset_of(enum pipe_format f, int x, int y, int z, unsigned pitc
           util_format_get_nblocksx(f, x) * util_format_get_blocksize(f);
 }
 
+/* Slices of volumes are not adjacent in i915 memory. For compressed surfaces the runtime
+ * works out the pitch itself and ignores ours, so their rows have to be packed. */
+static bool needs_copy(const struct resource *r, unsigned sub, struct pipe_resource *res)
+{
+   return r->kind == VOLUME ||
+          (util_format_is_compressed(r->pf) &&
+           i915_texture(res)->stride != util_format_get_stride(r->pf, r->info[sub].Width));
+}
+
 static HRESULT APIENTRY lock_resource(HANDLE h, D3DDDIARG_LOCK *arg)
 {
    struct device *d = h;
@@ -976,17 +985,21 @@ static HRESULT APIENTRY lock_resource(HANDLE h, D3DDDIARG_LOCK *arg)
    unsigned level, layer;
    struct pipe_resource *res = storage(r, sub, &level, &layer);
    if (!res || l->transfer || l->copy) return E_INVALIDARG;
-   if (arg->Flags.DoNotWait && d->rt) {
+   /* New contents never wait. */
+   if (arg->Flags.DoNotWait && !arg->Flags.Discard && d->rt) {
       struct i915_winsys *ws = i915_screen(d->screen)->iws;
       flush(d);
       if (ws->buffer_is_busy(ws, i915_texture(res)->buffer)) return D3DERR_WASSTILLDRAWING;
    }
    l->write = !arg->Flags.ReadOnly;
+   box.z += layer;
    l->box = box;
-   if (r->kind == VOLUME) {
-      l->pitch = util_format_get_stride(r->pf, box.width);
-      l->slice = l->pitch * util_format_get_nblocksy(r->pf, box.height);
-      l->copy = malloc(l->slice * box.depth);
+   if (needs_copy(r, sub, res)) {
+      const D3DDDI_SURFACEINFO *s = &r->info[sub];
+      const bool packed = util_format_is_compressed(r->pf);
+      l->pitch = util_format_get_stride(r->pf, packed ? s->Width : box.width);
+      l->slice = l->pitch * util_format_get_nblocksy(r->pf, packed ? s->Height : box.height);
+      l->copy = align_malloc(l->slice * box.depth, 64);
       if (!l->copy) return E_OUTOFMEMORY;
       for (int z = 0; z < box.depth && !arg->Flags.Discard; z++) {
          struct pipe_box one_slice = box;
@@ -995,7 +1008,7 @@ static HRESULT APIENTRY lock_resource(HANDLE h, D3DDDIARG_LOCK *arg)
          one_slice.depth = 1;
          const void *from = d->pipe->texture_map(d->pipe, res, level, PIPE_MAP_READ, &one_slice, &t);
          if (!from) {
-            free(l->copy);
+            align_free(l->copy);
             l->copy = NULL;
             return D3DERR_DRIVERINTERNALERROR;
          }
@@ -1008,11 +1021,11 @@ static HRESULT APIENTRY lock_resource(HANDLE h, D3DDDIARG_LOCK *arg)
       arg->SlicePitch = l->slice;
       return S_OK;
    }
-   box.z = layer;
    arg->pSurfData = d->pipe->texture_map(
       d->pipe, res, level,
       (arg->Flags.WriteOnly || arg->Flags.Discard ? 0 : PIPE_MAP_READ) |
-      (l->write ? PIPE_MAP_WRITE : 0) | (arg->Flags.NoOverwrite ? PIPE_MAP_UNSYNCHRONIZED : 0),
+      (l->write ? PIPE_MAP_WRITE : 0) | (arg->Flags.NoOverwrite ? PIPE_MAP_UNSYNCHRONIZED : 0) |
+      (arg->Flags.Discard ? PIPE_MAP_DISCARD_RANGE : 0),
       &box, &l->transfer);
    if (!arg->pSurfData) {
       l->transfer = NULL;
@@ -1038,7 +1051,7 @@ static HRESULT APIENTRY unlock_resource(HANDLE h, const D3DDDIARG_UNLOCK *arg)
       if (l->write)
          d->pipe->texture_subdata(d->pipe, res, level, PIPE_MAP_WRITE, &l->box, l->copy,
                                   l->pitch, l->slice);
-      free(l->copy);
+      align_free(l->copy);
       l->copy = NULL;
    }
    return S_OK;
@@ -1150,7 +1163,7 @@ static HRESULT slow_blt(struct device *d, const D3DDDIARG_BLT *arg)
          from = NULL;
    }
    uint8_t *to = from ? map_rect(d, dst, arg->DstSubResourceIndex, t,
-                                 PIPE_MAP_WRITE | (arg->Flags.SrcColorKey ? PIPE_MAP_READ : 0), &to_pitch, &to_map) : NULL;
+                                 PIPE_MAP_WRITE | (arg->Flags.SrcColorKey ? PIPE_MAP_READ : PIPE_MAP_DISCARD_RANGE), &to_pitch, &to_map) : NULL;
    if (to) {
       /* X8R8G8B8 keys leave the unused bits open. */
       const uint32_t mask = scpp < 4 ? (1u << 8 * scpp) - 1 : 0xffffff;

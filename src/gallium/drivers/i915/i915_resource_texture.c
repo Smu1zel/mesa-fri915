@@ -39,8 +39,11 @@
 #include "util/u_memory.h"
 #include "util/u_rect.h"
 
+#include "i915_batch.h"
+#include "i915_blit.h"
 #include "i915_context.h"
 #include "i915_debug.h"
+#include "i915_reg.h"
 #include "i915_resource.h"
 #include "i915_screen.h"
 #include "i915_winsys.h"
@@ -809,6 +812,146 @@ i915_resource_get_handle(struct pipe_screen *screen,
    return iws->buffer_get_handle(iws, tex->buffer, whandle, tex->stride);
 }
 
+/* A linear buffer that stays mapped. Transfers get pieces of it one after another,
+ * and the GPU copies them into textures that it still uses.
+ */
+struct i915_upload {
+   struct i915_winsys_buffer *buffer;
+   uint8_t *map;
+   unsigned size, used;
+   unsigned users; /* Transfers, and the context while pieces are left */
+};
+
+#define UPLOAD_SIZE (512 * 1024)
+
+void
+i915_upload_release(struct i915_context *i915, struct i915_upload *upload)
+{
+   if (--upload->users)
+      return;
+   i915->iws->buffer_unmap(i915->iws, upload->buffer);
+   i915->iws->buffer_destroy(i915->iws, upload->buffer);
+   FREE(upload);
+}
+
+static struct i915_upload *
+upload_create(struct i915_context *i915, unsigned size)
+{
+   struct i915_winsys *iws = i915->iws;
+   struct i915_upload *upload = CALLOC_STRUCT(i915_upload);
+
+   if (!upload)
+      return NULL;
+   upload->size = size;
+   upload->users = 1;
+   /* The winsys keeps vertex buffers for later, which suits these as well. */
+   upload->buffer = iws->buffer_create(iws, size, I915_NEW_VERTEX);
+   if (upload->buffer)
+      upload->map = iws->buffer_map(iws, upload->buffer, true);
+   if (upload->map)
+      return upload;
+   if (upload->buffer)
+      iws->buffer_destroy(iws, upload->buffer);
+   FREE(upload);
+   return NULL;
+}
+
+/* The caller owns one use of the result. */
+static struct i915_upload *
+upload_alloc(struct i915_context *i915, unsigned size, unsigned *offset)
+{
+   struct i915_upload *upload = i915->upload;
+
+   *offset = 0;
+   if (size > UPLOAD_SIZE / 2)
+      return upload_create(i915, size);
+
+   if (upload && upload->size - upload->used < size) {
+      i915_upload_release(i915, upload);
+      i915->upload = upload = NULL;
+   }
+   if (!upload)
+      i915->upload = upload = upload_create(i915, UPLOAD_SIZE);
+   if (!upload)
+      return NULL;
+   *offset = upload->used;
+   upload->used += align(size, 64);
+   upload->users++;
+   return upload;
+}
+
+/* True if the box gets new contents and the GPU may still use the old ones. */
+static bool
+needs_upload(struct i915_context *i915, const struct i915_texture *tex,
+             unsigned usage)
+{
+   struct i915_winsys *iws = i915->iws;
+
+   if (!iws->batchbuffer_uses || tex->shared || tex->map_refused ||
+       tex->tiling != I915_TILE_NONE || tex->stride > 0x7ffc)
+      return false;
+   if (!(usage & PIPE_MAP_WRITE) || (usage & (PIPE_MAP_READ | PIPE_MAP_UNSYNCHRONIZED)) ||
+       !(usage & (PIPE_MAP_DISCARD_RANGE | PIPE_MAP_DISCARD_WHOLE_RESOURCE)))
+      return false;
+   return iws->batchbuffer_uses(i915->batch, tex->buffer) ||
+          iws->buffer_is_busy(iws, tex->buffer);
+}
+
+static void *
+map_upload(struct i915_context *i915, struct i915_transfer *transfer)
+{
+   const enum pipe_format format = transfer->b.resource->format;
+   const struct pipe_box *box = &transfer->b.box;
+   const unsigned stride = align(util_format_get_stride(format, box->width), 64);
+
+   if (stride > 0x7ffc)
+      return NULL;
+   transfer->upload = upload_alloc(
+      i915, stride * util_format_get_nblocksy(format, box->height),
+      &transfer->upload_offset);
+   if (!transfer->upload)
+      return NULL;
+   transfer->b.stride = stride;
+   return transfer->upload->map + transfer->upload_offset;
+}
+
+/* Copies in order with the drawing, so earlier draws keep the old contents. */
+static void
+unmap_upload(struct i915_context *i915, struct i915_transfer *transfer)
+{
+   struct i915_texture *tex = i915_texture(transfer->b.resource);
+   const enum pipe_format format = tex->b.format;
+   const struct pipe_box *box = &transfer->b.box;
+   unsigned offset = i915_texture_offset(tex, transfer->b.level, box->z);
+   unsigned cpp = util_format_get_blocksize(format);
+   unsigned x = box->x / util_format_get_blockwidth(format);
+   unsigned width = util_format_get_nblocksx(format, box->width);
+
+   if (cpp > 4) {
+      x *= cpp / 4;
+      width *= cpp / 4;
+      cpp = 4;
+   }
+   /* Buffer addresses are multiples of four. */
+   x += (offset & 3) / cpp;
+   offset &= ~3;
+
+   /* Drawing has to finish with the texture. After a flush or another copy
+    * there is none.
+    */
+   if (!(i915->flush_dirty & I915_FLUSH_CACHE)) {
+      if (BEGIN_BATCH(1))
+         OUT_BATCH(MI_FLUSH);
+      else
+         FLUSH_BATCH(NULL, I915_FLUSH_ASYNC);
+   }
+   i915_copy_blit(i915, cpp, transfer->b.stride, transfer->upload->buffer,
+                  transfer->upload_offset, tex->stride, tex->buffer, offset, 0,
+                  0, x, box->y / util_format_get_blockheight(format), width,
+                  util_format_get_nblocksy(format, box->height));
+   i915_upload_release(i915, transfer->upload);
+}
+
 /* Mapping goes through a linear copy when the buffer itself can't be mapped. */
 static void *
 map_copy(struct pipe_context *pipe, struct pipe_resource *resource,
@@ -847,7 +990,6 @@ i915_texture_transfer_map(struct pipe_context *pipe,
    struct i915_context *i915 = i915_context(pipe);
    struct i915_texture *tex = i915_texture(resource);
    struct i915_transfer *transfer = slab_alloc_st(&i915->texture_transfer_pool);
-   bool use_staging_texture = false;
    struct i915_winsys *iws = i915_screen(pipe->screen)->iws;
    enum pipe_format format = resource->format;
    unsigned offset;
@@ -862,29 +1004,9 @@ i915_texture_transfer_map(struct pipe_context *pipe,
    transfer->b.box = *box;
    transfer->b.stride = tex->stride;
    transfer->staging_texture = NULL;
+   transfer->upload = NULL;
    /* XXX: handle depth textures everyhwere*/
    transfer->b.layer_stride = 0;
-
-   /* if we use staging transfers, only support textures we can render to,
-    * because we need that for u_blitter */
-   if (i915->blitter &&
-       util_blitter_is_copy_supported(i915->blitter, resource, resource) &&
-       (usage & PIPE_MAP_WRITE) &&
-       !(usage &
-         (PIPE_MAP_READ | PIPE_MAP_DONTBLOCK | PIPE_MAP_UNSYNCHRONIZED)))
-      use_staging_texture = true;
-
-   use_staging_texture = false;
-
-   if (use_staging_texture) {
-      /*
-       * Allocate the untiled staging texture.
-       * If the alloc fails, transfer->staging_texture is NULL and we fallback
-       * to a map()
-       */
-      transfer->staging_texture =
-         i915_texture_create(pipe->screen, resource, true);
-   }
 
    if (resource->target != PIPE_TEXTURE_3D &&
        resource->target != PIPE_TEXTURE_CUBE) {
@@ -892,13 +1014,18 @@ i915_texture_transfer_map(struct pipe_context *pipe,
       assert(box->depth == 1);
    }
 
-   if (transfer->staging_texture) {
-      tex = i915_texture(transfer->staging_texture);
-   } else {
-      /* TODO this is a sledgehammer */
-      tex = i915_texture(resource);
-      pipe->flush(pipe, NULL, 0);
+   if (needs_upload(i915, tex, usage)) {
+      map = map_upload(i915, transfer);
+      if (map) {
+         *ptransfer = &transfer->b;
+         return map;
+      }
    }
+
+   /* Mapping waits for the commands that use the texture, so send them. */
+   if (!iws->batchbuffer_uses || tex->shared || tex->unfenced ||
+       iws->batchbuffer_uses(i915->batch, tex->buffer))
+      pipe->flush(pipe, NULL, 0);
 
    offset = i915_texture_offset(tex, transfer->b.level, box->z);
 
@@ -932,6 +1059,12 @@ i915_texture_transfer_unmap(struct pipe_context *pipe,
    struct i915_transfer *itransfer = (struct i915_transfer *)transfer;
    struct i915_texture *tex = i915_texture(itransfer->b.resource);
    struct i915_winsys *iws = i915_screen(tex->b.screen)->iws;
+
+   if (itransfer->upload) {
+      unmap_upload(i915, itransfer);
+      slab_free_st(&i915->texture_transfer_pool, itransfer);
+      return;
+   }
 
    if (itransfer->staging_texture)
       tex = i915_texture(itransfer->staging_texture);
@@ -1070,6 +1203,7 @@ i915_texture_from_handle(struct pipe_screen *screen,
    i915_texture_set_image_offset(tex, 0, 0, 0, 0);
 
    tex->buffer = buffer;
+   tex->shared = true;
 
    I915_DBG(DBG_TEXTURE, "%s: %p stride %u, blocks (%u, %u) tiling %s\n",
             __func__, tex, tex->stride,

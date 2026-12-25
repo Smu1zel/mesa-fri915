@@ -152,6 +152,9 @@ i915_destroy(struct pipe_context *pipe)
    if (i915->base.stream_uploader)
       u_upload_destroy(i915->base.stream_uploader);
 
+   if (i915->upload)
+      i915_upload_release(i915, i915->upload);
+
    if (i915->batch)
       i915->iws->batchbuffer_destroy(i915->batch);
 
