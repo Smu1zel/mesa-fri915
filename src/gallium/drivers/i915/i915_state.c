@@ -639,6 +639,128 @@ i915_check_control_flow(nir_shader *s)
    return NULL;
 }
 
+/* Translate a shader. original stays as it is. */
+static void
+i915_compile_nir(struct i915_context *i915, struct i915_fragment_shader *ifs,
+                 const nir_shader *original)
+{
+   struct pipe_screen *screen = i915->base.screen;
+
+   ifs->state.type = PIPE_SHADER_IR_TGSI;
+   for (unsigned i = 0; i < max_fs_attempts; i++) {
+      if (i) {
+         ralloc_free(ifs->error);
+         ifs->error = NULL;
+         FREE(ifs->program);
+         ifs->program = NULL;
+         FREE((struct tgsi_token *)ifs->state.tokens);
+      }
+      ifs->state.tokens =
+         i915_fs_to_tgsi(screen, nir_shader_clone(NULL, original), i);
+      tgsi_scan_shader(ifs->state.tokens, &ifs->info);
+      i915_translate_fragment_program(i915, ifs);
+      if (!ifs->error || ifs->info.num_instructions <= 1)
+         break;
+   }
+}
+
+static bool
+i915_fog_is_one(nir_builder *b, nir_intrinsic_instr *intr, void *unused)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_deref: {
+      nir_variable *var = nir_intrinsic_get_var(intr, 0);
+      if (!var || var->data.mode != nir_var_shader_in ||
+          var->data.location != VARYING_SLOT_FOGC)
+         return false;
+      break;
+   }
+   case nir_intrinsic_load_input:
+   case nir_intrinsic_load_interpolated_input:
+      if (nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_FOGC)
+         return false;
+      break;
+   default:
+      return false;
+   }
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_replicate(b, nir_imm_float(b, 1.0f),
+                                             intr->def.num_components));
+   return true;
+}
+
+static bool
+i915_is_alu(nir_scalar s, nir_op op)
+{
+   return nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == op;
+}
+
+/* The square of sat(x * rsq(x)) is sat(x). That is what remains of fog in sRGB
+ * space without the fog, see nine_ureg_fog().
+ */
+static bool
+i915_square_of_root(nir_builder *b, nir_alu_instr *alu, void *unused)
+{
+   nir_scalar result[NIR_MAX_VEC_COMPONENTS];
+   if (alu->op != nir_op_fmul)
+      return false;
+   for (unsigned c = 0; c < alu->def.num_components; c++) {
+      const nir_scalar s = nir_get_scalar(&alu->def, c);
+      const nir_scalar root = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      if (!nir_scalar_equal(root, nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1))) ||
+          !i915_is_alu(root, nir_op_fsat))
+         return false;
+      const nir_scalar product =
+         nir_scalar_chase_movs(nir_scalar_chase_alu_src(root, 0));
+      if (!i915_is_alu(product, nir_op_fmul))
+         return false;
+      const nir_scalar factor[2] = {
+         nir_scalar_chase_movs(nir_scalar_chase_alu_src(product, 0)),
+         nir_scalar_chase_movs(nir_scalar_chase_alu_src(product, 1))};
+      unsigned r = i915_is_alu(factor[1], nir_op_frsq);
+      if (!i915_is_alu(factor[r], nir_op_frsq) ||
+          !nir_scalar_equal(factor[1 - r],
+                            nir_scalar_chase_movs(nir_scalar_chase_alu_src(factor[r], 0))))
+         return false;
+      result[c] = factor[1 - r];
+   }
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def_replace(&alu->def, nir_fsat(b, nir_vec_scalars(b, result, alu->def.num_components)));
+   return true;
+}
+
+/* Returns whether the bound fragment shader has a plain version, see
+ * struct i915_fragment_shader.
+ */
+bool
+i915_compile_plain_fs(struct i915_context *i915)
+{
+   struct i915_fragment_shader *fs = i915->fs;
+   if (!fs->nir)
+      return fs->plain != NULL;
+
+   nir_shader *s = fs->nir;
+   fs->nir = NULL;
+   struct i915_fragment_shader *plain = CALLOC_STRUCT(i915_fragment_shader);
+   if (plain && nir_shader_intrinsics_pass(s, i915_fog_is_one,
+                                           nir_metadata_control_flow, NULL)) {
+      i915->base.screen->finalize_nir(i915->base.screen, s);
+      if (nir_shader_alu_pass(s, i915_square_of_root, nir_metadata_control_flow, NULL))
+         i915->base.screen->finalize_nir(i915->base.screen, s);
+
+      plain->internal = fs->internal;
+      plain->layout_fixed = true;
+      memcpy(plain->texcoords, fs->texcoords, sizeof(fs->texcoords));
+      i915_compile_nir(i915, plain, s);
+      if (!plain->error && plain->num_alu < fs->num_alu)
+         fs->plain = plain;
+   }
+   if (plain && !fs->plain)
+      i915_delete_fs_state(NULL, plain);
+   ralloc_free(s);
+   return fs->plain != NULL;
+}
+
 static void *
 i915_create_fs_state(struct pipe_context *pipe,
                      const struct pipe_shader_state *templ)
@@ -663,6 +785,8 @@ i915_create_fs_state(struct pipe_context *pipe,
             nir_log_shaderi(s);
          }
          if (templ->report_compile_error) {
+            if (!ifs->internal)
+               mesa_loge("i915: rejected pixel shader: %s", msg);
             ((struct pipe_shader_state *)templ)->error_message = strdup(msg);
             ralloc_free(s);
             i915_delete_fs_state(NULL, ifs);
@@ -670,38 +794,31 @@ i915_create_fs_state(struct pipe_context *pipe,
          }
       }
 
-      original = nir_shader_clone(NULL, s);
-      ifs->state.tokens = i915_fs_to_tgsi(pipe->screen, s, 0);
+      original = s;
+      i915_compile_nir(i915, ifs, original);
    } else {
       assert(templ->type == PIPE_SHADER_IR_TGSI);
       /* we need to keep a local copy of the tokens */
       ifs->state.tokens = tgsi_dup_tokens(templ->tokens);
       ifs->internal = i915->no_log_program_errors;
-   }
-
-   ifs->state.type = PIPE_SHADER_IR_TGSI;
-
-   tgsi_scan_shader(ifs->state.tokens, &ifs->info);
-
-   /* The shader's compiled to i915 instructions here */
-   i915_translate_fragment_program(i915, ifs);
-   for (unsigned i = 1; ifs->error && original &&
-                        ifs->info.num_instructions > 1 &&
-                        i < max_fs_attempts;
-        i++) {
-      ralloc_free(ifs->error);
-      ifs->error = NULL;
-      FREE(ifs->program);
-      ifs->program = NULL;
-      FREE((struct tgsi_token *)ifs->state.tokens);
-      ifs->state.tokens =
-         i915_fs_to_tgsi(pipe->screen, nir_shader_clone(NULL, original), i);
+      ifs->state.type = PIPE_SHADER_IR_TGSI;
       tgsi_scan_shader(ifs->state.tokens, &ifs->info);
+
+      /* The shader's compiled to i915 instructions here */
       i915_translate_fragment_program(i915, ifs);
    }
+
    if (ifs->error && original && ifs->info.num_instructions > 1 &&
        !ifs->internal)
-      mesa_loge("i915: drawing red, pixel shader does not fit: %s", ifs->error);
+      mesa_loge("i915: %s, pixel shader does not fit: %s",
+                templ->report_compile_error ? "rejected" : "drawing red", ifs->error);
+
+   for (unsigned i = 0; i < ifs->info.num_inputs && original && !ifs->error; i++) {
+      if (ifs->info.input_semantic_name[i] == TGSI_SEMANTIC_FOG && !ifs->nir) {
+         ifs->nir = original;
+         original = NULL;
+      }
+   }
    ralloc_free(original);
    if (ifs->error && templ->report_compile_error) {
       ((struct pipe_shader_state *)templ)->error_message = strdup(ifs->error);
@@ -738,6 +855,9 @@ i915_delete_fs_state(struct pipe_context *pipe, void *shader)
    struct i915_context *i915 = i915_context(pipe);
    struct i915_fragment_shader *ifs = (struct i915_fragment_shader *)shader;
 
+   if (ifs->plain)
+      i915_delete_fs_state(NULL, ifs->plain);
+   ralloc_free(ifs->nir);
    ralloc_free(ifs->error);
    FREE(ifs->program);
    ifs->program = NULL;

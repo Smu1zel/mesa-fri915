@@ -135,6 +135,10 @@ src_vector(struct i915_fp_compile *p,
    uint32_t src = 0, sem_name, sem_ind;
 
    switch (source->Register.File) {
+   case TGSI_FILE_NULL:
+      /* Only 0 and 1 */
+      src = UREG(REG_TYPE_R, 0);
+      break;
    case TGSI_FILE_TEMPORARY:
       if (source->Register.Index >= I915_MAX_TEMPORARY) {
          i915_program_error(p, "Exceeded max temporary reg");
@@ -840,6 +844,8 @@ i915_translate_token(struct i915_fp_compile *p,
              token->FullProperty.Property.PropertyName ==
                 TGSI_PROPERTY_FS_COLOR0_WRITES_ALL_CBUFS ||
              token->FullProperty.Property.PropertyName ==
+                TGSI_PROPERTY_LEGACY_MATH_RULES ||
+             token->FullProperty.Property.PropertyName ==
                 TGSI_PROPERTY_SEPARABLE_PROGRAM);
       break;
 
@@ -1005,8 +1011,11 @@ i915_init_compile(struct i915_fragment_shader *ifs)
 
    memset(&p->register_phases, 0, sizeof(p->register_phases));
 
-   for (i = 0; i < I915_TEX_UNITS; i++)
-      ifs->texcoords[i].semantic = -1;
+   /* The plain version of a shader takes the vertices of the full one. */
+   if (!ifs->layout_fixed) {
+      for (i = 0; i < I915_TEX_UNITS; i++)
+         ifs->texcoords[i].semantic = -1;
+   }
 
    p->first_instruction = true;
 
@@ -1077,6 +1086,7 @@ i915_fini_compile(struct i915_context *i915, struct i915_fp_compile *p)
        */
       assert(!ifs->program);
 
+      ifs->num_alu = p->nr_alu_insn;
       ifs->program_len = decl_size + program_size;
       ifs->program = (uint32_t *)MALLOC(ifs->program_len * sizeof(uint32_t));
       memcpy(ifs->program, p->declarations, decl_size * sizeof(uint32_t));

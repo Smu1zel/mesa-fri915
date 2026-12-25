@@ -3668,7 +3668,8 @@ tx_ctor(struct shader_translator *tx, struct pipe_screen *screen, struct nine_sh
     tx->wpos_is_sysval = GET_CAP(fs_position_is_sysval);
     tx->face_is_sysval_integer = GET_CAP(fs_face_is_integer_sysval);
     tx->no_vs_window_space = !GET_CAP(vs_window_space_position);
-    tx->mul_zero_wins = GET_CAP(legacy_math_rules);
+    /* The CPU may run the vertex shaders, with its own rules. */
+    tx->mul_zero_wins = IS_PS && GET_CAP(legacy_math_rules);
 
     if (info->emulate_features) {
         tx->shift_wpos = true;

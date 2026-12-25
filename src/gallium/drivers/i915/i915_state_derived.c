@@ -50,6 +50,7 @@ calculate_vertex_layout(struct i915_context *i915)
    int src;
 
    colors[0] = colors[1] = fog = needW = face = false;
+   i915->fog_output = -1;
    memset(&vinfo, 0, sizeof(vinfo));
 
    /* Determine which fragment program inputs are needed.  Setup HW vertex
@@ -117,7 +118,8 @@ calculate_vertex_layout(struct i915_context *i915)
 
    /* fog coord, not fog blend factor */
    if (fog) {
-      src = draw_find_shader_output(i915->draw, TGSI_SEMANTIC_FOG, 0);
+      src = i915->fog_output =
+         draw_find_shader_output(i915->draw, TGSI_SEMANTIC_FOG, 0);
       draw_emit_vertex_attr(&vinfo.draw, EMIT_1F, src);
       vinfo.hwfmt[0] |= S4_VFMT_FOG_PARAM;
    }

@@ -93,7 +93,19 @@ struct i915_texture {
 
    /* Made elsewhere. Others may look at it at any time. */
    bool shared;
+
+   /* Which parts of a depth buffer (PIPE_CLEAR_) still hold nothing but the last clear.
+    * Programs often clear one again without having drawn into it. */
+   unsigned clean;
+   uint32_t clean_depth;
+   uint8_t clean_stencil;
 };
+
+unsigned i915_clear_needed(const struct pipe_surface *surf, unsigned buffers,
+                           double depth, unsigned stencil);
+void i915_clear_done(struct pipe_surface *surf, unsigned buffers, double depth,
+                     unsigned stencil, unsigned x, unsigned y, unsigned width,
+                     unsigned height);
 
 unsigned i915_texture_offset(const struct i915_texture *tex, unsigned level,
                              unsigned layer);

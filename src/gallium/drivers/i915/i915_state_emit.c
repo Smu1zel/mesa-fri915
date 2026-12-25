@@ -311,7 +311,8 @@ emit_sampler(struct i915_context *i915)
 static void
 validate_constants(struct i915_context *i915, unsigned *batch_space)
 {
-   int nr = i915->fs->num_constants ? 2 + 4 * i915->fs->num_constants : 0;
+   const struct i915_fragment_shader *fs = i915_current_fs(i915);
+   int nr = fs->num_constants ? 2 + 4 * fs->num_constants : 0;
 
    *batch_space = nr;
 }
@@ -322,7 +323,8 @@ emit_constants(struct i915_context *i915)
    /* Collate the user-defined constants with the fragment shader's
     * immediates according to the constant_flags[] array.
     */
-   const uint32_t nr = i915->fs->num_constants;
+   const struct i915_fragment_shader *fs = i915_current_fs(i915);
+   const uint32_t nr = fs->num_constants;
 
    assert(nr <= I915_MAX_CONSTANT);
    if (nr) {
@@ -333,7 +335,7 @@ emit_constants(struct i915_context *i915)
 
       for (i = 0; i < nr; i++) {
          const uint32_t *c;
-         if (i915->fs->constant_flags[i] == I915_CONSTFLAG_USER &&
+         if (fs->constant_flags[i] == I915_CONSTFLAG_USER &&
              i915->constants[PIPE_SHADER_FRAGMENT]) {
             /* grab user-defined constant */
             c = (uint32_t *)(i915_buffer(i915->constants[PIPE_SHADER_FRAGMENT])
@@ -342,13 +344,13 @@ emit_constants(struct i915_context *i915)
             c += 4 * i;
          } else {
             /* emit program constant */
-            c = (uint32_t *)i915->fs->constants[i];
+            c = (uint32_t *)fs->constants[i];
          }
 #if 0 /* debug */
          {
             float *f = (float *) c;
             printf("Const %2d: %f %f %f %f %s\n", i, f[0], f[1], f[2], f[3],
-                   (i915->fs->constant_flags[i] == I915_CONSTFLAG_USER
+                   (fs->constant_flags[i] == I915_CONSTFLAG_USER
                     ? "user" : "immediate"));
          }
 #endif
@@ -363,15 +365,19 @@ emit_constants(struct i915_context *i915)
 static void
 validate_program(struct i915_context *i915, unsigned *batch_space)
 {
+   const struct i915_fragment_shader *fs = i915_current_fs(i915);
+
    /* we need more batch space if we want to emulate rgba framebuffers */
-   *batch_space = i915->fs->program_len + (i915->current.fixup_swizzle ? 3 : 0);
+   *batch_space = fs->program_len + (i915->current.fixup_swizzle ? 3 : 0);
 }
 
 static void
 emit_program(struct i915_context *i915)
 {
+   const struct i915_fragment_shader *fs = i915_current_fs(i915);
+
    /* we should always have, at least, a pass-through program */
-   assert(i915->fs->program_len > 0);
+   assert(fs->program_len > 0);
 
    /* If we're doing a fixup swizzle, that's 3 more dwords to add. */
    uint32_t additional_size = 0;
@@ -379,13 +385,13 @@ emit_program(struct i915_context *i915)
       additional_size = 3;
 
    /* output the program: 1 dword of header, then 3 dwords per decl/instruction */
-   assert(i915->fs->program_len % 3 == 1);
+   assert(fs->program_len % 3 == 1);
 
    /* first word has the size, adjust it for fixup swizzle */
-   OUT_BATCH(i915->fs->program[0] + additional_size);
+   OUT_BATCH(fs->program[0] + additional_size);
 
-   for (int i = 1; i < i915->fs->program_len; i++)
-      OUT_BATCH(i915->fs->program[i]);
+   for (int i = 1; i < fs->program_len; i++)
+      OUT_BATCH(fs->program[i]);
 
    /* we emit an additional mov with swizzle to fake RGBA framebuffers */
    if (i915->current.fixup_swizzle) {

@@ -93,6 +93,15 @@ mesa_log_init_once(void)
 
    mesa_log_file = stderr;
 
+#if DETECT_OS_WINDOWS
+   const char *log_file = os_get_option("MESA_LOG_FILE");
+   FILE *fp = log_file ? fopen(log_file, "a") : NULL;
+   if (fp) {
+      mesa_log_file = fp;
+      mesa_log_control |= MESA_LOG_CONTROL_FILE;
+   }
+#endif
+
 #if !DETECT_OS_WINDOWS
    if (__normal_user()) {
       const char *log_file = os_get_option("MESA_LOG_FILE");

@@ -165,6 +165,11 @@ draw_pt_emit_prepare(struct pt_emit *emit,
                      enum mesa_prim prim,
                      unsigned *max_vertices);
 
+/* See choose_variant in struct vbuf_render. */
+void
+draw_pt_choose_variant(struct draw_context *draw,
+                       const struct draw_vertex_info *vert_info);
+
 void
 draw_pt_emit(struct pt_emit *emit,
              const struct draw_vertex_info *vert_info,

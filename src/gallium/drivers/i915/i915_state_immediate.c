@@ -113,6 +113,12 @@ static void
 upload_S5(struct i915_context *i915)
 {
    unsigned LIS5 = 0;
+
+   /* A buffer can be cleared before everything is bound, see i915_update_derived().
+    * Binding the rest calls this again.
+    */
+   if (!i915->depth_stencil || !i915->rasterizer || !i915->blend)
+      return;
    bool stencil_ccw = i915_stencil_ccw(i915);
 
    /* I915_NEW_DEPTH_STENCIL

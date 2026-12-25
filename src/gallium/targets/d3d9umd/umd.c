@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 /* WDDM Direct3D 9 user-mode driver: the runtime's driver interface on top of
  * Gallium Nine. The runtime has checked the parameters already, tracks the
- * state itself, and lets only one thread at a time use a device. */
+ * state itself, and lets only one thread at a time use a device. With several
+ * processors that is a thread of its own, which receives the calls of the
+ * program with a delay. Only LockAsync, UnlockAsync and GetQueryData may come
+ * from the program's thread at the same time. */
 #include <stdlib.h>
 #include <string.h>
 
@@ -50,7 +53,7 @@ struct pipe_resource *
 softpipe_user_buffer_create(struct pipe_screen *screen, void *ptr,
                             unsigned bytes, unsigned bind_flags);
 
-enum { STREAMS = 16, TEXTURES = 16 };
+enum { STREAMS = 16, TEXTURES = 16, COPIES = 16 };
 
 /* Also from d3dhal.h */
 #define D3DPMISCCAPS_FOGINFVF 0x2000
@@ -119,6 +122,11 @@ struct resource {
    struct NineUnknown *shown; /* What the screen gets, see hide_buffer */
    bool looked; /* hide_buffer has seen it */
    uint8_t *data; /* Buffers */
+   /* A buffer whose contents the program throws away continues in other memory, while
+    * earlier drawing still reads the old one. "front" is what the program has seen last. */
+   uint8_t *copies[COPIES], *front;
+   volatile LONG taken[COPIES];
+   unsigned current;
    struct pipe_transfer *persistent;
    struct lock {
       struct pipe_transfer *transfer;
@@ -622,6 +630,8 @@ static void free_resource(struct device *d, struct resource *r)
       free(r->locks);
    }
    if (r->persistent) d->pipe->buffer_unmap(d->pipe, r->persistent);
+   if (r->copies[0]) i915_buffer(NineResource9(r->nine[0])->resource)->data = r->copies[0];
+   for (unsigned i = 1; i < COPIES; i++) align_free(r->copies[i]);
    for (unsigned i = 0; i < r->nr_nine; i++)
       if (r->nine[i]) NineUnknown_Release(r->nine[i]);
    if (r->shown) NineUnknown_Release(r->shown);
@@ -691,6 +701,11 @@ static HRESULT create_buffer(struct device *d, struct resource *r)
                                  PIPE_MAP_READ_WRITE | PIPE_MAP_UNSYNCHRONIZED |
                                  PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT,
                                  &box, &r->persistent);
+   r->front = r->data;
+   if (d->rt) {
+      r->copies[0] = r->data;
+      r->taken[0] = 1;
+   }
    return r->data ? S_OK : E_OUTOFMEMORY;
 }
 
@@ -967,6 +982,7 @@ static HRESULT APIENTRY lock_resource(HANDLE h, D3DDDIARG_LOCK *arg)
    struct pipe_box box;
    TRACE("Lock %p.%u kind %d flags %x", r, sub, r->kind, arg->Flags.Value);
    if (r->data) {
+      r->front = r->data;
       arg->pSurfData = r->data + (arg->Flags.RangeValid ? arg->Range.Offset : 0);
       return S_OK;
    }
@@ -1054,6 +1070,53 @@ static HRESULT APIENTRY unlock_resource(HANDLE h, const D3DDDIARG_UNLOCK *arg)
       align_free(l->copy);
       l->copy = NULL;
    }
+   return S_OK;
+}
+
+/* Comes from the program's thread while the other one may be drawing with the buffer.
+ * After an error the runtime waits for that and calls Lock instead. */
+static HRESULT APIENTRY lock_async(HANDLE h, D3DDDIARG_LOCKASYNC *arg)
+{
+   struct resource *r = arg->hResource;
+   TRACE("LockAsync %p.%u kind %d flags %x", r, arg->SubResourceIndex, r->kind, arg->Flags.Value);
+   if (arg->Flags.NotifyOnly) return S_OK;
+   const unsigned offset = arg->Flags.RangeValid ? arg->Range.Offset : 0;
+   if (arg->Flags.NoOverwrite && r->data) {
+      arg->pSurfData = (r->copies[0] ? r->front : r->data) + offset;
+      return S_OK;
+   }
+   if (!arg->Flags.Discard || !r->copies[0]) return E_NOTIMPL;
+   for (unsigned i = 0; i < COPIES; i++) {
+      if (InterlockedCompareExchange(&r->taken[i], 1, 0)) continue;
+      if (!r->copies[i]) r->copies[i] = align_malloc(NineResource9(r->nine[0])->resource->width0, 64);
+      if (!r->copies[i]) {
+         r->taken[i] = 0;
+         return E_OUTOFMEMORY;
+      }
+      r->front = r->copies[i];
+      arg->hCookie = (HANDLE)(uintptr_t)(i + 1);
+      arg->pSurfData = r->front + offset;
+      return S_OK;
+   }
+   return D3DERR_WASSTILLDRAWING;
+}
+
+static HRESULT APIENTRY unlock_async(HANDLE h, const D3DDDIARG_UNLOCKASYNC *arg)
+{
+   TRACE("UnlockAsync %p.%u", arg->hResource, arg->SubResourceIndex);
+   return S_OK;
+}
+
+/* Drawing has finished with the old memory when it returns. */
+static HRESULT APIENTRY rename_resource(HANDLE h, const D3DDDIARG_RENAME *arg)
+{
+   struct resource *r = arg->hResource;
+   const unsigned next = (uintptr_t)arg->hCookie - 1, old = r->current;
+   TRACE("Rename %p to copy %u", r, next);
+   if (next >= COPIES || !r->copies[next]) return E_INVALIDARG;
+   r->data = i915_buffer(NineResource9(r->nine[0])->resource)->data = r->copies[next];
+   r->current = next;
+   if (old != next) InterlockedExchange(&r->taken[old], 0);
    return S_OK;
 }
 
@@ -1915,16 +1978,24 @@ static HRESULT APIENTRY present(HANDLE h, const D3DDDIARG_PRESENT *arg)
       const int64_t begin = umd_begin();
       d->pipe->resource_copy_region(d->pipe, NineResource9(src->shown)->resource, 0, 0, 0, 0,
                                     NineResource9(src->nine[0])->resource, 0, &box);
+      if (d->rt && src->looked && arg->Flags.Flip) {
+         const struct i915_texture *from = i915_texture(NineResource9(src->nine[0])->resource);
+         umd_runtime_picture(d->rt, i915_wddm_handle(from->buffer), from->stride, from->tiling == I915_TILE_X,
+                             allocation(src, arg->SrcSubResourceIndex));
+      }
       umd_end(UMD_COPY, begin);
    }
    d->pipe->flush(d->pipe, NULL, PIPE_FLUSH_END_OF_FRAME);
+   if (d->rt) umd_runtime_picture(d->rt, 0, 0, false, 0);
    if (!d->rt) return S_OK;
    D3DDDICB_PRESENT p = {0};
    p.hSrcAllocation = allocation(arg->hSrcResource, arg->SrcSubResourceIndex);
    p.hDstAllocation = allocation(arg->hDstResource, arg->DstSubResourceIndex);
    p.hContext = umd_runtime_context(d->rt);
    const int64_t begin = umd_begin();
+   umd_runtime_enter(d->rt);
    const HRESULT hr = d->cb.pfnPresentCb(d->runtime, &p);
+   umd_runtime_leave(d->rt);
    umd_end(UMD_PRESENT, begin);
    umd_frame();
    if (d->flips && src && !src->looked && SUCCEEDED(hr) && arg->Flags.Flip &&
@@ -1942,7 +2013,10 @@ static HRESULT APIENTRY set_display_mode(HANDLE h, const D3DDDIARG_SETDISPLAYMOD
    flush(d);
    D3DDDICB_SETDISPLAYMODE m = {0};
    m.hPrimaryAllocation = allocation(arg->hResource, arg->SubResourceIndex);
-   return failed("SetDisplayMode", d->cb.pfnSetDisplayModeCb(d->runtime, &m));
+   umd_runtime_enter(d->rt);
+   const HRESULT hr = d->cb.pfnSetDisplayModeCb(d->runtime, &m);
+   umd_runtime_leave(d->rt);
+   return failed("SetDisplayMode", hr);
 }
 
 static HRESULT APIENTRY create_query(HANDLE h, D3DDDIARG_CREATEQUERY *arg)
@@ -2094,6 +2168,9 @@ static HRESULT APIENTRY create_device(HANDLE h, D3DDDIARG_CREATEDEVICE *arg)
    f->pfnGetInfo = get_info;
    f->pfnLock = lock_resource;
    f->pfnUnlock = unlock_resource;
+   f->pfnLockAsync = lock_async;
+   f->pfnUnlockAsync = unlock_async;
+   f->pfnRename = rename_resource;
    f->pfnCreateResource = create_resource;
    f->pfnDestroyResource = destroy_resource;
    f->pfnSetDisplayMode = set_display_mode;

@@ -135,6 +135,45 @@ i915_vbuf_render_get_vertex_info(struct vbuf_render *render)
 }
 
 /**
+ * Without fog the plain version of the fragment shader does.
+ */
+static unsigned
+i915_vbuf_render_choose_variant(struct vbuf_render *render,
+                                const float (*vertices)[4], unsigned stride,
+                                unsigned count)
+{
+   struct i915_context *i915 = i915_vbuf_render(render)->i915;
+   const int fog = i915->fog_output;
+
+   if (!vertices || fog < 0 || (!i915->fs->plain && !i915->fs->nir))
+      return false;
+   for (unsigned i = 0; i < count; i++) {
+      if (vertices[fog][0] != 1.0f)
+         return false;
+      vertices = (const float (*)[4])((const char *)vertices + stride);
+   }
+   return i915_compile_plain_fs(i915);
+}
+
+/** Bring the state of the context up to date before a draw. */
+static void
+i915_vbuf_render_validate(struct vbuf_render *render)
+{
+   struct i915_context *i915 = i915_vbuf_render(render)->i915;
+
+   if (i915->dirty)
+      i915_update_derived(i915);
+
+   if (i915->plain != render->variant) {
+      i915->plain = render->variant;
+      i915->hardware_dirty |= I915_HW_PROGRAM | I915_HW_CONSTANTS;
+   }
+
+   if (i915->hardware_dirty)
+      i915_emit_hardware_state(i915);
+}
+
+/**
  * Reserve space in the vbo for vertices.
  *
  * Side effects:
@@ -427,11 +466,7 @@ draw_arrays_fallback(struct vbuf_render *render, unsigned start, uint32_t nr)
 
    i915_vbuf_ensure_index_bounds(render, start + nr_indices);
 
-   if (i915->dirty)
-      i915_update_derived(i915);
-
-   if (i915->hardware_dirty)
-      i915_emit_hardware_state(i915);
+   i915_vbuf_render_validate(render);
 
    if (!BEGIN_BATCH(1 + (nr_indices + 1) / 2)) {
       FLUSH_BATCH(NULL, I915_FLUSH_ASYNC);
@@ -474,11 +509,7 @@ i915_vbuf_render_draw_arrays(struct vbuf_render *render, unsigned start,
    i915_vbuf_ensure_index_bounds(render, start + nr);
    start += i915_render->vbo_index;
 
-   if (i915->dirty)
-      i915_update_derived(i915);
-
-   if (i915->hardware_dirty)
-      i915_emit_hardware_state(i915);
+   i915_vbuf_render_validate(render);
 
    if (!BEGIN_BATCH(2)) {
       FLUSH_BATCH(NULL, I915_FLUSH_ASYNC);
@@ -588,11 +619,7 @@ i915_vbuf_render_draw_elements(struct vbuf_render *render,
 
    i915_vbuf_ensure_index_bounds(render, i915_render->vbo_max_index);
 
-   if (i915->dirty)
-      i915_update_derived(i915);
-
-   if (i915->hardware_dirty)
-      i915_emit_hardware_state(i915);
+   i915_vbuf_render_validate(render);
 
    if (!BEGIN_BATCH(1 + (nr_indices + 1) / 2)) {
       FLUSH_BATCH(NULL, I915_FLUSH_ASYNC);
@@ -679,6 +706,7 @@ i915_vbuf_render_create(struct i915_context *i915)
    i915_render->base.draw_arrays = i915_vbuf_render_draw_arrays;
    i915_render->base.release_vertices = i915_vbuf_render_release_vertices;
    i915_render->base.destroy = i915_vbuf_render_destroy;
+   i915_render->base.choose_variant = i915_vbuf_render_choose_variant;
 
    i915_render->vbo = NULL;
    i915_render->vbo_ptr = NULL;

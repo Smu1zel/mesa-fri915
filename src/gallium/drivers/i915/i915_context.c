@@ -89,6 +89,18 @@ i915_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
    if (i915->dirty)
       i915_update_derived(i915);
 
+   /* What a clear has left behind, see i915_clear_needed() */
+   if (i915->framebuffer.zsbuf && i915->depth_stencil) {
+      struct i915_texture *zs = i915_texture(i915->framebuffer.zsbuf->texture);
+      if (i915->depth_stencil->depth_LIS6 & S6_DEPTH_WRITE_ENABLE)
+         zs->clean &= ~PIPE_CLEAR_DEPTH;
+      if ((i915->depth_stencil->stencil_LIS5_cw | i915->depth_stencil->stencil_LIS5_ccw) &
+          S5_STENCIL_WRITE_ENABLE)
+         zs->clean &= ~PIPE_CLEAR_STENCIL;
+   }
+   if (i915->framebuffer.nr_cbufs && i915->framebuffer.cbufs[0])
+      i915_texture(i915->framebuffer.cbufs[0]->texture)->clean = 0;
+
    /*
     * Map vertex buffers
     */

@@ -21,12 +21,23 @@ C_ASSERT(I915_MAX_WORDS == IGFX_EXEC_MAX_WORDS && I915_MAX_RELOCS == IGFX_EXEC_M
 #define STATUS_REFUSED 0xc000000du // The kernel did not accept the stream
 #define STATUS_BUSY 0xc01e0102u    // STATUS_GRAPHICS_ALLOCATION_BUSY
 
+// Windows sets the event when the GPU gets to the mark.
+enum { MARKS = 16 };
+struct mark {
+   HANDLE event;
+   D3DKMT_HANDLE object;
+   volatile unsigned id;
+};
+
 struct device {
    D3DKMT_HANDLE adapter, device;
    D3DDDI_VIDEO_PRESENT_SOURCE_ID source;
    D3DKMT_CREATECONTEXT ctx; // Holds the current command buffer
    CRITICAL_SECTION guard;   // Protects ctx
    volatile LONG reports;
+   struct mark marks[MARKS]; // Protected by guard, except for waiting
+   unsigned marked;
+   int no_marks;
 };
 
 static int check(struct device *d, const char *step, NTSTATUS status)
@@ -40,6 +51,13 @@ static int check(struct device *d, const char *step, NTSTATUS status)
 static void close_device(void *ptr)
 {
    struct device *d = ptr;
+   for (unsigned i = 0; i < MARKS; i++) {
+      if (d->marks[i].object) {
+         D3DKMT_DESTROYSYNCHRONIZATIONOBJECT o = {d->marks[i].object};
+         check(d, "DestroySynchronizationObject", D3DKMTDestroySynchronizationObject(&o));
+      }
+      if (d->marks[i].event) CloseHandle(d->marks[i].event);
+   }
    if (d->ctx.hContext) {
       D3DKMT_DESTROYCONTEXT c = {d->ctx.hContext};
       check(d, "DestroyContext", D3DKMTDestroyContext(&c));
@@ -276,6 +294,52 @@ static int wait(void *ptr)
    return check(d, "WaitForIdle", D3DKMTWaitForIdle(&w));
 }
 
+static unsigned mark(void *ptr)
+{
+   struct device *d = ptr;
+   D3DKMT_SIGNALSYNCHRONIZATIONOBJECT2 s = {0};
+   struct mark *m;
+   unsigned id = 0;
+   EnterCriticalSection(&d->guard);
+   if (d->no_marks) goto out;
+   if (!++d->marked) d->marked = MARKS;
+   m = &d->marks[d->marked % MARKS];
+   if (!m->object) {
+      D3DKMT_CREATESYNCHRONIZATIONOBJECT2 c = {0};
+      m->event = CreateEventW(NULL, TRUE, FALSE, NULL);
+      c.hDevice = d->device;
+      c.Info.Type = D3DDDI_CPU_NOTIFICATION;
+      c.Info.CPUNotification.Event = m->event;
+      if (!m->event || !check(d, "CreateSynchronizationObject", D3DKMTCreateSynchronizationObject2(&c))) {
+         d->no_marks = 1;
+         goto out;
+      }
+      m->object = c.hSyncObject;
+   } else if (WaitForSingleObject(m->event, 5000) != WAIT_OBJECT_0) {
+      goto out; // The last use is still ahead of the GPU.
+   }
+   ResetEvent(m->event);
+   m->id = d->marked;
+   s.hContext = d->ctx.hContext;
+   s.ObjectCount = 1;
+   s.ObjectHandleArray[0] = m->object;
+   if (check(d, "SignalSynchronizationObject", D3DKMTSignalSynchronizationObject2(&s)))
+      id = m->id;
+   else
+      SetEvent(m->event);
+out:
+   LeaveCriticalSection(&d->guard);
+   return id;
+}
+
+static int reached(void *ptr, unsigned id, unsigned milliseconds)
+{
+   struct device *d = ptr;
+   const struct mark *m = &d->marks[id % MARKS];
+   // Once the entry has another mark, this one has been reached.
+   return m->id != id || WaitForSingleObject(m->event, milliseconds) == WAIT_OBJECT_0;
+}
+
 // GPU copy to the window. Win32k supplies the clip list.
 static int present(void *ptr, unsigned h, void *window, unsigned width, unsigned height)
 {
@@ -354,6 +418,8 @@ __declspec(dllexport) int __cdecl fri915_open(struct i915_transport *io)
    io->idle = idle;
    io->submit = submit;
    io->wait = wait;
+   io->mark = mark;
+   io->reached = reached;
    io->present = present;
    io->open_shared = open_shared;
    io->close_shared = close_shared;

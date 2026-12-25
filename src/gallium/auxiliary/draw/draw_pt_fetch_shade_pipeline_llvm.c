@@ -940,6 +940,7 @@ llvm_pipeline_generic(struct draw_pt_middle_end *middle,
          }
 
          /* Do we need to run the pipeline? Now will come here if clipped */
+         draw_pt_choose_variant(fpme->draw, vert_info);
          if (opt & PT_PIPELINE) {
             pipeline(fpme, vert_info, prim_info);
          } else {

@@ -38,6 +38,43 @@
 #include "i915_screen.h"
 #include "i915_state.h"
 
+/* The depth and stencil buffers of a clear that do not hold these values already */
+unsigned
+i915_clear_needed(const struct pipe_surface *surf, unsigned buffers,
+                  double depth, unsigned stencil)
+{
+   const struct i915_texture *tex = i915_texture(surf->texture);
+
+   if (tex->clean & buffers & PIPE_CLEAR_DEPTH &&
+       tex->clean_depth == util_pack_z_stencil(surf->format, depth, 0))
+      buffers &= ~PIPE_CLEAR_DEPTH;
+   if (tex->clean & buffers & PIPE_CLEAR_STENCIL &&
+       tex->clean_stencil == (stencil & 0xff))
+      buffers &= ~PIPE_CLEAR_STENCIL;
+   return buffers;
+}
+
+void
+i915_clear_done(struct pipe_surface *surf, unsigned buffers, double depth,
+                unsigned stencil, unsigned x, unsigned y, unsigned width,
+                unsigned height)
+{
+   struct i915_texture *tex = i915_texture(surf->texture);
+
+   buffers &= PIPE_CLEAR_DEPTHSTENCIL;
+   if (x || y || width < tex->b.width0 || height < tex->b.height0 ||
+       tex->b.last_level || tex->b.depth0 > 1 || tex->b.array_size > 1 ||
+       tex->shared) {
+      tex->clean &= ~buffers;
+      return;
+   }
+   tex->clean |= buffers;
+   if (buffers & PIPE_CLEAR_DEPTH)
+      tex->clean_depth = util_pack_z_stencil(surf->format, depth, 0);
+   if (buffers & PIPE_CLEAR_STENCIL)
+      tex->clean_stencil = stencil;
+}
+
 void
 i915_clear_emit(struct pipe_context *pipe, unsigned buffers,
                 const union pipe_color_union *color, double depth,
@@ -265,6 +302,12 @@ i915_clear_render(struct pipe_context *pipe, unsigned buffers,
                   unsigned stencil)
 {
    struct i915_context *i915 = i915_context(pipe);
+   struct pipe_surface *zsbuf = i915->framebuffer.zsbuf;
+
+   if (zsbuf)
+      buffers = i915_clear_needed(zsbuf, buffers, depth, stencil);
+   if (!buffers)
+      return;
 
    i915->clearing = true;
    i915->dirty |= I915_NEW_FRAMEBUFFER;
@@ -272,6 +315,9 @@ i915_clear_render(struct pipe_context *pipe, unsigned buffers,
 
    i915_clear_emit(pipe, buffers, color, depth, stencil, 0, 0,
                    i915->framebuffer.width, i915->framebuffer.height);
+   if (zsbuf)
+      i915_clear_done(zsbuf, buffers, depth, stencil, 0, 0,
+                      i915->framebuffer.width, i915->framebuffer.height);
 
    i915->clearing = false;
    i915->dirty |= I915_NEW_FRAMEBUFFER;

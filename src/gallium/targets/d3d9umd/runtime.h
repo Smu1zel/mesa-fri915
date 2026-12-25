@@ -31,7 +31,15 @@ bool umd_runtime_adopt(struct umd_runtime *, D3DKMT_HANDLE allocation, HANDLE re
 /* Frees every allocation of a resource at once */
 HRESULT umd_runtime_destroy(struct umd_runtime *, HANDLE resource);
 HANDLE umd_runtime_context(struct umd_runtime *);
-/* Number of the last submission, and whether the GPU has finished one */
+/* The next submission only copies a finished picture into a surface that Windows is about to
+ * flip to. The kernel driver may leave that out, see IGFX_EXEC_PICTURE. */
+void umd_runtime_picture(struct umd_runtime *, D3DKMT_HANDLE original, unsigned pitch, bool tiled,
+                         D3DKMT_HANDLE primary);
+/* Only one thread at a time may call back into Direct3D for a device. */
+void umd_runtime_enter(struct umd_runtime *);
+void umd_runtime_leave(struct umd_runtime *);
+/* Number of the last submission, and whether the GPU has finished one.
+ * The question may come from any thread and is answered with no while another one calls. */
 unsigned umd_runtime_sequence(struct umd_runtime *);
 bool umd_runtime_passed(struct umd_runtime *, unsigned sequence);
 

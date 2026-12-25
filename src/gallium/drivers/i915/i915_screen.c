@@ -120,6 +120,7 @@ static const nir_shader_compiler_options i915_compiler_options = {
    .lower_fdph = true,
    .lower_flrp32 = true,
    .lower_fmod = true,
+   .lower_fpow = true, /* one multiplication for up to four of them */
    .lower_sincos = true,
    .lower_uniforms_to_ubo = true,
    .lower_vector_cmp = true,
@@ -330,6 +331,8 @@ i915_init_screen_caps(struct i915_screen *is)
    caps->clip_halfz = true; /* draw module */
    caps->mixed_color_depth_bits = true;
    caps->tgsi_texcoord = true;
+   /* 0 times infinity is 0, and infinity minus infinity too. */
+   caps->legacy_math_rules = true;
 
    caps->texture_transfer_modes =
    caps->pci_group =

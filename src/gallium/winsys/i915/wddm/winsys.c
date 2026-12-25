@@ -38,7 +38,7 @@ struct batch {
    bool broken;
 };
 
-struct pipe_fence_handle { volatile LONG refs; LONG id; };
+struct pipe_fence_handle { volatile LONG refs; LONG id; unsigned mark; };
 
 static struct wddm *wddm(struct i915_winsys *ws) { return (struct wddm *)ws; }
 
@@ -268,7 +268,10 @@ static void flush(struct i915_winsys_batchbuffer *bb, struct pipe_fence_handle *
    }
    if (out) {
       struct pipe_fence_handle *f = calloc(1, sizeof(*f));
-      if (f) f->id = w->submitted;
+      if (f) {
+         f->id = w->submitted;
+         if (f->id - w->completed > 0 && w->io.mark) f->mark = w->io.mark(w->io.device);
+      }
       reference(bb->iws, out, f);
    }
    drop_buffers(b, 0);
@@ -285,14 +288,38 @@ static void destroy_batch(struct i915_winsys_batchbuffer *bb)
    free(bb);
 }
 
-// Windows 7 has no per-submission wait here, so wait for the whole queue.
+static void completed(struct wddm *w, LONG id)
+{
+   LONG old = w->completed;
+   while (id - old > 0) {
+      const LONG seen = InterlockedCompareExchange(&w->completed, id, old);
+      if (seen == old) break;
+      old = seen;
+   }
+}
+
+static int signalled(struct i915_winsys *ws, struct pipe_fence_handle *f)
+{
+   struct wddm *w = wddm(ws);
+   if (!f || f->id - w->completed <= 0) return 1;
+   if (!f->mark) return ws->fence_finish(ws, f);
+   if (!w->io.reached(w->io.device, f->mark, 0)) return 0;
+   completed(w, f->id);
+   return 1;
+}
+
 static int done(struct i915_winsys *ws, struct pipe_fence_handle *f)
 {
    struct wddm *w = wddm(ws);
    if (f && f->id - w->completed > 0) {
+      if (f->mark && w->io.reached(w->io.device, f->mark, 5000)) {
+         completed(w, f->id);
+         return 1;
+      }
+      // Without a mark, wait for the whole queue.
       const LONG now = w->submitted;
       if (!w->io.wait(w->io.device)) InterlockedIncrement(&w->errors);
-      w->completed = now;
+      completed(w, now);
    }
    return 1; // Even if the device is lost. Nothing would signal it later.
 }
@@ -361,7 +388,7 @@ struct i915_winsys *i915_wddm_create(const struct i915_transport *io)
       .batchbuffer_uses = uses,
       .emit_start = start, .emit_restart = restart, .fence_reference = reference,
       .shader_load = i915_wddm_load_shader, .shader_store = i915_wddm_store_shader,
-      .fence_finish = done, .fence_signalled = done,
+      .fence_finish = done, .fence_signalled = signalled,
    };
    return &w->base;
 }

@@ -131,6 +131,26 @@ draw_pt_emit_prepare(struct pt_emit *emit,
 
 
 void
+draw_pt_choose_variant(struct draw_context *draw,
+                       const struct draw_vertex_info *vert_info)
+{
+   struct vbuf_render *render = draw->render;
+   if (!render || !render->choose_variant)
+      return;
+
+   const unsigned variant =
+      vert_info ? render->choose_variant(render,
+                                         (const float (*)[4])vert_info->verts->data,
+                                         vert_info->stride, vert_info->count)
+                : render->choose_variant(render, NULL, 0, 0);
+   if (variant != render->variant) {
+      draw_do_flush(draw, DRAW_FLUSH_BACKEND);
+      render->variant = variant;
+   }
+}
+
+
+void
 draw_pt_emit(struct pt_emit *emit,
              const struct draw_vertex_info *vert_info,
              const struct draw_prim_info *prim_info)

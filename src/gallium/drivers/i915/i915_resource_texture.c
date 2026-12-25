@@ -1008,6 +1008,9 @@ i915_texture_transfer_map(struct pipe_context *pipe,
       assert(box->depth == 1);
    }
 
+   if (usage & PIPE_MAP_WRITE)
+      tex->clean = 0;
+
    if (needs_upload(i915, tex, usage)) {
       map = map_upload(i915, transfer);
       if (map) {
@@ -1053,6 +1056,9 @@ i915_texture_transfer_unmap(struct pipe_context *pipe,
    struct i915_transfer *itransfer = (struct i915_transfer *)transfer;
    struct i915_texture *tex = i915_texture(itransfer->b.resource);
    struct i915_winsys *iws = i915_screen(tex->b.screen)->iws;
+
+   if (transfer->usage & PIPE_MAP_WRITE)
+      tex->clean = 0;
 
    if (itransfer->upload) {
       unmap_upload(i915, itransfer);

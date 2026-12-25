@@ -156,6 +156,7 @@ i915_clear_render_target_render(struct pipe_context *pipe,
    struct i915_context *i915 = i915_context(pipe);
    struct pipe_framebuffer_state fb_state = {0};
 
+   i915_texture(dst->texture)->clean = 0;
    util_blitter_save_framebuffer(i915->blitter, &i915->framebuffer);
 
    fb_state.width = dstx + width;
@@ -186,6 +187,10 @@ i915_clear_depth_stencil_render(struct pipe_context *pipe,
    struct i915_context *i915 = i915_context(pipe);
    struct pipe_framebuffer_state fb_state = {0};
 
+   clear_flags = i915_clear_needed(dst, clear_flags & PIPE_CLEAR_DEPTHSTENCIL,
+                                   depth, stencil);
+   if (!clear_flags)
+      return;
    util_blitter_save_framebuffer(i915->blitter, &i915->framebuffer);
 
    fb_state.width = dstx + width;
@@ -198,8 +203,9 @@ i915_clear_depth_stencil_render(struct pipe_context *pipe,
    if (i915->dirty)
       i915_update_derived(i915);
 
-   i915_clear_emit(pipe, clear_flags & PIPE_CLEAR_DEPTHSTENCIL, NULL, depth,
-                   stencil, dstx, dsty, width, height);
+   i915_clear_emit(pipe, clear_flags, NULL, depth, stencil, dstx, dsty, width,
+                   height);
+   i915_clear_done(dst, clear_flags, depth, stencil, dstx, dsty, width, height);
    i915->clearing = false;
 
    pipe->set_framebuffer_state(pipe, &i915->blitter->saved_fb_state);
@@ -233,6 +239,7 @@ i915_surface_copy_blitter(struct pipe_context *pipe, struct pipe_resource *dst,
       i915_surface_copy_render(pipe, dst, dst_level, dstx, dsty, dstz, src, src_level, src_box);
       return;
    }
+   dst_tex->clean = 0;
    struct pipe_resource *dpt = &dst_tex->b;
    ASSERTED struct pipe_resource *spt = &src_tex->b;
    unsigned dst_offset, src_offset; /* in bytes */
@@ -320,6 +327,7 @@ i915_clear_render_target_blitter(struct pipe_context *pipe,
                                       render_condition_enabled);
       return;
    }
+   tex->clean = 0;
    struct pipe_resource *pt = &tex->b;
    union util_color uc;
    unsigned offset =
@@ -357,6 +365,10 @@ i915_clear_depth_stencil_blitter(struct pipe_context *pipe,
    assert(util_format_get_blockwidth(pt->format) == 1);
    assert(util_format_get_blockheight(pt->format) == 1);
 
+   clear_flags = i915_clear_needed(dst, clear_flags & PIPE_CLEAR_DEPTHSTENCIL,
+                                   depth, stencil);
+   if (!clear_flags)
+      return;
    packedds = util_pack_z_stencil(dst->format, depth, stencil);
 
    if (clear_flags & PIPE_CLEAR_DEPTH)
@@ -372,6 +384,7 @@ i915_clear_depth_stencil_blitter(struct pipe_context *pipe,
                   mask, (unsigned short)tex->stride, tex->buffer, offset,
                   (short)dstx, (short)dsty, (short)width, (short)height,
                   packedds);
+   i915_clear_done(dst, clear_flags, depth, stencil, dstx, dsty, width, height);
 }
 
 /*

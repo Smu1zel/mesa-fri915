@@ -140,6 +140,16 @@ struct i915_fragment_shader {
    bool internal;
 
    char *error; /* Any error message from compiling this shader (or NULL) */
+
+   uint32_t num_alu;
+   bool layout_fixed; /* texcoords is given */
+
+   /* A shorter version for vertices whose fog input is 1 everywhere, which is no
+    * fog in Direct3D 9. It takes the same vertices. The first such vertices have
+    * it compiled from nir.
+    */
+   struct i915_fragment_shader *plain;
+   struct nir_shader *nir;
 };
 
 struct i915_cache_context;
@@ -270,6 +280,8 @@ struct i915_context {
    const struct i915_rasterizer_state *rasterizer;
 
    struct i915_fragment_shader *fs;
+   bool plain;     /* Use the plain version of the fragment shader. */
+   int fog_output; /* of the vertex shader, or -1 */
 
    void *vs;
 
@@ -333,6 +345,12 @@ struct i915_context {
 
    struct util_debug_callback debug;
 };
+
+static inline const struct i915_fragment_shader *
+i915_current_fs(const struct i915_context *i915)
+{
+   return i915->plain && i915->fs->plain ? i915->fs->plain : i915->fs;
+}
 
 /* A flag for each frontend state object:
  */
@@ -432,6 +450,7 @@ void i915_clear_emit(struct pipe_context *pipe, unsigned buffers,
  *
  */
 void i915_init_state_functions(struct i915_context *i915);
+bool i915_compile_plain_fs(struct i915_context *i915);
 void i915_init_flush_functions(struct i915_context *i915);
 void i915_init_string_functions(struct i915_context *i915);
 
