@@ -281,6 +281,12 @@ upload_SCISSOR_RECT(struct i915_context *i915)
       y2 = MIN2(y2, lroundf(center[1] + fabsf(scale[1])) - 1);
    }
 
+   /* An empty rectangle at the edge must not wrap around to a full one. */
+   if (x2 < x1 || y2 < y1) {
+      x1 = y1 = 1;
+      x2 = y2 = 0;
+   }
+
    sc[0] = _3DSTATE_SCISSOR_RECT_0_CMD;
    sc[1] = (y1 << 16) | (x1 & 0xffff);
    sc[2] = (y2 << 16) | (x2 & 0xffff);
