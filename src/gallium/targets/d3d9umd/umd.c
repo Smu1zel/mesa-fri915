@@ -914,6 +914,7 @@ static struct resource *new_resource(unsigned nr_info, unsigned nr_nine)
 
 static void turn_picture(struct device *d, struct resource *r, unsigned sub, bool back);
 static void turn_visible(struct device *d, struct resource *r, unsigned sub);
+static void show_written(struct device *d, struct resource *r, unsigned sub);
 
 static bool set_turn(struct resource *r, D3DDDI_ROTATION rotation)
 {
@@ -1027,10 +1028,8 @@ static HRESULT APIENTRY open_resource(HANDLE h, D3DDDIARG_OPENRESOURCE *arg)
                         import(d, r, open->hAllocation, meta->Width, meta->Height, meta->Pitch));
    r->info[0].Width = r->turn & 1 ? meta->Height : meta->Width;
    r->info[0].Height = r->turn & 1 ? meta->Width : meta->Height;
-   if (r->turn && SUCCEEDED(hr) && SUCCEEDED(hr = create_upright(d, r, 0))) {
-      d->front = (struct picture_of){r, 0};
-      turn_picture(d, r, 0, true);
-   }
+   d->front = (struct picture_of){r, 0};
+   if (r->turn && SUCCEEDED(hr) && SUCCEEDED(hr = create_upright(d, r, 0))) turn_picture(d, r, 0, true);
    if (FAILED(failed("OpenResource", hr))) {
       free_resource(d, r);
       return hr;
@@ -1195,7 +1194,10 @@ static HRESULT APIENTRY unlock_resource(HANDLE h, const D3DDDIARG_UNLOCK *arg)
       align_free(l->copy);
       l->copy = NULL;
    }
-   if (l->write) turn_visible(d, r, arg->SubResourceIndex);
+   if (l->write) {
+      turn_visible(d, r, arg->SubResourceIndex);
+      show_written(d, r, arg->SubResourceIndex);
+   }
    return S_OK;
 }
 
@@ -1402,6 +1404,20 @@ static void turn_picture(struct device *d, struct resource *r, unsigned sub, boo
 static void turn_visible(struct device *d, struct resource *r, unsigned sub)
 {
    if (r && r->turned && r == d->front.r && sub == d->front.sub) turn_picture(d, r, sub, false);
+}
+
+/* The kernel driver scales the visible picture again when the GPU has drawn into it, but
+ * nobody tells it about the CPU. So copy a pixel to itself. */
+static void show_written(struct device *d, struct resource *r, unsigned sub)
+{
+   if (!(d->adapter->info.Features & IGFX_FEATURE_SCALED) || r->turned || r != d->front.r || sub != d->front.sub) return;
+   unsigned level, layer;
+   struct pipe_resource *res = storage(r, sub, &level, &layer);
+   if (!res || i915_texture(res)->unfenced) return;
+   struct pipe_box box;
+   u_box_2d_zslice(0, 0, layer, 1, 1, &box);
+   d->pipe->resource_copy_region(d->pipe, res, level, 0, 0, layer, res, level, &box);
+   flush(d);
 }
 
 /* All planes of a YUV surface or of one in system memory */
@@ -2229,8 +2245,8 @@ static HRESULT APIENTRY present(HANDLE h, const D3DDDIARG_PRESENT *arg)
    /* The kernel needs to know the real format, and a texture of ours is described as 32 bits. */
    if (src && src->turned && arg->SrcSubResourceIndex < src->nr_nine) {
       turn_picture(d, src, arg->SrcSubResourceIndex, false);
-      if (arg->Flags.Flip) d->front = (struct picture_of){src, arg->SrcSubResourceIndex};
    }
+   if (arg->Flags.Flip) d->front = (struct picture_of){src, arg->SrcSubResourceIndex};
    const bool vague = src && !src->turned && src->kind == TEXTURE && !src->attached && util_format_get_blocksize(src->pf) != 4;
    if (src && !src->turned && !src->shown && d->rt && video(src) && src->nr_info == 1 && (vague || unfenced(src->nine[0])))
       failed("Linear copy", create_linear(d, src, 0, NULL, &src->shown));
