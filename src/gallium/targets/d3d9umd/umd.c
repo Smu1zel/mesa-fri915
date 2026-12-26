@@ -2369,7 +2369,7 @@ static HRESULT APIENTRY process_video(HANDLE h, const D3DDDIARG_VIDEOPROCESSBLT 
    TRACE("VideoProcessBlt of %u surfaces", arg->NumSrcSurfaces);
    if (!p->target || arg->NumSrcSurfaces > ARRAY_SIZE(samples)) return E_INVALIDARG;
    const struct umd_picture target = picture(p->target, p->sub);
-   if (!target.rgb) return failed("VideoProcessBlt target", E_INVALIDARG);
+   if (!target.rgb && !target.yuv) return failed("VideoProcessBlt target", E_INVALIDARG);
    for (unsigned i = 0; i < arg->NumSrcSurfaces; i++) {
       const DXVADDI_VIDEOSAMPLE *s = &arg->pSrcSurfaces[i];
       TRACE(" sample %x format %d (%ld,%ld %ld,%ld) -> (%ld,%ld %ld,%ld)", s->SampleFormat.Value,

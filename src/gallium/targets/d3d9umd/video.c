@@ -526,6 +526,8 @@ struct umd_blender {
    struct pipe_context *pipe;
    void *vs, *fs[SOURCES], *field_fs[SOURCES], *elements, *raster, *depth, *opaque, *blend, *nearest, *linear;
    struct umd_yuv *frame; /* The last one of the adaptive deinterlacer */
+   void *pack_fs;
+   struct pipe_resource *sheet; /* A picture on its way to YUY2, as Y, U, V in red, green and blue */
 };
 
 enum { COORDS = 5, VIEWS = 12, CONSTANTS = 5 };
@@ -601,6 +603,27 @@ static void *shader(struct pipe_context *pipe, enum source source)
    char text[2000];
    snprintf(text, sizeof(text), "%s%s%s", head, fetch[source], tail);
    return compile(pipe, text);
+}
+
+/* A pixel of the target is a pair of YUY2: Y, U, Y, V from the lowest byte up. Its color sample
+ * belongs to the left one, as in MPEG-2. */
+static void *pack_shader(struct pipe_context *pipe)
+{
+   return compile(pipe,
+      "FRAG\n"
+      "DCL IN[0], GENERIC[0], LINEAR\n"
+      "DCL IN[1], GENERIC[1], LINEAR\n"
+      "DCL OUT[0], COLOR\n"
+      "DCL SAMP[0]\n"
+      "DCL TEMP[0..2]\n"
+      "TEX TEMP[0], IN[0], SAMP[0], 2D\n"
+      "TEX TEMP[1], IN[1], SAMP[0], 2D\n"
+      "MOV TEMP[2].x, TEMP[1].xxxx\n"
+      "MOV TEMP[2].y, TEMP[0].yyyy\n"
+      "MOV TEMP[2].z, TEMP[0].xxxx\n"
+      "MOV TEMP[2].w, TEMP[0].zzzz\n"
+      "MOV OUT[0], TEMP[2]\n"
+      "END\n");
 }
 
 /* Calculates the rows between those of a field. Where neither field has changed since the
@@ -723,6 +746,8 @@ void umd_blender_destroy(struct umd_blender *b)
       if (b->fs[i]) pipe->delete_fs_state(pipe, b->fs[i]);
       if (b->field_fs[i]) pipe->delete_fs_state(pipe, b->field_fs[i]);
    }
+   if (b->pack_fs) pipe->delete_fs_state(pipe, b->pack_fs);
+   pipe_resource_reference(&b->sheet, NULL);
    umd_yuv_destroy(b->frame);
    if (b->vs) pipe->delete_vs_state(pipe, b->vs);
    pipe->delete_vertex_elements_state(pipe, b->elements);
@@ -752,8 +777,27 @@ static struct levels levels(unsigned range, bool rgb)
    }
 }
 
-/* From samples between 0 and 1 to RGB. Unknown colors are those of television, which differ
+/* What a matrix weighs red and blue with. Unknown colors are those of television, which differ
  * between standard and high definition. */
+static unsigned known_matrix(unsigned matrix, unsigned height)
+{
+   if (matrix && matrix <= DXVADDI_VideoTransferMatrix_SMPTE240M) return matrix;
+   return height > 576 ? DXVADDI_VideoTransferMatrix_BT709 : DXVADDI_VideoTransferMatrix_BT601;
+}
+
+static float weight_red(unsigned matrix)
+{
+   return matrix == DXVADDI_VideoTransferMatrix_BT709 ? 0.2126f :
+          matrix == DXVADDI_VideoTransferMatrix_BT601 ? 0.299f : 0.212f;
+}
+
+static float weight_blue(unsigned matrix)
+{
+   return matrix == DXVADDI_VideoTransferMatrix_BT709 ? 0.0722f :
+          matrix == DXVADDI_VideoTransferMatrix_BT601 ? 0.114f : 0.087f;
+}
+
+/* From samples between 0 and 1 to RGB */
 static void color_matrix(float out[3][4], DXVADDI_EXTENDEDFORMAT from, DXVADDI_EXTENDEDFORMAT to,
                          unsigned height, bool rgb, const DXVADDI_PROCAMPVALUES *amp)
 {
@@ -762,13 +806,8 @@ static void color_matrix(float out[3][4], DXVADDI_EXTENDEDFORMAT from, DXVADDI_E
       for (unsigned i = 0; i < 3; i++) out[i][i] = 1;
       return;
    }
-   unsigned matrix = from.VideoTransferMatrix;
-   if (!matrix || matrix > DXVADDI_VideoTransferMatrix_SMPTE240M)
-      matrix = height > 576 ? DXVADDI_VideoTransferMatrix_BT709 : DXVADDI_VideoTransferMatrix_BT601;
-   const float kr = matrix == DXVADDI_VideoTransferMatrix_BT709 ? 0.2126f :
-                    matrix == DXVADDI_VideoTransferMatrix_BT601 ? 0.299f : 0.212f;
-   const float kb = matrix == DXVADDI_VideoTransferMatrix_BT709 ? 0.0722f :
-                    matrix == DXVADDI_VideoTransferMatrix_BT601 ? 0.114f : 0.087f;
+   const unsigned matrix = known_matrix(from.VideoTransferMatrix, height);
+   const float kr = weight_red(matrix), kb = weight_blue(matrix);
    const float kg = 1 - kr - kb;
    const struct levels in = levels(from.NominalRange, false), end = levels(to.NominalRange, true);
    const float scale = (end.high - end.low) / (in.high - in.low);
@@ -786,6 +825,25 @@ static void color_matrix(float out[3][4], DXVADDI_EXTENDEDFORMAT from, DXVADDI_E
       out[i][1] = u * c - v * s;
       out[i][2] = u * s + v * c;
       out[i][3] = (end.low + scale * (brightness - in.low * contrast) - (out[i][1] + out[i][2]) * 128) / 255;
+   }
+}
+
+/* Goes on from full range RGB to YUV with the matrix and the range of the target */
+static void to_yuv(float m[3][4], DXVADDI_EXTENDEDFORMAT to)
+{
+   const float kr = weight_red(to.VideoTransferMatrix), kb = weight_blue(to.VideoTransferMatrix), kg = 1 - kr - kb;
+   const struct levels end = levels(to.NominalRange, false);
+   const float luma = (end.high - end.low) / 255, chroma = end.low ? luma * 224 / 219 : 1;
+   const float u = chroma / 2 / (1 - kb), v = chroma / 2 / (1 - kr);
+   const float t[3][4] = {
+      {luma * kr, luma * kg, luma * kb, end.low / 255},
+      {-u * kr, -u * kg, u * (1 - kb), 128 / 255.0f},
+      {v * (1 - kr), -v * kg, -v * kb, 128 / 255.0f},
+   };
+   for (unsigned k = 0; k < 4; k++) {
+      const float rgb[3] = {m[0][k], m[1][k], m[2][k]};
+      for (unsigned i = 0; i < 3; i++)
+         m[i][k] = t[i][0] * rgb[0] + t[i][1] * rgb[1] + t[i][2] * rgb[2] + (k == 3 ? t[i][3] : 0);
    }
 }
 
@@ -1043,15 +1101,59 @@ static unsigned field_at(const DXVADDI_VIDEOSAMPLE *s, REFERENCE_TIME now)
    }
 }
 
-HRESULT umd_blender_run(struct umd_blender *b, const GUID *device, const struct umd_picture *target,
+/* Fills the pairs of pixels of a YUY2 surface inside of a rectangle from the sheet. */
+static HRESULT pack(struct umd_blender *b, struct umd_yuv *target, const RECT *r)
+{
+   struct job j = {.blend = b->opaque, .samplers = {b->nearest, b->nearest}, .views = {b->sheet}, .nr = 1, .group = 1};
+   if (!b->pack_fs && !(b->pack_fs = pack_shader(b->pipe))) return E_FAIL;
+   j.fs = b->pack_fs;
+   if (!(j.target.rgb = view_of(target, FRAME, 1))) return E_OUTOFMEMORY;
+   const float w = b->sheet->width0, h = b->sheet->height0;
+   const float edges[2][2] = {{r->left, r->right}, {r->top, r->bottom}};
+   for (unsigned i = 0; i < 4; i++) {
+      const float x = edges[0][i & 1], y = edges[1][i >> 1];
+      /* The middle of a pair is the edge between its two pixels. */
+      j.v[i] = (struct vertex){{x / j.target.rgb->width0 - 1, 2 * y / j.target.rgb->height0 - 1, 0.5f, 1},
+                               {{(x - 0.5f) / w, y / h, 0, 1}, {(x + 0.5f) / w, y / h, 0, 1}}};
+   }
+   run(b, &j);
+   return S_OK;
+}
+
+static bool make_sheet(struct umd_blender *b, unsigned width, unsigned height)
+{
+   if (b->sheet && b->sheet->width0 == width && b->sheet->height0 == height) return true;
+   const struct pipe_resource t = {
+      .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_B8G8R8A8_UNORM, .width0 = width, .height0 = height,
+      .depth0 = 1, .array_size = 1, .usage = PIPE_USAGE_DEFAULT, .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+   };
+   pipe_resource_reference(&b->sheet, NULL);
+   b->sheet = b->screen->resource_create(b->screen, &t);
+   return b->sheet != NULL;
+}
+
+HRESULT umd_blender_run(struct umd_blender *b, const GUID *device, const struct umd_picture *output,
                         const D3DDDIARG_VIDEOPROCESSBLT *arg, const struct umd_picture *samples)
 {
+   /* What goes to a YUY2 surface is put together in full first, because its pixels share colors. */
+   struct umd_yuv *yuy2 = output->yuv;
+   struct umd_picture inner = *output;
+   const struct umd_picture *target = &inner;
+   if (yuy2) {
+      if (yuy2->f->format != YUY2) return E_INVALIDARG;
+      if (!make_sheet(b, align(yuy2->width, 2), yuy2->height)) return E_OUTOFMEMORY;
+      inner = (struct umd_picture){.rgb = b->sheet};
+   }
    const bool adaptive = IsEqualGUID(device, &adaptive_device);
    const bool bob = adaptive || IsEqualGUID(device, &DXVADDI_VideoProcBobDevice);
    const float whole = fixed(arg->Alpha);
    HRESULT hr = S_OK;
    RECT clip = arg->TargetRect;
    clip_to(&clip, target);
+   if (yuy2) {
+      clip.left &= ~1;
+      clip.right = align(clip.right, 2);
+   }
    if (clip.left >= clip.right || clip.top >= clip.bottom) return S_OK;
 
    /* The adaptive processor also gets the picture before, but only shows the one of this time. */
@@ -1063,17 +1165,29 @@ HRESULT umd_blender_run(struct umd_blender *b, const GUID *device, const struct 
       shown = i;
    }
 
+   /* Without a matrix for the YUY2 surface, its colors stay those of the picture. */
+   DXVADDI_EXTENDEDFORMAT dest = arg->DestFormat, end = dest;
+   if (yuy2) {
+      const int i = MAX2(shown, 0);
+      const bool picture = arg->NumSrcSurfaces && samples[i].yuv;
+      dest.VideoTransferMatrix =
+         known_matrix(dest.VideoTransferMatrix || !picture ? dest.VideoTransferMatrix :
+                      arg->pSrcSurfaces[i].SampleFormat.VideoTransferMatrix, picture ? samples[i].yuv->height : yuy2->height);
+      end = (DXVADDI_EXTENDEDFORMAT){.NominalRange = DXVADDI_NominalRange_0_255};
+   }
+
    /* The background, unless the first picture hides it */
    const DXVADDI_VIDEOSAMPLE *first = arg->NumSrcSurfaces ? &arg->pSrcSurfaces[MAX2(shown, 0)] : NULL;
    if (!first || first->DstRect.left > clip.left || first->DstRect.top > clip.top || first->DstRect.right < clip.right ||
        first->DstRect.bottom < clip.bottom || fixed(first->PlanarAlpha) < 1 ||
        first->SampleFormat.SampleFormat == DXVADDI_SampleSubStream) {
-      const DXVADDI_EXTENDEDFORMAT from = {.VideoTransferMatrix = arg->DestFormat.VideoTransferMatrix};
+      const DXVADDI_EXTENDEDFORMAT from = {.VideoTransferMatrix = dest.VideoTransferMatrix};
       const float yuv[4] = {arg->BackgroundColor.Y / 65280.0f, arg->BackgroundColor.Cb / 65280.0f,
                             arg->BackgroundColor.Cr / 65280.0f, 1};
       float m[3][4];
       union pipe_color_union color;
-      color_matrix(m, from, arg->DestFormat, target->rgb->height0, false, NULL);
+      color_matrix(m, from, end, target->rgb->height0, false, NULL);
+      if (yuy2) to_yuv(m, dest);
       for (unsigned i = 0; i < 3; i++)
          color.f[i] = SATURATE(m[i][0] * yuv[0] + m[i][1] * yuv[1] + m[i][2] * yuv[2] + m[i][3]);
       color.f[3] = whole;
@@ -1101,8 +1215,9 @@ HRESULT umd_blender_run(struct umd_blender *b, const GUID *device, const struct 
       if (!p->yuv && !p->rgb) return E_INVALIDARG;
       q.alpha[0] = alpha ? planar : 0;
       q.alpha[1] = alpha ? 0 : q.blend ? planar : whole;
-      color_matrix(q.matrix, s->SampleFormat, arg->DestFormat, p->yuv ? p->yuv->height : 0, !p->yuv,
+      color_matrix(q.matrix, s->SampleFormat, end, p->yuv ? p->yuv->height : 0, !p->yuv,
                    sub ? NULL : &arg->ProcAmpValues);
+      if (yuy2) to_yuv(q.matrix, dest);
       /* Without the picture before, the rows are interpolated as in the simple processor. */
       struct umd_yuv *old = q.part != FRAME && before >= 0 ? samples[before].yuv : NULL;
       if (old && old != p->yuv && old->f == p->yuv->f && old->width == p->yuv->width && old->height == p->yuv->height &&
@@ -1116,6 +1231,7 @@ HRESULT umd_blender_run(struct umd_blender *b, const GUID *device, const struct 
       }
       hr = draw(b, target, &clip, &q);
    }
+   if (yuy2 && SUCCEEDED(hr)) hr = pack(b, yuy2, &clip);
    b->pipe->flush(b->pipe, NULL, 0);
    return hr;
 }
@@ -1135,7 +1251,7 @@ static bool count(const D3DDDIARG_GETCAPS *arg, UINT n) { return give(arg, &n, s
 
 bool umd_video_caps(const D3DDDIARG_GETCAPS *arg, bool decoder)
 {
-   static const D3DDDIFORMAT rgb[] = {D3DDDIFMT_X8R8G8B8, D3DDDIFMT_A8R8G8B8}, target = IMC3;
+   static const D3DDDIFORMAT outputs[] = {D3DDDIFMT_X8R8G8B8, D3DDDIFMT_A8R8G8B8, YUY2}, target = IMC3;
    static const D3DDDIFORMAT substreams[] = {AYUV, AI44, D3DDDIFMT_A8R8G8B8};
    /* Programs take the first one that fits. Only YUV surfaces have views of a single field. */
    const GUID processors[] = {adaptive_device, DXVADDI_VideoProcBobDevice, DXVADDI_VideoProcProgressiveDevice};
@@ -1186,9 +1302,9 @@ bool umd_video_caps(const D3DDDIARG_GETCAPS *arg, bool decoder)
                                                                         give(arg, processors + 3 - n, n * sizeof(GUID));
    }
    case D3DDDICAPS_GETVIDEOPROCESSORRTFORMATCOUNT:
-      return count(arg, ARRAY_SIZE(rgb));
+      return count(arg, ARRAY_SIZE(outputs));
    case D3DDDICAPS_GETVIDEOPROCESSORRTFORMATS:
-      return give(arg, rgb, sizeof(rgb));
+      return give(arg, outputs, sizeof(outputs));
    case D3DDDICAPS_GETVIDEOPROCESSORRTSUBSTREAMFORMATCOUNT:
       return count(arg, ARRAY_SIZE(substreams));
    case D3DDDICAPS_GETVIDEOPROCESSORRTSUBSTREAMFORMATS:
@@ -1205,9 +1321,10 @@ bool umd_video_caps(const D3DDDIARG_GETCAPS *arg, bool decoder)
          .ProcAmpControlCaps = yuv ? DXVADDI_PROCAMP_BRIGHTNESS | DXVADDI_PROCAMP_CONTRAST | DXVADDI_PROCAMP_HUE |
                                      DXVADDI_PROCAMP_SATURATION : DXVADDI_PROCAMP_NONE,
          .VideoProcessorOperations =
-            DXVADDI_VIDEOPROCESS_YUV2RGB | DXVADDI_VIDEOPROCESS_STRETCHX | DXVADDI_VIDEOPROCESS_STRETCHY |
+            (process && process->RenderTargetFormat == YUY2 ? 0 :
+             DXVADDI_VIDEOPROCESS_YUV2RGB | DXVADDI_VIDEOPROCESS_YUV2RGBEXTENDED) | DXVADDI_VIDEOPROCESS_STRETCHX | DXVADDI_VIDEOPROCESS_STRETCHY |
             DXVADDI_VIDEOPROCESS_ALPHABLEND | DXVADDI_VIDEOPROCESS_SUBRECTS | DXVADDI_VIDEOPROCESS_SUBSTREAMS |
-            DXVADDI_VIDEOPROCESS_SUBSTREAMSEXTENDED | DXVADDI_VIDEOPROCESS_YUV2RGBEXTENDED |
+            DXVADDI_VIDEOPROCESS_SUBSTREAMSEXTENDED |
             DXVADDI_VIDEOPROCESS_PLANARALPHA,
       };
       return give(arg, &caps, sizeof(caps));
