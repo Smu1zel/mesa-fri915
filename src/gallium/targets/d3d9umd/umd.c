@@ -45,6 +45,7 @@
 #include "ddi.h"
 #include "runtime.h"
 #include "video.h"
+#include "overlay.h"
 
 _Static_assert(sizeof(D3DDDIVERTEXELEMENT) == sizeof(D3DVERTEXELEMENT9), "declarations");
 _Static_assert(sizeof(D3DDDI_LIGHT) == sizeof(D3DLIGHT9), "lights");
@@ -138,6 +139,7 @@ struct resource {
    unsigned current;
    struct pipe_transfer *persistent;
    struct umd_yuv **yuv; /* One per subresource */
+   D3DDDI_OVERLAYCOLORCONTROLS colors; /* As an overlay */
    struct lock {
       struct pipe_transfer *transfer;
       uint8_t *copy; /* Instead of the texture itself, see needs_copy */
@@ -337,6 +339,7 @@ static bool read_caps(struct adapter *a)
    c->PS20Caps = (D3DPSHADERCAPS2_0){.NumTemps = 12, .NumInstructionSlots = 96};
    c->MaxVertexShader30InstructionSlots = c->MaxPixelShader30InstructionSlots = 0;
    c->VertexTextureFilterCaps = 0;
+   if (a->info.Features & IGFX_FEATURE_OVERLAY) c->Caps |= D3DCAPS_OVERLAY;
    if (!a->soft) {
       const DWORD wide = D3DPTFILTERCAPS_MINFPYRAMIDALQUAD | D3DPTFILTERCAPS_MINFGAUSSIANQUAD |
                          D3DPTFILTERCAPS_MAGFPYRAMIDALQUAD | D3DPTFILTERCAPS_MAGFGAUSSIANQUAD;
@@ -405,6 +408,7 @@ static void read_formats(struct adapter *a)
          /* What the kernel driver shows */
          if (f == D3DFMT_X8R8G8B8 || f == D3DFMT_R5G6B5) op |= FORMATOP_DISPLAYMODE | FORMATOP_3DACCELERATION;
       }
+      if (op && (a->info.Features & IGFX_FEATURE_OVERLAY) && umd_overlay_format((D3DDDIFORMAT)f)) op |= FORMATOP_OVERLAY;
       if (op) a->formats[a->nr_formats++] = (FORMATOP){(D3DDDIFORMAT)f, op, 0, 0, 0};
    }
    /* For video. Direct3D converts them only to RGB, and only when it copies. The chip can
@@ -418,6 +422,7 @@ static void read_formats(struct adapter *a)
       if ((yuv[i] == D3DFMT_YUY2 || yuv[i] == D3DFMT_UYVY) &&
           usable(a, yuv[i], PIPE_TEXTURE_2D, PIPE_BIND_SAMPLER_VIEW, false))
          op |= FORMATOP_TEXTURE;
+      if ((a->info.Features & IGFX_FEATURE_OVERLAY) && umd_overlay_format((D3DDDIFORMAT)yuv[i])) op |= FORMATOP_OVERLAY;
       a->formats[a->nr_formats++] = (FORMATOP){(D3DDDIFORMAT)yuv[i], op, 0, 0, 0};
    }
 }
@@ -501,6 +506,7 @@ static HRESULT APIENTRY get_caps(HANDLE h, const D3DDDIARG_GETCAPS *arg)
    unsigned bytes = 0;
    UINT count = 0;
    D3DDDIQUERYTYPE event = D3DDDIQUERYTYPE_EVENT;
+   HRESULT hr;
    /* Color keys, mirrors and any scale are drawn by blt() below. */
    enum { SOURCE_KEY = 0x200, MIRROR_AND_STRETCH = 0x3fcc0 }; /* DDCKEYCAPS_ and DDFXCAPS_ */
    const DDRAW_CAPS ddraw = {
@@ -562,7 +568,8 @@ static HRESULT APIENTRY get_caps(HANDLE h, const D3DDDIARG_GETCAPS *arg)
       from = &count;
       bytes = sizeof(count);
       break;
-   default: /* No overlays or encryption */
+   default: /* No encryption */
+      if ((a->info.Features & IGFX_FEATURE_OVERLAY) && umd_overlay_caps(arg, &hr)) return hr;
       if (!a->soft && umd_video_caps(arg, (a->info.Features & IGFX_FEATURE_VIDEO) != 0)) return S_OK;
       memset(arg->pData, 0, arg->DataSize);
       return S_OK;
@@ -798,6 +805,7 @@ static HRESULT create_linear(struct device *d, const struct resource *r, unsigne
       .width = s->Width, .height = s->Height, .pitch = IgfxPitch(s->Width * bpp / 8),
       .bytes = IgfxPitch(s->Width * bpp / 8) * align(s->Height, 8),
       .bpp = bpp, .format = r->format, .primary = r->flags.Primary,
+      .overlay = r->flags.Overlay,
       .source = arg ? arg->VidPnSourceId : 0,
       .refresh = {arg ? arg->RefreshRate.Numerator : 0, arg ? arg->RefreshRate.Denominator : 0},
    };
@@ -812,6 +820,7 @@ static HRESULT create_texture(struct device *d, struct resource *r, unsigned ind
                               const D3DDDIARG_CREATERESOURCE *arg)
 {
    const D3DDDI_SURFACEINFO *s = &r->info[index * r->mips];
+   if (d->rt && r->mips == 1 && r->flags.Overlay) return create_linear(d, r, index, arg, &r->nine[index]);
    if (!d->rt || r->mips > 1 || r->flags.AutogenMipmap || !(r->flags.RenderTarget || r->attached) ||
        (r->flags.Texture && !r->attached && r->nr_info == 1)) {
       if (r->attached && d->rt) return E_NOTIMPL;
@@ -858,7 +867,8 @@ static HRESULT create_yuv(struct device *d, struct resource *r)
    r->yuv = calloc(r->nr_info, sizeof(*r->yuv));
    if (!r->yuv) return E_OUTOFMEMORY;
    for (unsigned i = 0; i < r->nr_info; i++)
-      if (!(r->yuv[i] = umd_yuv_create(d->screen, (D3DDDIFORMAT)r->format, r->info[i].Width, r->info[i].Height)))
+      if (!(r->yuv[i] = umd_yuv_create(d->rt, d->screen, (D3DDDIFORMAT)r->format, r->info[i].Width,
+                                         r->info[i].Height, r->flags.Overlay)))
          return D3DERR_OUTOFVIDEOMEMORY;
    return S_OK;
 }
@@ -901,6 +911,7 @@ static HRESULT APIENTRY create_resource(HANDLE h, D3DDDIARG_CREATERESOURCE *arg)
    r->format = (D3DFORMAT)arg->Format;
    r->mips = mips;
    r->attached = arg->Pool != D3DDDIPOOL_SYSTEMMEM && (f.SharedResource || f.Primary);
+   r->colors = umd_overlay_colors;
 
    HRESULT hr = S_OK;
    const D3DDDI_SURFACEINFO *s = &r->info[0];
@@ -911,7 +922,7 @@ static HRESULT APIENTRY create_resource(HANDLE h, D3DDDIARG_CREATERESOURCE *arg)
       r->kind = DECODER_INPUT;
       r->nr_nine = 0;
       if (arg->Pool != D3DDDIPOOL_SYSTEMMEM) hr = E_NOTIMPL; /* The runtime keeps their memory */
-   } else if (arg->Pool != D3DDDIPOOL_SYSTEMMEM && umd_yuv_format(arg->Format) && !(f.Texture && packed_yuv)) {
+   } else if (arg->Pool != D3DDDIPOOL_SYSTEMMEM && umd_yuv_format(arg->Format) && (f.Overlay || !(f.Texture && packed_yuv))) {
       hr = create_yuv(d, r);
    } else {
       r->pf = d3d9_to_pipe_format_internal(r->format);
@@ -2203,6 +2214,91 @@ static HRESULT APIENTRY set_display_mode(HANDLE h, const D3DDDIARG_SETDISPLAYMOD
    return failed("SetDisplayMode", hr);
 }
 
+/* The display does not wait for the GPU, so the picture has to be finished. */
+static bool overlay_surface(struct device *d, const struct resource *r, unsigned sub, struct umd_overlay_surface *s)
+{
+   struct i915_winsys *ws = d->rt ? i915_screen(d->screen)->iws : NULL;
+   struct i915_winsys_buffer *b;
+   memset(s, 0, sizeof(*s));
+   if (!ws || !r || sub >= r->nr_info || !r->flags.Overlay) return false;
+   if (r->kind == YUV) {
+      umd_yuv_describe(r->yuv[sub], &s->layout);
+      b = umd_yuv_buffer(r->yuv[sub]);
+   } else {
+      unsigned level, layer;
+      struct pipe_resource *res = storage(r, sub, &level, &layer);
+      if (!res) return false;
+      s->layout.Format = IGFX_OVERLAY_RGB32;
+      s->layout.Width = res->width0;
+      s->layout.Height = res->height0;
+      s->layout.Pitch = i915_texture(res)->stride;
+      b = i915_texture(res)->buffer;
+   }
+   s->handle = i915_wddm_handle(b);
+   flush(d);
+   if (ws->buffer_is_busy(ws, b) && ws->buffer_map(ws, b, false)) ws->buffer_unmap(ws, b);
+   return true;
+}
+
+static HRESULT APIENTRY create_overlay(HANDLE h, D3DDDIARG_CREATEOVERLAY *arg)
+{
+   struct device *d = h;
+   const D3DDDI_OVERLAYINFO *i = &arg->OverlayInfo;
+   struct umd_overlay_surface s;
+   struct umd_overlay *o;
+   TRACE("CreateOverlay %p.%u %ld,%ld-%ld,%ld -> %ld,%ld-%ld,%ld key %x flags %x", i->hResource, i->SubResourceIndex,
+         i->SrcRect.left, i->SrcRect.top, i->SrcRect.right, i->SrcRect.bottom, i->DstRect.left, i->DstRect.top,
+         i->DstRect.right, i->DstRect.bottom, i->DstColorKeyLow, i->Flags.Value);
+   if (!overlay_surface(d, i->hResource, i->SubResourceIndex, &s)) return E_INVALIDARG;
+   const HRESULT hr = umd_overlay_create(d->rt, arg->VidPnSourceId, &s, i,
+                                         &((struct resource *)i->hResource)->colors, &o);
+   if (SUCCEEDED(hr)) arg->hOverlay = o;
+   return hr;
+}
+
+static HRESULT APIENTRY update_overlay(HANDLE h, const D3DDDIARG_UPDATEOVERLAY *arg)
+{
+   struct device *d = h;
+   const D3DDDI_OVERLAYINFO *i = &arg->OverlayInfo;
+   struct umd_overlay_surface s;
+   TRACE("UpdateOverlay %p.%u -> %ld,%ld-%ld,%ld key %x flags %x", i->hResource, i->SubResourceIndex, i->DstRect.left,
+         i->DstRect.top, i->DstRect.right, i->DstRect.bottom, i->DstColorKeyLow, i->Flags.Value);
+   return overlay_surface(d, i->hResource, i->SubResourceIndex, &s) ? umd_overlay_update(arg->hOverlay, &s, i) : E_INVALIDARG;
+}
+
+static HRESULT APIENTRY flip_overlay(HANDLE h, const D3DDDIARG_FLIPOVERLAY *arg)
+{
+   struct device *d = h;
+   struct umd_overlay_surface s;
+   TRACE("FlipOverlay %p.%u flags %x", arg->hSource, arg->SourceIndex, arg->Flags.Value);
+   const HRESULT hr = overlay_surface(d, arg->hSource, arg->SourceIndex, &s) ?
+                      umd_overlay_flip(arg->hOverlay, &s, arg->Flags) : E_INVALIDARG;
+   umd_frame();
+   return hr;
+}
+
+static HRESULT APIENTRY get_overlay_colors(HANDLE h, D3DDDIARG_GETOVERLAYCOLORCONTROLS *arg)
+{
+   const struct resource *r = arg->hResource;
+   if (!r) return E_INVALIDARG;
+   arg->ColorControls = r->colors;
+   return S_OK;
+}
+
+static HRESULT APIENTRY set_overlay_colors(HANDLE h, const D3DDDIARG_SETOVERLAYCOLORCONTROLS *arg)
+{
+   struct resource *r = arg->hResource;
+   if (!r) return E_INVALIDARG;
+   umd_overlay_change_colors(&r->colors, &arg->ColorControls);
+   return arg->hOverlay ? umd_overlay_set_colors(arg->hOverlay, &r->colors) : S_OK;
+}
+
+static HRESULT APIENTRY destroy_overlay(HANDLE h, const D3DDDIARG_DESTROYOVERLAY *arg)
+{
+   TRACE("DestroyOverlay");
+   return umd_overlay_destroy(arg->hOverlay);
+}
+
 static HRESULT APIENTRY create_query(HANDLE h, D3DDDIARG_CREATEQUERY *arg)
 {
    TRACE("CreateQuery %d", arg->QueryType);
@@ -2549,6 +2645,12 @@ static HRESULT APIENTRY create_device(HANDLE h, D3DDDIARG_CREATEDEVICE *arg)
    f->pfnVideoProcessBeginFrame = begin_processing;
    f->pfnVideoProcessEndFrame = end_processing;
    f->pfnVideoProcessBlt = process_video;
+   f->pfnCreateOverlay = create_overlay;
+   f->pfnUpdateOverlay = update_overlay;
+   f->pfnFlipOverlay = flip_overlay;
+   f->pfnGetOverlayColorControls = get_overlay_colors;
+   f->pfnSetOverlayColorControls = set_overlay_colors;
+   f->pfnDestroyOverlay = destroy_overlay;
    f->pfnDestroyDevice = destroy_device;
    f->pfnQueryResourceResidency = (void *)ignore2;
    f->pfnOpenResource = open_resource;

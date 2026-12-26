@@ -3,6 +3,7 @@
 #include "runtime.h"
 #include "pipe/p_state.h"
 
+struct i915_winsys_buffer;
 struct pipe_context;
 struct pipe_screen;
 
@@ -15,7 +16,12 @@ struct pipe_screen;
 struct umd_yuv;
 
 bool umd_yuv_format(D3DDDIFORMAT format);
-struct umd_yuv *umd_yuv_create(struct pipe_screen *screen, D3DDDIFORMAT format, unsigned width, unsigned height);
+/* The display can show one that belongs to an overlay, so it needs a description for the kernel driver. */
+struct umd_yuv *umd_yuv_create(struct umd_runtime *, struct pipe_screen *, D3DDDIFORMAT, unsigned width,
+                               unsigned height, bool overlay);
+struct i915_winsys_buffer *umd_yuv_buffer(const struct umd_yuv *);
+/* Where the display finds the picture */
+void umd_yuv_describe(const struct umd_yuv *, IGFX_OVERLAY *);
 void umd_yuv_destroy(struct umd_yuv *);
 /* Everything that was drawn has to be on its way to the GPU already. */
 uint8_t *umd_yuv_map(struct umd_yuv *, bool write, unsigned *pitch);

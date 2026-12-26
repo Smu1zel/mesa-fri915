@@ -28,6 +28,7 @@
 #include "util/u_math.h"
 #include "util/u_sampler.h"
 #include "util/u_simple_shaders.h"
+#include "frontend/winsys_handle.h"
 
 #include "i915/i915_resource.h"
 #include "i915/i915_screen.h"
@@ -116,7 +117,27 @@ static unsigned distance(const struct format *f, unsigned pitch, unsigned height
       }
    return sum;
 }
-struct umd_yuv *umd_yuv_create(struct pipe_screen *screen, D3DDDIFORMAT format, unsigned width, unsigned height)
+
+/* The display reads it by itself, so the kernel driver has to know it as a surface. */
+static struct i915_winsys_buffer *overlay_buffer(struct umd_runtime *rt, const struct umd_yuv *s, unsigned bytes)
+{
+   const struct umd_surface desc = {
+      .width = s->width, .height = s->height, .pitch = s->pitch, .bpp = s->f->bytes * 8, .format = s->f->format,
+      .bytes = bytes, .overlay = true,
+   };
+   struct winsys_handle h = {.type = WINSYS_HANDLE_TYPE_SHARED, .stride = s->pitch};
+   enum i915_winsys_buffer_tile tile;
+   unsigned stride;
+   const D3DKMT_HANDLE handle = umd_runtime_create(rt, &desc);
+   if (!handle) return NULL;
+   h.handle = (HANDLE)(uintptr_t)handle;
+   struct i915_winsys_buffer *b = s->ws->buffer_from_handle(s->ws, &h, DIV_ROUND_UP(bytes, s->pitch), &tile, &stride);
+   if (!b) umd_runtime_release(rt, handle);
+   return b;
+}
+
+struct umd_yuv *umd_yuv_create(struct umd_runtime *rt, struct pipe_screen *screen, D3DDDIFORMAT format, unsigned width,
+                               unsigned height, bool overlay)
 {
    const struct format *f = find_format(format);
    if (!f || !width || !height || width > 2048 || height > 2048) return NULL;
@@ -140,10 +161,25 @@ struct umd_yuv *umd_yuv_create(struct pipe_screen *screen, D3DDDIFORMAT format, 
       const struct plane p = plane_at(f, i, s->pitch, s->height);
       bytes = MAX2(bytes, p.offset + p.pitch * (i ? s->rows / 2 : s->rows));
    }
-   s->buffer = s->ws->buffer_create(s->ws, bytes, I915_NEW_TEXTURE);
+   s->buffer = overlay ? overlay_buffer(rt, s, bytes) : s->ws->buffer_create(s->ws, bytes, I915_NEW_TEXTURE);
    if (s->buffer) return s;
    free(s);
    return NULL;
+}
+
+struct i915_winsys_buffer *umd_yuv_buffer(const struct umd_yuv *s) { return s->buffer; }
+
+void umd_yuv_describe(const struct umd_yuv *s, IGFX_OVERLAY *o)
+{
+   o->Format = s->f->format == YUY2 ? IGFX_OVERLAY_YUY2 : s->f->format == UYVY ? IGFX_OVERLAY_UYVY : IGFX_OVERLAY_PLANAR;
+   o->Width = s->width;
+   o->Height = s->height;
+   o->Pitch = s->pitch;
+   if (o->Format != IGFX_OVERLAY_PLANAR) return;
+   const struct plane v = plane_at(s->f, 1, s->pitch, s->height), u = plane_at(s->f, 2, s->pitch, s->height);
+   o->OffsetU = u.offset;
+   o->OffsetV = v.offset;
+   o->ColorPitch = v.pitch;
 }
 
 void umd_yuv_destroy(struct umd_yuv *s)
@@ -965,7 +1001,7 @@ static struct umd_yuv *weave(struct umd_blender *b, struct umd_yuv *now, struct 
    if (!b->field_fs[source] && !(b->field_fs[source] = field_shader(b->pipe, source))) return NULL;
    if (!b->frame || b->frame->width != now->width || b->frame->height != now->height) {
       umd_yuv_destroy(b->frame);
-      if (!(b->frame = umd_yuv_create(b->screen, AYUV, now->width, now->height))) return NULL;
+      if (!(b->frame = umd_yuv_create(NULL, b->screen, AYUV, now->width, now->height, false))) return NULL;
    }
 
    /* Changes up to 4 of 255 are noise, and from 20 on the rows are all interpolated. Before

@@ -170,6 +170,7 @@ D3DKMT_HANDLE umd_runtime_create(struct umd_runtime *r, const struct umd_surface
       .Pitch = s->pitch, .BitsPerPixel = s->bpp, .Format = s->format,
       .Size = (s->bytes + 4095u) & ~4095u, .IsPrimary = s->primary,
       .RefreshNumerator = s->refresh[0], .RefreshDenominator = s->refresh[1],
+      .Overlay = s->overlay,
    };
    D3DDDI_ALLOCATIONINFO info[2] = {{0}}; /* Room for the longer Windows 7 form */
    D3DDDICB_ALLOCATE a = {.hResource = s->resource};
@@ -409,6 +410,58 @@ static int wait(void *ptr)
    if (!lock(r, handle, I915_LOCK_READ)) return 0;
    r->completed = r->submitted;
    return unlock(r, handle);
+}
+
+static D3DDDI_KERNELOVERLAYINFO overlay_info(D3DKMT_HANDLE surface, const RECT *to, const RECT *from, IGFX_OVERLAY *o)
+{
+   return (D3DDDI_KERNELOVERLAYINFO){
+      .hAllocation = surface, .DstRect = {to->left, to->top, to->right, to->bottom},
+      .SrcRect = {from->left, from->top, from->right, from->bottom},
+      .pPrivateDriverData = o, .PrivateDriverDataSize = sizeof(*o),
+   };
+}
+
+HRESULT umd_runtime_create_overlay(struct umd_runtime *r, unsigned source, D3DKMT_HANDLE surface, const RECT *to,
+                                   const RECT *from, IGFX_OVERLAY *o, D3DKMT_HANDLE *overlay)
+{
+   D3DDDICB_CREATEOVERLAY a = {.VidPnSourceId = source, .OverlayInfo = overlay_info(surface, to, from, o)};
+   umd_runtime_enter(r);
+   const HRESULT hr = r->cb.pfnCreateOverlayCb(r->device, &a);
+   umd_runtime_leave(r);
+   *overlay = a.hKernelOverlay;
+   check(r, "CreateOverlay", hr);
+   return hr;
+}
+
+HRESULT umd_runtime_update_overlay(struct umd_runtime *r, D3DKMT_HANDLE overlay, D3DKMT_HANDLE surface,
+                                   const RECT *to, const RECT *from, IGFX_OVERLAY *o)
+{
+   const D3DDDICB_UPDATEOVERLAY a = {overlay, overlay_info(surface, to, from, o)};
+   umd_runtime_enter(r);
+   const HRESULT hr = r->cb.pfnUpdateOverlayCb(r->device, &a);
+   umd_runtime_leave(r);
+   check(r, "UpdateOverlay", hr);
+   return hr;
+}
+
+HRESULT umd_runtime_flip_overlay(struct umd_runtime *r, D3DKMT_HANDLE overlay, D3DKMT_HANDLE surface, IGFX_OVERLAY *o)
+{
+   const D3DDDICB_FLIPOVERLAY a = {overlay, surface, o, sizeof(*o)};
+   umd_runtime_enter(r);
+   const HRESULT hr = r->cb.pfnFlipOverlayCb(r->device, &a);
+   umd_runtime_leave(r);
+   check(r, "FlipOverlay", hr);
+   return hr;
+}
+
+HRESULT umd_runtime_destroy_overlay(struct umd_runtime *r, D3DKMT_HANDLE overlay)
+{
+   const D3DDDICB_DESTROYOVERLAY a = {overlay};
+   umd_runtime_enter(r);
+   const HRESULT hr = r->cb.pfnDestroyOverlayCb(r->device, &a);
+   umd_runtime_leave(r);
+   check(r, "DestroyOverlay", hr);
+   return hr;
 }
 
 HANDLE umd_runtime_context(struct umd_runtime *r) { return r->ctx.hContext; }

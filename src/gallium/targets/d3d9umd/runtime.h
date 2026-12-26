@@ -15,7 +15,7 @@ struct umd_surface {
    HANDLE resource;
    unsigned width, height, pitch, bpp, format;
    unsigned bytes; /* At least height * pitch */
-   bool primary;
+   bool primary, overlay;
    unsigned source;
    unsigned refresh[2]; /* Of a primary, as a fraction that has to stay as it is */
 };
@@ -39,6 +39,13 @@ void umd_runtime_picture(struct umd_runtime *, D3DKMT_HANDLE original, unsigned 
  * comes first. */
 bool umd_runtime_decode(struct umd_runtime *, const uint32_t *words, unsigned count, const IGFX_EXEC_VIDEO *,
                         const D3DKMT_HANDLE *handles, unsigned nr_handles);
+/* The kernel driver keeps an overlay until it is destroyed. */
+HRESULT umd_runtime_create_overlay(struct umd_runtime *, unsigned source, D3DKMT_HANDLE surface, const RECT *to,
+                                   const RECT *from, IGFX_OVERLAY *, D3DKMT_HANDLE *overlay);
+HRESULT umd_runtime_update_overlay(struct umd_runtime *, D3DKMT_HANDLE overlay, D3DKMT_HANDLE surface,
+                                   const RECT *to, const RECT *from, IGFX_OVERLAY *);
+HRESULT umd_runtime_flip_overlay(struct umd_runtime *, D3DKMT_HANDLE overlay, D3DKMT_HANDLE surface, IGFX_OVERLAY *);
+HRESULT umd_runtime_destroy_overlay(struct umd_runtime *, D3DKMT_HANDLE overlay);
 /* Only one thread at a time may call back into Direct3D for a device. */
 void umd_runtime_enter(struct umd_runtime *);
 void umd_runtime_leave(struct umd_runtime *);
