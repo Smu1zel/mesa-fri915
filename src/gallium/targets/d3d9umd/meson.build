@@ -6,9 +6,17 @@ foreach dir : get_option('gallium-d3d9umd-kit-include')
   kit_include += ['-idirafter', dir]
 endforeach
 
+# The version comes from the package that the driver belongs to.
+umd_version = import('windows').compile_resources(
+  'igfxumd32.rc',
+  include_directories : include_directories('.'),
+  args : ['-I' + get_option('gallium-d3d9umd-kmd-include')],
+  depend_files : [get_option('gallium-d3d9umd-kmd-include') / 'igfx_version.h'],
+)
+
 libigfxumd = shared_library(
   'igfxumd32',
-  ['umd.c', 'runtime.c', 'video.c'],
+  ['umd.c', 'runtime.c', 'video.c', umd_version],
   vs_module_defs : 'igfxumd32.def',
   include_directories : [
     inc_d3d9, inc_include, inc_src, inc_gallium, inc_gallium_aux,

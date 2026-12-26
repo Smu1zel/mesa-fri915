@@ -4,7 +4,10 @@
  *
  * The decoder takes what DXVA 2 calls ModeMPEG2_MoComp. The program reads the bitstream and
  * transforms the coefficients, the chip does the rest. The kernel driver knows the hardware
- * state, so a stream consists of macroblock commands and one IGFX_EXEC_VIDEO. */
+ * state, so a stream consists of macroblock commands and one IGFX_EXEC_VIDEO.
+ *
+ * The adaptive deinterlacer compares two pictures. Where nothing moved, it puts both fields
+ * together (weave). Elsewhere it calculates the missing rows from the ones next to them. */
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -29,6 +32,9 @@
 #include "i915/i915_resource.h"
 #include "i915/i915_screen.h"
 #include "i915/i915_winsys.h"
+
+/* The processor that looks at the picture before to deinterlace */
+static const GUID adaptive_device = {0xbb120ffa, 0xd36b, 0x4a3c, {0x8f, 0xe7, 0x7b, 0xc5, 0xb7, 0x63, 0x44, 0x20}};
 
 #define FOURCC(a, b, c, d) ((D3DDDIFORMAT)((a) | (b) << 8 | (c) << 16 | (UINT)(d) << 24))
 #define NV12 FOURCC('N', 'V', '1', '2')
@@ -98,6 +104,18 @@ static struct plane plane_at(const struct format *f, unsigned i, unsigned pitch,
    return (struct plane){pitch * height + (i - 1) * half * ((height + 1) / 2), half};
 }
 
+/* Rows of different planes that a shader reads together push each other out of the texture cache
+ * if they have the same place in a page. This is how far apart the planes are in that respect. */
+static unsigned distance(const struct format *f, unsigned pitch, unsigned height)
+{
+   unsigned sum = 0;
+   for (unsigned i = 1; i < f->nr_views; i++)
+      for (unsigned k = 0; k < i; k++) {
+         const unsigned gap = (plane_at(f, i, pitch, height).offset - plane_at(f, k, pitch, height).offset) % 4096;
+         sum += MIN2(gap, 4096 - gap);
+      }
+   return sum;
+}
 struct umd_yuv *umd_yuv_create(struct pipe_screen *screen, D3DDDIFORMAT format, unsigned width, unsigned height)
 {
    const struct format *f = find_format(format);
@@ -113,6 +131,10 @@ struct umd_yuv *umd_yuv_create(struct pipe_screen *screen, D3DDDIFORMAT format, 
    s->rows = f->format == IMC3 ? align(height, 32) : align(height, 2);
    s->pitch = IgfxPitch(align(width, f->format == IMC3 ? 16 : 2) * f->bytes);
    if (f->format == YV12) s->pitch = align(s->pitch, 128);
+   for (unsigned i = 1, first = s->pitch; f->sy && i < 8; i++) {
+      const unsigned pitch = IgfxPitch(first + i * (f->format == YV12 ? 128 : 64));
+      if (distance(f, pitch, height) > distance(f, s->pitch, height)) s->pitch = pitch;
+   }
    unsigned bytes = s->pitch * s->rows;
    for (unsigned i = 0; f->sy && i < 3; i++) {
       const struct plane p = plane_at(f, i, s->pitch, s->height);
@@ -502,10 +524,12 @@ enum source { PLANAR, SEMI_PLANAR, PACKED_YUYV, PACKED_UYVY, WHOLE, PALETTE, SOU
 struct umd_blender {
    struct pipe_screen *screen;
    struct pipe_context *pipe;
-   void *vs, *fs[SOURCES], *elements, *raster, *depth, *opaque, *blend, *nearest, *linear;
+   void *vs, *fs[SOURCES], *field_fs[SOURCES], *elements, *raster, *depth, *opaque, *blend, *nearest, *linear;
+   struct umd_yuv *frame; /* The last one of the adaptive deinterlacer */
 };
 
-struct vertex { float position[4], luma[4], chroma[4]; };
+enum { COORDS = 5, VIEWS = 12, CONSTANTS = 5 };
+struct vertex { float position[4], coords[COORDS][4]; };
 
 static const char *const fetch[SOURCES] = {
    [PLANAR] =
@@ -541,6 +565,18 @@ static const char *const fetch[SOURCES] = {
       "MOV TEMP[0].w, TEMP[2].xxxx\n",
 };
 
+static void *compile(struct pipe_context *pipe, const char *text)
+{
+   struct tgsi_token tokens[2000];
+   if (!tgsi_text_translate(text, tokens, ARRAY_SIZE(tokens))) {
+      umd_log("Video shader: %s", text);
+      return NULL;
+   }
+   struct pipe_shader_state state;
+   pipe_shader_state_from_tgsi(&state, tokens);
+   return pipe->create_fs_state(pipe, &state);
+}
+
 static void *shader(struct pipe_context *pipe, enum source source)
 {
    static const char head[] =
@@ -563,15 +599,65 @@ static void *shader(struct pipe_context *pipe, enum source source)
       "MOV_SAT OUT[0], TEMP[1]\n"
       "END\n";
    char text[2000];
-   struct tgsi_token tokens[1000];
    snprintf(text, sizeof(text), "%s%s%s", head, fetch[source], tail);
-   if (!tgsi_text_translate(text, tokens, ARRAY_SIZE(tokens))) {
-      umd_log("Video shader %d", source);
-      return NULL;
+   return compile(pipe, text);
+}
+
+/* Calculates the rows between those of a field. Where neither field has changed since the
+ * picture before, the other field has them. Elsewhere they are the mean of the rows above and
+ * below. The textures are this field and the other one of this picture, then of the one before. */
+static void *field_shader(struct pipe_context *pipe, enum source source)
+{
+   const unsigned nr = source == PLANAR ? 3 : source == WHOLE ? 1 : 2;
+   const char *const y = source == PACKED_UYVY ? "wwww" : "xxxx";
+   static const char *const uv[] = {
+      [SEMI_PLANAR] = "xwww", [PACKED_YUYV] = "ywww", [PACKED_UYVY] = "zxxx", [WHOLE] = "yzzz",
+   };
+   static const struct { unsigned to, place, field; } luma[] = {{0, 0, 0}, {1, 1, 0}, {2, 0, 2}, {3, 1, 2}, {4, 2, 1}, {5, 2, 3}},
+                                                      chroma[] = {{6, 3, 0}, {8, 4, 1}, {10, 4, 3}, {12, 3, 2}};
+   char text[4000];
+   unsigned n = 0;
+#define ADD(...) n += snprintf(text + n, sizeof(text) - n, __VA_ARGS__)
+   ADD("FRAG\n");
+   for (unsigned i = 0; i < COORDS; i++) ADD("DCL IN[%u], GENERIC[%u], LINEAR\n", i, i);
+   ADD("DCL OUT[0], COLOR\nDCL SAMP[0..%u]\nDCL CONST[0][0]\nDCL TEMP[0..15]\nIMM[0] FLT32 {1.0, 0.5, 0.0, 0.0}\n", 4 * nr - 1);
+   for (unsigned i = 0; i < ARRAY_SIZE(luma); i++)
+      ADD("TEX TEMP[%u], IN[%u], SAMP[%u], 2D\n", luma[i].to, luma[i].place, luma[i].field * nr);
+   for (unsigned i = 0; i < ARRAY_SIZE(chroma); i++)
+      for (unsigned plane = 0; plane < (source == PLANAR ? 2 : 1); plane++)
+         ADD("TEX TEMP[%u], IN[%u], SAMP[%u], 2D\n", chroma[i].to + plane, chroma[i].place,
+             chroma[i].field * nr + (source == WHOLE ? 0 : 1 + plane));
+   for (unsigned i = 0; i < ARRAY_SIZE(chroma); i++) {
+      if (source == PLANAR) ADD("MOV TEMP[%u].y, TEMP[%u].xxxx\n", chroma[i].to, chroma[i].to + 1);
+      else ADD("MOV TEMP[%u].xy, TEMP[%u].%s\n", chroma[i].to, chroma[i].to, uv[source]);
    }
-   struct pipe_shader_state state;
-   pipe_shader_state_from_tgsi(&state, tokens);
-   return pipe->create_fs_state(pipe, &state);
+   /* The largest change */
+   ADD("ADD TEMP[14].x, TEMP[0].%s, -TEMP[2].%s\n", y, y);
+   ADD("ADD TEMP[14].y, TEMP[1].%s, -TEMP[3].%s\n", y, y);
+   ADD("ADD TEMP[14].zw, TEMP[8].xxxy, -TEMP[10].xxxy\n");
+   ADD("ADD TEMP[15].x, TEMP[4].%s, -TEMP[5].%s\n", y, y);
+   ADD("ADD TEMP[15].zw, TEMP[6].xxxy, -TEMP[12].xxxy\n"
+       "MOV TEMP[15].y, IMM[0].zzzz\n"
+       "MAX TEMP[14], TEMP[14], -TEMP[14]\n"
+       "MAX TEMP[15], TEMP[15], -TEMP[15]\n"
+       "MAX TEMP[14], TEMP[14], TEMP[15]\n"
+       "MAX TEMP[14].xy, TEMP[14].xyyy, TEMP[14].zwww\n"
+       "MAX TEMP[14].x, TEMP[14].xxxx, TEMP[14].yyyy\n"
+       "MAD_SAT TEMP[14].w, TEMP[14].xxxx, CONST[0][0].xxxx, CONST[0][0].yyyy\n");
+   ADD("ADD TEMP[0].x, TEMP[0].%s, TEMP[1].%s\n", y, y);
+   ADD("MUL TEMP[0].x, TEMP[0].xxxx, IMM[0].yyyy\n"
+       "MOV TEMP[0].yz, TEMP[6].xxyy\n");
+   ADD("MOV TEMP[1].x, TEMP[4].%s\n", y);
+   ADD("MOV TEMP[1].yz, TEMP[8].xxyy\n");
+   ADD("MOV TEMP[2].x, TEMP[5].%s\n", y);
+   ADD("MOV TEMP[2].yz, TEMP[10].xxyy\n"
+       "LRP TEMP[1].xyz, CONST[0][0].zzzz, TEMP[1], TEMP[2]\n"
+       "LRP TEMP[0].xyz, TEMP[14].wwww, TEMP[0], TEMP[1]\n"
+       "MOV TEMP[0].w, IMM[0].xxxx\n"
+       "MOV OUT[0], TEMP[0]\n"
+       "END\n");
+#undef ADD
+   return compile(pipe, text);
 }
 
 struct umd_blender *umd_blender_create(struct pipe_screen *screen)
@@ -584,10 +670,11 @@ struct umd_blender *umd_blender_create(struct pipe_screen *screen)
       free(b);
       return NULL;
    }
-   static const enum tgsi_semantic names[] = {TGSI_SEMANTIC_POSITION, TGSI_SEMANTIC_GENERIC, TGSI_SEMANTIC_GENERIC};
-   static const unsigned indices[] = {0, 0, 1};
-   struct pipe_vertex_element e[3] = {{0}};
-   for (unsigned i = 0; i < 3; i++) {
+   enum tgsi_semantic names[1 + COORDS] = {TGSI_SEMANTIC_POSITION};
+   unsigned indices[1 + COORDS] = {0};
+   struct pipe_vertex_element e[1 + COORDS] = {{0}};
+   for (unsigned i = 0; i < ARRAY_SIZE(e); i++) {
+      if (i) names[i] = TGSI_SEMANTIC_GENERIC, indices[i] = i - 1;
       e[i].src_offset = i * 16;
       e[i].src_format = PIPE_FORMAT_R32G32B32A32_FLOAT;
       e[i].src_stride = sizeof(struct vertex);
@@ -602,8 +689,8 @@ struct umd_blender *umd_blender_create(struct pipe_screen *screen)
       .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE, .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
       .min_img_filter = PIPE_TEX_FILTER_NEAREST, .mag_img_filter = PIPE_TEX_FILTER_NEAREST,
    };
-   b->vs = util_make_vertex_passthrough_shader(pipe, 3, names, indices, false);
-   b->elements = pipe->create_vertex_elements_state(pipe, 3, e);
+   b->vs = util_make_vertex_passthrough_shader(pipe, ARRAY_SIZE(e), names, indices, false);
+   b->elements = pipe->create_vertex_elements_state(pipe, ARRAY_SIZE(e), e);
    b->raster = pipe->create_rasterizer_state(pipe, &raster);
    b->depth = pipe->create_depth_stencil_alpha_state(pipe, &depth);
    blend.rt[0].colormask = PIPE_MASK_RGBA;
@@ -632,8 +719,11 @@ void umd_blender_destroy(struct umd_blender *b)
    pipe->set_vertex_buffers(pipe, 0, NULL);
    pipe->bind_fs_state(pipe, NULL);
    pipe->bind_vs_state(pipe, NULL);
-   for (unsigned i = 0; i < SOURCES; i++)
+   for (unsigned i = 0; i < SOURCES; i++) {
       if (b->fs[i]) pipe->delete_fs_state(pipe, b->fs[i]);
+      if (b->field_fs[i]) pipe->delete_fs_state(pipe, b->field_fs[i]);
+   }
+   umd_yuv_destroy(b->frame);
    if (b->vs) pipe->delete_vs_state(pipe, b->vs);
    pipe->delete_vertex_elements_state(pipe, b->elements);
    pipe->delete_rasterizer_state(pipe, b->raster);
@@ -721,68 +811,27 @@ static struct pipe_resource *new_palette(struct umd_blender *b, const DXVADDI_AY
    return r;
 }
 
-/* Everything that the rectangle inside of clip shows */
-static HRESULT draw(struct umd_blender *b, const struct umd_picture *target, const RECT *clip, const struct draw *q)
+/* A rectangle with everything that its shader needs */
+struct job {
+   struct umd_picture target;
+   struct vertex v[4];
+   void *fs, *blend, *samplers[2]; /* For views of luma and of chroma */
+   float constants[CONSTANTS][4];
+   struct pipe_resource *views[VIEWS];
+   unsigned nr, group;    /* Every group of views begins with a luma one. */
+   unsigned level, layer; /* Of the first view. The others only have one. */
+};
+
+static void run(struct umd_blender *b, const struct job *j)
 {
    struct pipe_context *pipe = b->pipe;
-   struct pipe_resource *views[3] = {NULL}, *palette = NULL;
-   struct umd_yuv *yuv = q->source.yuv;
-   const float sw = q->from.right - q->from.left, sh = q->from.bottom - q->from.top;
-   const float dw = q->to.right - q->to.left, dh = q->to.bottom - q->to.top;
-   const float x0 = MAX2(q->to.left, clip->left), x1 = MIN2(q->to.right, clip->right);
-   const float y0 = MAX2(q->to.top, clip->top), y1 = MIN2(q->to.bottom, clip->bottom);
-   if (x0 >= x1 || y0 >= y1 || sw <= 0 || sh <= 0) return S_OK;
-
-   enum source source = WHOLE;
-   unsigned nr = 1, sx = 0, sy = 0;
-   if (!yuv) {
-      views[0] = q->source.rgb;
-   } else {
-      const D3DDDIFORMAT f = yuv->f->format;
-      source = f == NV12 ? SEMI_PLANAR : f == YUY2 ? PACKED_YUYV : f == UYVY ? PACKED_UYVY : f == AYUV ? WHOLE :
-               f == AI44 ? PALETTE : PLANAR;
-      nr = yuv->f->nr_views;
-      sx = yuv->f->sx;
-      sy = yuv->f->sy;
-      for (unsigned i = 0; i < nr; i++)
-         if (!(views[i] = view_of(yuv, q->part, i))) return E_OUTOFMEMORY;
-      if (source == PALETTE) {
-         if (!q->palette || !(palette = new_palette(b, q->palette))) return E_INVALIDARG;
-         views[nr++] = palette;
-      }
-   }
-   if (!b->fs[source] && !(b->fs[source] = shader(pipe, source))) {
-      pipe_resource_reference(&palette, NULL);
-      return E_FAIL;
-   }
-
-   const unsigned tw = u_minify(target->rgb->width0, target->level), th = u_minify(target->rgb->height0, target->level);
-   const float edges[2][2] = {{x0, x1}, {y0, y1}};
-   struct vertex v[4];
-   for (unsigned i = 0; i < 4; i++) {
-      const float x = edges[0][i & 1], y = edges[1][i >> 1];
-      const float px = q->from.left + (x - q->to.left) * sw / dw, py = q->from.top + (y - q->to.top) * sh / dh;
-      /* MPEG-2 puts the color samples of a row on the first of two pixels. */
-      float cx = sx ? px / 2 + (q->centered ? 0 : 0.25f) : px, cy = sy ? py / 2 : py, ly = py;
-      if (q->part != FRAME) {
-         const float shift = q->part == TOP ? 0.25f : -0.25f;
-         ly = ly / 2 + shift;
-         cy = cy / 2 + shift;
-      }
-      const struct pipe_resource *luma = views[0], *chroma = yuv && yuv->f->nr_views > 1 ? views[1] : views[0];
-      const unsigned level = yuv ? 0 : q->source.level;
-      v[i] = (struct vertex){
-         {2 * x / tw - 1, 2 * y / th - 1, 0.5f, 1},
-         {px / u_minify(luma->width0, level), ly / u_minify(luma->height0, level), 0, 1},
-         {cx / u_minify(chroma->width0, level), cy / u_minify(chroma->height0, level), 0, 1},
-      };
-   }
-
+   const unsigned tw = u_minify(j->target.rgb->width0, j->target.level);
+   const unsigned th = u_minify(j->target.rgb->height0, j->target.level);
    struct pipe_framebuffer_state fb = {.width = tw, .height = th, .nr_cbufs = 1};
-   fb.cbufs[0].texture = target->rgb;
-   fb.cbufs[0].format = target->rgb->format;
-   fb.cbufs[0].level = target->level;
-   fb.cbufs[0].first_layer = fb.cbufs[0].last_layer = target->layer;
+   fb.cbufs[0].texture = j->target.rgb;
+   fb.cbufs[0].format = j->target.rgb->format;
+   fb.cbufs[0].level = j->target.level;
+   fb.cbufs[0].first_layer = fb.cbufs[0].last_layer = j->target.layer;
    pipe->set_framebuffer_state(pipe, &fb);
    const struct pipe_viewport_state view = {
       .scale = {tw / 2.0f, th / 2.0f, 0.5f}, .translate = {tw / 2.0f, th / 2.0f, 0.5f},
@@ -790,39 +839,31 @@ static HRESULT draw(struct umd_blender *b, const struct umd_picture *target, con
       .swizzle_z = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z, .swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W,
    };
    pipe->set_viewport_states(pipe, 0, 1, &view);
-   pipe->bind_blend_state(pipe, q->blend ? b->blend : b->opaque);
+   pipe->bind_blend_state(pipe, j->blend);
    pipe->bind_depth_stencil_alpha_state(pipe, b->depth);
    pipe->bind_rasterizer_state(pipe, b->raster);
    pipe->bind_vertex_elements_state(pipe, b->elements);
    pipe->bind_vs_state(pipe, b->vs);
-   pipe->bind_fs_state(pipe, b->fs[source]);
-
-   float constants[5][4] = {{0}};
-   memcpy(constants, q->matrix, sizeof(q->matrix));
-   constants[3][0] = q->alpha[0];
-   constants[3][1] = q->alpha[1];
-   constants[4][0] = 255 / 16.0f;
-   constants[4][1] = 0.5f / 16;
-   constants[4][2] = 1 / 15.0f;
-   const struct pipe_constant_buffer cb = {.buffer_size = sizeof(constants), .user_buffer = constants};
+   pipe->bind_fs_state(pipe, j->fs);
+   const struct pipe_constant_buffer cb = {.buffer_size = sizeof(j->constants), .user_buffer = j->constants};
    pipe->set_constant_buffer(pipe, MESA_SHADER_FRAGMENT, 0, &cb);
 
-   struct pipe_sampler_view *sv[3] = {NULL};
-   void *samplers[3];
-   for (unsigned i = 0; i < nr; i++) {
+   struct pipe_sampler_view *sv[VIEWS] = {NULL};
+   void *samplers[VIEWS];
+   for (unsigned i = 0; i < j->nr; i++) {
       struct pipe_sampler_view t;
-      u_sampler_view_default_template(&t, views[i], views[i]->format);
-      if (!yuv) {
-         t.u.tex.first_level = t.u.tex.last_level = q->source.level;
-         t.u.tex.first_layer = t.u.tex.last_layer = q->source.layer;
+      u_sampler_view_default_template(&t, j->views[i], j->views[i]->format);
+      if (!i) {
+         t.u.tex.first_level = t.u.tex.last_level = j->level;
+         t.u.tex.first_layer = t.u.tex.last_layer = j->layer;
       }
-      sv[i] = pipe->create_sampler_view(pipe, views[i], &t);
-      samplers[i] = q->linear && source != PALETTE ? b->linear : b->nearest;
+      sv[i] = pipe->create_sampler_view(pipe, j->views[i], &t);
+      samplers[i] = j->samplers[i % j->group > 0];
    }
-   pipe->bind_sampler_states(pipe, MESA_SHADER_FRAGMENT, 0, nr, samplers);
-   pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT, 0, nr, 0, sv);
+   pipe->bind_sampler_states(pipe, MESA_SHADER_FRAGMENT, 0, j->nr, samplers);
+   pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT, 0, j->nr, 0, sv);
 
-   const struct pipe_vertex_buffer vb = {.is_user_buffer = true, .buffer.user = v};
+   const struct pipe_vertex_buffer vb = {.is_user_buffer = true, .buffer.user = j->v};
    pipe->set_vertex_buffers(pipe, 1, &vb);
    const struct pipe_draw_info info = {
       .mode = MESA_PRIM_TRIANGLE_STRIP, .instance_count = 1, .index_bounds_valid = true, .max_index = 3,
@@ -831,8 +872,141 @@ static HRESULT draw(struct umd_blender *b, const struct umd_picture *target, con
    pipe->draw_vbo(pipe, &info, 0, NULL, &all, 1);
 
    pipe->set_vertex_buffers(pipe, 0, NULL);
-   pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT, 0, 0, nr, NULL);
-   for (unsigned i = 0; i < nr; i++) pipe_sampler_view_reference(&sv[i], NULL);
+   pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT, 0, 0, j->nr, NULL);
+   for (unsigned i = 0; i < j->nr; i++) pipe_sampler_view_reference(&sv[i], NULL);
+}
+
+static enum source source_of(const struct umd_yuv *s)
+{
+   const D3DDDIFORMAT f = s->f->format;
+   return f == NV12 ? SEMI_PLANAR : f == YUY2 ? PACKED_YUYV : f == UYVY ? PACKED_UYVY : f == AYUV ? WHOLE :
+          f == AI44 ? PALETTE : PLANAR;
+}
+
+/* From a row of the frame, or of its color samples, to one of the field */
+static float in_field(unsigned part, float y) { return part == FRAME ? y : y / 2 + (part == TOP ? 0.25f : -0.25f); }
+
+static void *plain_shader(struct umd_blender *b, enum source source)
+{
+   if (!b->fs[source]) b->fs[source] = shader(b->pipe, source);
+   return b->fs[source];
+}
+
+/* Larger pictures take longer than a field is on the screen. Intel's driver has a separate
+ * switch for them, too. A field of the result also needs twice its pitch. */
+static bool can_weave(unsigned width, unsigned height) { return width <= 768 && height <= 576; }
+
+/* A frame for the time of one field of a picture, as Y, U, V. It has the rows of this field and
+ * calculates the others. Then it can be scaled like any other picture. */
+static struct umd_yuv *weave(struct umd_blender *b, struct umd_yuv *now, struct umd_yuv *before, unsigned part,
+                             const RECT *from, bool second)
+{
+   const enum source source = source_of(now);
+   const unsigned other = part == TOP ? BOTTOM : TOP, nr = now->f->nr_views, sx = now->f->sx, sy = now->f->sy;
+   if (!can_weave(now->width, now->height)) return NULL;
+   if (!b->field_fs[source] && !(b->field_fs[source] = field_shader(b->pipe, source))) return NULL;
+   if (!b->frame || b->frame->width != now->width || b->frame->height != now->height) {
+      umd_yuv_destroy(b->frame);
+      if (!(b->frame = umd_yuv_create(b->screen, AYUV, now->width, now->height))) return NULL;
+   }
+
+   /* Changes up to 4 of 255 are noise, and from 20 on the rows are all interpolated. Before
+    * its second field is on the screen, a picture is between two others of that field.
+    * Color has rows between those of its samples, brightness only if both share a texture. */
+   struct job j[2] = {
+      {.fs = b->field_fs[source], .nr = 4 * nr, .constants = {{255 / 16.0f, -4 / 16.0f, second ? 1 : 0.5f}}},
+      {.fs = plain_shader(b, source), .nr = nr, .constants = {{1}, {0, 1}, {0, 0, 1}, {0, 1}}},
+   };
+   if (!j[1].fs) return NULL;
+   for (unsigned n = 0; n < 2; n++) {
+      j[n].group = nr;
+      j[n].blend = b->opaque;
+      j[n].samplers[0] = nr > 1 ? b->nearest : b->linear;
+      j[n].samplers[1] = b->linear;
+      if (!(j[n].target.rgb = view_of(b->frame, n ? part : other, 0))) return NULL;
+      for (unsigned i = 0; i < j[n].nr; i++)
+         if (!(j[n].views[i] = view_of(i / nr < 2 ? now : before, i / nr & 1 ? other : part, i % nr))) return NULL;
+   }
+   const struct pipe_resource *luma[2] = {j[0].views[0], j[0].views[nr]};
+   const struct pipe_resource *chroma[2] = {nr > 1 ? j[0].views[1] : luma[0], nr > 1 ? j[0].views[nr + 1] : luma[1]};
+
+   for (unsigned n = 0; n < 2; n++) {
+      const float width = now->width, height = j[n].target.rgb->height0;
+      /* The filter of the last step reads one more pixel on every side. */
+      const float edges[2][2] = {{MAX2(from->left - 2, 0), MIN2(from->right + 2, width)},
+                                 {MAX2(from->top / 2 - 2, 0), MIN2(from->bottom / 2 + 2, height)}};
+      for (unsigned i = 0; i < 4; i++) {
+         const float x = edges[0][i & 1], y = edges[1][i >> 1], row = 2 * y + ((n ? part : other) == BOTTOM) - 0.5f;
+         const float u = x / width, c = (sx ? x / 2 + 0.25f : x) / chroma[0]->width0, cy = sy ? row / 2 : row;
+         const float middle = in_field(part, row), color = in_field(part, cy) / chroma[0]->height0;
+         struct vertex *v = &j[n].v[i];
+         *v = (struct vertex){{2 * x / width - 1, 2 * y / height - 1, 0.5f, 1}};
+         const float places[2][COORDS][2] = {
+            {{u, (middle - 0.5f) / luma[0]->height0}, {u, (middle + 0.5f) / luma[0]->height0}, {u, y / luma[1]->height0},
+             {c, color}, {c, in_field(other, cy) / chroma[1]->height0}},
+            {{u, middle / luma[0]->height0}, {c, color}},
+         };
+         for (unsigned k = 0; k < COORDS; k++) {
+            memcpy(v->coords[k], places[n][k], sizeof(places[n][k]));
+            v->coords[k][3] = 1;
+         }
+      }
+      run(b, &j[n]);
+   }
+   return b->frame;
+}
+/* Everything that the rectangle inside of clip shows */
+static HRESULT draw(struct umd_blender *b, const struct umd_picture *target, const RECT *clip, const struct draw *q)
+{
+   struct pipe_resource *palette = NULL;
+   struct umd_yuv *yuv = q->source.yuv;
+   const float sw = q->from.right - q->from.left, sh = q->from.bottom - q->from.top;
+   const float dw = q->to.right - q->to.left, dh = q->to.bottom - q->to.top;
+   const float x0 = MAX2(q->to.left, clip->left), x1 = MIN2(q->to.right, clip->right);
+   const float y0 = MAX2(q->to.top, clip->top), y1 = MIN2(q->to.bottom, clip->bottom);
+   if (x0 >= x1 || y0 >= y1 || sw <= 0 || sh <= 0) return S_OK;
+
+   struct job j = {.target = *target, .blend = q->blend ? b->blend : b->opaque, .nr = 1, .group = 1};
+   const enum source source = yuv ? source_of(yuv) : WHOLE;
+   const unsigned sx = yuv ? yuv->f->sx : 0, sy = yuv ? yuv->f->sy : 0;
+   j.samplers[0] = j.samplers[1] = q->linear && source != PALETTE ? b->linear : b->nearest;
+   if (!yuv) {
+      j.views[0] = q->source.rgb;
+      j.level = q->source.level;
+      j.layer = q->source.layer;
+   } else {
+      j.nr = yuv->f->nr_views;
+      for (unsigned i = 0; i < j.nr; i++)
+         if (!(j.views[i] = view_of(yuv, q->part, i))) return E_OUTOFMEMORY;
+      if (source == PALETTE) {
+         if (!q->palette || !(palette = new_palette(b, q->palette))) return E_INVALIDARG;
+         j.views[j.nr++] = palette;
+      }
+   }
+   if (!(j.fs = plain_shader(b, source))) {
+      pipe_resource_reference(&palette, NULL);
+      return E_FAIL;
+   }
+   const struct pipe_resource *luma = j.views[0], *chroma = yuv && yuv->f->nr_views > 1 ? j.views[1] : luma;
+
+   const unsigned tw = u_minify(target->rgb->width0, target->level), th = u_minify(target->rgb->height0, target->level);
+   const float edges[2][2] = {{x0, x1}, {y0, y1}};
+   for (unsigned i = 0; i < 4; i++) {
+      const float x = edges[0][i & 1], y = edges[1][i >> 1];
+      const float px = q->from.left + (x - q->to.left) * sw / dw, py = q->from.top + (y - q->to.top) * sh / dh;
+      /* MPEG-2 puts the color samples of a row on the first of two pixels. */
+      const float cx = sx ? px / 2 + (q->centered ? 0 : 0.25f) : px, cy = in_field(q->part, sy ? py / 2 : py);
+      j.v[i] = (struct vertex){
+         {2 * x / tw - 1, 2 * y / th - 1, 0.5f, 1},
+         {{px / u_minify(luma->width0, j.level), in_field(q->part, py) / u_minify(luma->height0, j.level), 0, 1},
+          {cx / u_minify(chroma->width0, j.level), cy / u_minify(chroma->height0, j.level), 0, 1}},
+      };
+   }
+
+   memcpy(j.constants, q->matrix, sizeof(q->matrix));
+   memcpy(j.constants[3], q->alpha, sizeof(q->alpha));
+   memcpy(j.constants[4], (const float[]){255 / 16.0f, 0.5f / 16, 1 / 15.0f}, 3 * sizeof(float));
+   run(b, &j);
    pipe_resource_reference(&palette, NULL);
    return S_OK;
 }
@@ -872,15 +1046,25 @@ static unsigned field_at(const DXVADDI_VIDEOSAMPLE *s, REFERENCE_TIME now)
 HRESULT umd_blender_run(struct umd_blender *b, const GUID *device, const struct umd_picture *target,
                         const D3DDDIARG_VIDEOPROCESSBLT *arg, const struct umd_picture *samples)
 {
-   const bool bob = IsEqualGUID(device, &DXVADDI_VideoProcBobDevice);
+   const bool adaptive = IsEqualGUID(device, &adaptive_device);
+   const bool bob = adaptive || IsEqualGUID(device, &DXVADDI_VideoProcBobDevice);
    const float whole = fixed(arg->Alpha);
    HRESULT hr = S_OK;
    RECT clip = arg->TargetRect;
    clip_to(&clip, target);
    if (clip.left >= clip.right || clip.top >= clip.bottom) return S_OK;
 
+   /* The adaptive processor also gets the picture before, but only shows the one of this time. */
+   int shown = -1, before = -1;
+   for (unsigned i = 0; adaptive && i < arg->NumSrcSurfaces; i++) {
+      const DXVADDI_VIDEOSAMPLE *s = &arg->pSrcSurfaces[i];
+      if (s->SampleFormat.SampleFormat == DXVADDI_SampleSubStream || (shown >= 0 && s->Start > arg->TargetFrame)) continue;
+      before = shown;
+      shown = i;
+   }
+
    /* The background, unless the first picture hides it */
-   const DXVADDI_VIDEOSAMPLE *first = arg->NumSrcSurfaces ? arg->pSrcSurfaces : NULL;
+   const DXVADDI_VIDEOSAMPLE *first = arg->NumSrcSurfaces ? &arg->pSrcSurfaces[MAX2(shown, 0)] : NULL;
    if (!first || first->DstRect.left > clip.left || first->DstRect.top > clip.top || first->DstRect.right < clip.right ||
        first->DstRect.bottom < clip.bottom || fixed(first->PlanarAlpha) < 1 ||
        first->SampleFormat.SampleFormat == DXVADDI_SampleSubStream) {
@@ -905,6 +1089,7 @@ HRESULT umd_blender_run(struct umd_blender *b, const GUID *device, const struct 
       const DXVADDI_VIDEOSAMPLE *s = &arg->pSrcSurfaces[i];
       const struct umd_picture *p = &samples[i];
       const bool sub = s->SampleFormat.SampleFormat == DXVADDI_SampleSubStream;
+      if (adaptive && !sub && (int)i != shown) continue;
       const bool alpha = sub && (!p->yuv || p->yuv->f->format == AYUV || p->yuv->f->format == AI44);
       const float planar = SATURATE(fixed(s->PlanarAlpha));
       struct draw q = {
@@ -918,6 +1103,17 @@ HRESULT umd_blender_run(struct umd_blender *b, const GUID *device, const struct 
       q.alpha[1] = alpha ? 0 : q.blend ? planar : whole;
       color_matrix(q.matrix, s->SampleFormat, arg->DestFormat, p->yuv ? p->yuv->height : 0, !p->yuv,
                    sub ? NULL : &arg->ProcAmpValues);
+      /* Without the picture before, the rows are interpolated as in the simple processor. */
+      struct umd_yuv *old = q.part != FRAME && before >= 0 ? samples[before].yuv : NULL;
+      if (old && old != p->yuv && old->f == p->yuv->f && old->width == p->yuv->width && old->height == p->yuv->height &&
+          arg->pSrcSurfaces[before].Start < s->Start) {
+         const unsigned early = s->SampleFormat.SampleFormat == DXVADDI_SampleFieldInterleavedEvenFirst ? TOP : BOTTOM;
+         struct umd_yuv *frame = weave(b, p->yuv, old, q.part, &s->SrcRect, q.part != early);
+         if (frame) {
+            q.source.yuv = frame;
+            q.part = FRAME;
+         }
+      }
       hr = draw(b, target, &clip, &q);
    }
    b->pipe->flush(b->pipe, NULL, 0);
@@ -941,8 +1137,8 @@ bool umd_video_caps(const D3DDDIARG_GETCAPS *arg, bool decoder)
 {
    static const D3DDDIFORMAT rgb[] = {D3DDDIFMT_X8R8G8B8, D3DDDIFMT_A8R8G8B8}, target = IMC3;
    static const D3DDDIFORMAT substreams[] = {AYUV, AI44, D3DDDIFMT_A8R8G8B8};
-   /* Only YUV surfaces have views of a single field. */
-   const GUID processors[] = {DXVADDI_VideoProcProgressiveDevice, DXVADDI_VideoProcBobDevice};
+   /* Programs take the first one that fits. Only YUV surfaces have views of a single field. */
+   const GUID processors[] = {adaptive_device, DXVADDI_VideoProcBobDevice, DXVADDI_VideoProcProgressiveDevice};
    const DXVADDI_DECODEINPUT *in = arg->pInfo;
    /* Whole macroblocks. The commands have room for 127 of them side by side. */
    const unsigned columns = in && arg->Type >= D3DDDICAPS_GETDECODECOMPRESSEDBUFFERINFOCOUNT &&
@@ -984,9 +1180,10 @@ bool umd_video_caps(const D3DDDIARG_GETCAPS *arg, bool decoder)
    case D3DDDICAPS_GETVIDEOPROCESSORDEVICEGUIDCOUNT:
    case D3DDDICAPS_GETVIDEOPROCESSORDEVICEGUIDS: {
       const DXVADDI_VIDEODESC *video = arg->pInfo;
-      const unsigned n = video && umd_yuv_format(video->Format) ? 2 : 1;
+      const unsigned n = !video || !umd_yuv_format(video->Format) ? 1 :
+                         can_weave(video->SampleWidth, video->SampleHeight) ? 3 : 2;
       return arg->Type == D3DDDICAPS_GETVIDEOPROCESSORDEVICEGUIDCOUNT ? count(arg, n) :
-                                                                        give(arg, processors, n * sizeof(GUID));
+                                                                        give(arg, processors + 3 - n, n * sizeof(GUID));
    }
    case D3DDDICAPS_GETVIDEOPROCESSORRTFORMATCOUNT:
       return count(arg, ARRAY_SIZE(rgb));
@@ -998,10 +1195,12 @@ bool umd_video_caps(const D3DDDIARG_GETCAPS *arg, bool decoder)
       return give(arg, substreams, sizeof(substreams));
    case D3DDDICAPS_GETVIDEOPROCESSORCAPS: {
       const bool yuv = process && umd_yuv_format(process->VideoDesc.Format);
+      const bool adaptive = process && IsEqualGUID(process->pVideoProcGuid, &adaptive_device);
       const DXVADDI_VIDEOPROCESSORCAPS caps = {
          .InputPool = D3DDDIPOOL_NONLOCALVIDMEM,
          .OutputFormat = process ? process->RenderTargetFormat : D3DDDIFMT_X8R8G8B8,
-         .DeinterlaceTechnology = process && IsEqualGUID(process->pVideoProcGuid, &DXVADDI_VideoProcBobDevice) ?
+         .NumBackwardRefSamples = adaptive,
+         .DeinterlaceTechnology = adaptive ? DXVADDI_DEINTERLACETECH_PIXELADAPTIVE : process && IsEqualGUID(process->pVideoProcGuid, &DXVADDI_VideoProcBobDevice) ?
                                   DXVADDI_DEINTERLACETECH_BOBVERTICALSTRETCH : DXVADDI_DEINTERLACETECH_UNKNOWN,
          .ProcAmpControlCaps = yuv ? DXVADDI_PROCAMP_BRIGHTNESS | DXVADDI_PROCAMP_CONTRAST | DXVADDI_PROCAMP_HUE |
                                      DXVADDI_PROCAMP_SATURATION : DXVADDI_PROCAMP_NONE,

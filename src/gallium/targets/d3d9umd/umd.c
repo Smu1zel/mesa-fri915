@@ -356,6 +356,7 @@ static void read_formats(struct adapter *a)
       D3DFMT_X8R8G8B8, D3DFMT_A8R8G8B8, D3DFMT_R5G6B5, D3DFMT_X1R5G5B5, D3DFMT_A1R5G5B5,
       D3DFMT_A4R4G4B4, D3DFMT_X4R4G4B4, D3DFMT_X8B8G8R8, D3DFMT_A8B8G8R8, D3DFMT_A2R10G10B10,
       D3DFMT_L8, D3DFMT_A8, D3DFMT_A8L8, D3DFMT_L16, D3DFMT_G16R16, D3DFMT_V8U8, D3DFMT_Q8W8V8U8, D3DFMT_V16U16,
+      D3DFMT_X8L8V8U8, D3DFMT_A2W10V10U10,
       D3DFMT_DXT1, D3DFMT_DXT2, D3DFMT_DXT3, D3DFMT_DXT4, D3DFMT_DXT5,
       D3DFMT_D16, D3DFMT_D24X8, D3DFMT_D24S8,
    };
@@ -377,7 +378,8 @@ static void read_formats(struct adapter *a)
          if (util_format_srgb(pf) != pf &&
              usable(a, f, PIPE_TEXTURE_2D, PIPE_BIND_SAMPLER_VIEW, true))
             op |= FORMATOP_SRGBREAD;
-         const bool bump = f == D3DFMT_V8U8 || f == D3DFMT_Q8W8V8U8 || f == D3DFMT_V16U16;
+         const bool bump = f == D3DFMT_V8U8 || f == D3DFMT_Q8W8V8U8 || f == D3DFMT_V16U16 ||
+                           f == D3DFMT_X8L8V8U8 || f == D3DFMT_A2W10V10U10;
          if (bump && op) op |= FORMATOP_BUMPMAP;
          if (!packed && !bump && f != D3DFMT_L16 && f != D3DFMT_G16R16 &&
              usable(a, f, PIPE_TEXTURE_2D, PIPE_BIND_RENDER_TARGET, false)) {
