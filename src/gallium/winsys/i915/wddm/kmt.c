@@ -566,6 +566,7 @@ static int present(void *ptr, unsigned h, void *window, unsigned width, unsigned
 {
    struct device *d = ptr;
    D3DKMT_PRESENT p = {0};
+   p.Flags.Rotate = 1; /* If the screen is turned */
    RECT client;
    NTSTATUS status;
    unsigned generation;

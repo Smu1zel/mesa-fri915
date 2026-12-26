@@ -887,6 +887,7 @@ struct draw {
    struct umd_picture source;
    unsigned part;    /* FRAME, TOP or BOTTOM */
    RECT from, to;
+   unsigned turn;    /* Quarter turns counterclockwise. "to" and the clip rectangle have not been turned. */
    bool linear, blend, centered; /* Color samples between the pixels as in MPEG-1 */
    float matrix[3][4], alpha[2]; /* Factor for the alpha of the sample, and a constant */
    const DXVADDI_AYUVSAMPLE8 *palette;
@@ -1087,11 +1088,12 @@ static HRESULT draw(struct umd_blender *b, const struct umd_picture *target, con
    const float edges[2][2] = {{x0, x1}, {y0, y1}};
    for (unsigned i = 0; i < 4; i++) {
       const float x = edges[0][i & 1], y = edges[1][i >> 1];
+      const float places[4][2] = {{x, y}, {y, th - x}, {tw - x, th - y}, {tw - y, x}}, *at = places[q->turn];
       const float px = q->from.left + (x - q->to.left) * sw / dw, py = q->from.top + (y - q->to.top) * sh / dh;
       /* MPEG-2 puts the color samples of a row on the first of two pixels. */
       const float cx = sx ? px / 2 + (q->centered ? 0 : 0.25f) : px, cy = in_field(q->part, sy ? py / 2 : py);
       j.v[i] = (struct vertex){
-         {2 * x / tw - 1, 2 * y / th - 1, 0.5f, 1},
+         {2 * at[0] / tw - 1, 2 * at[1] / th - 1, 0.5f, 1},
          {{px / u_minify(luma->width0, j.level), in_field(q->part, py) / u_minify(luma->height0, j.level), 0, 1},
           {cx / u_minify(chroma->width0, j.level), cy / u_minify(chroma->height0, j.level), 0, 1}},
       };
@@ -1122,6 +1124,17 @@ HRESULT umd_blender_convert(struct umd_blender *b, const struct umd_picture *tar
    clip_to(&clip, target);
    color_matrix(q.matrix, any, any, source->yuv ? source->yuv->height : 0, !source->yuv, NULL);
    const HRESULT hr = draw(b, target, &clip, &q);
+   b->pipe->flush(b->pipe, NULL, 0);
+   return hr;
+}
+
+HRESULT umd_blender_turn(struct umd_blender *b, const struct umd_picture *target, const struct umd_picture *source, unsigned turn)
+{
+   struct draw q = {.source = *source, .turn = turn, .matrix = {{1}, {0, 1}, {0, 0, 1}}, .alpha = {0, 1}};
+   const unsigned width = u_minify(target->rgb->width0, target->level), height = u_minify(target->rgb->height0, target->level);
+   q.from = (RECT){0, 0, u_minify(source->rgb->width0, source->level), u_minify(source->rgb->height0, source->level)};
+   q.to = turn & 1 ? (RECT){0, 0, height, width} : (RECT){0, 0, width, height};
+   const HRESULT hr = draw(b, target, &q.to, &q);
    b->pipe->flush(b->pipe, NULL, 0);
    return hr;
 }

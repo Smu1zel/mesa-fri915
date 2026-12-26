@@ -78,6 +78,8 @@ HRESULT umd_blender_run(struct umd_blender *, const GUID *device, const struct u
 /* StretchRect to RGB */
 HRESULT umd_blender_convert(struct umd_blender *, const struct umd_picture *target, const RECT *to,
                             const struct umd_picture *source, const RECT *from, bool linear);
+/* A whole RGB picture, turned counterclockwise by a number of right angles */
+HRESULT umd_blender_turn(struct umd_blender *, const struct umd_picture *target, const struct umd_picture *source, unsigned turn);
 
 /* ---- Capabilities ---- */
 

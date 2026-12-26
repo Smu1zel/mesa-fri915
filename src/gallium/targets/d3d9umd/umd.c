@@ -114,6 +114,8 @@ struct device {
    struct umd_blender *blender; /* For video, made when needed */
    bool keys, keys_changed; /* Color keys of textures are on, their state is out of date */
    struct decoder *decoders;
+   /* On a turned screen: what the program draws into, and what is visible */
+   struct picture_of { struct resource *r; unsigned sub; } target, front;
 };
 
 enum kind { SYSTEM, TEXTURE, CUBE, VOLUME, DEPTH, VERTICES, INDICES, YUV, DECODER_INPUT };
@@ -130,6 +132,10 @@ struct resource {
    unsigned nr_nine;
    struct NineUnknown **nine; /* One per 2D texture, otherwise a single one */
    struct NineUnknown *shown; /* What the screen gets, see hide_buffer */
+   /* Of a fullscreen program on a turned screen. The program draws into upright pictures, and
+    * the screen gets these, which lie on their side or upside down. One per 2D texture. */
+   struct NineUnknown **turned;
+   unsigned turn; /* Quarter turns counterclockwise */
    bool looked; /* hide_buffer has seen it */
    uint8_t *data; /* Buffers */
    /* A buffer whose contents the program throws away continues in other memory, while
@@ -662,6 +668,8 @@ static void unbind(struct device *d, const struct resource *r)
 static void free_resource(struct device *d, struct resource *r)
 {
    unbind(d, r);
+   if (d->target.r == r) d->target.r = NULL;
+   if (d->front.r == r) d->front.r = NULL;
    if (r->locks) {
       for (unsigned i = 0; i < r->nr_info; i++) {
          if (r->locks[i].transfer) d->pipe->texture_unmap(d->pipe, r->locks[i].transfer);
@@ -675,6 +683,9 @@ static void free_resource(struct device *d, struct resource *r)
    for (unsigned i = 0; i < r->nr_nine; i++)
       if (r->nine[i]) NineUnknown_Release(r->nine[i]);
    if (r->shown) NineUnknown_Release(r->shown);
+   for (unsigned i = 0; r->turned && i < r->nr_nine; i++)
+      if (r->turned[i]) NineUnknown_Release(r->turned[i]);
+   free(r->turned);
    for (unsigned i = 0; r->yuv && i < r->nr_info; i++) {
       for (struct decoder *q = d->decoders; q; q = q->next) umd_decoder_forget(q->umd, r->yuv[i]);
       umd_yuv_destroy(r->yuv[i]);
@@ -799,11 +810,12 @@ static HRESULT create_linear(struct device *d, const struct resource *r, unsigne
                              const D3DDDIARG_CREATERESOURCE *arg, struct NineUnknown **out)
 {
    const D3DDDI_SURFACEINFO *s = &r->info[index * r->mips];
+   const unsigned width = r->turn & 1 ? s->Height : s->Width, height = r->turn & 1 ? s->Width : s->Height;
    const unsigned bpp = util_format_get_blocksizebits(r->pf);
    const struct umd_surface desc = {
       .resource = r->attached ? r->runtime : NULL,
-      .width = s->Width, .height = s->Height, .pitch = IgfxPitch(s->Width * bpp / 8),
-      .bytes = IgfxPitch(s->Width * bpp / 8) * align(s->Height, 8),
+      .width = width, .height = height, .pitch = IgfxPitch(width * bpp / 8),
+      .bytes = IgfxPitch(width * bpp / 8) * align(height, 8),
       .bpp = bpp, .format = r->format, .primary = r->flags.Primary,
       .overlay = r->flags.Overlay,
       .source = arg ? arg->VidPnSourceId : 0,
@@ -811,9 +823,16 @@ static HRESULT create_linear(struct device *d, const struct resource *r, unsigne
    };
    const D3DKMT_HANDLE handle = umd_runtime_create(d->rt, &desc);
    if (!handle) return D3DERR_OUTOFVIDEOMEMORY;
-   struct pipe_resource *res = import(d, r, handle, s->Width, s->Height, desc.pitch);
+   struct pipe_resource *res = import(d, r, handle, width, height, desc.pitch);
    if (!res) umd_runtime_release(d->rt, handle);
    return wrap_texture(d, r, out, res);
+}
+
+static HRESULT create_upright(struct device *d, struct resource *r, unsigned index)
+{
+   const D3DDDI_SURFACEINFO *s = &r->info[index];
+   return NineTexture9_new(d->nine, s->Width, s->Height, 1, nine_usage(r), r->format, D3DPOOL_DEFAULT,
+                           (struct NineTexture9 **)&r->nine[index], NULL);
 }
 
 static HRESULT create_texture(struct device *d, struct resource *r, unsigned index,
@@ -828,7 +847,9 @@ static HRESULT create_texture(struct device *d, struct resource *r, unsigned ind
                               nine_usage(r), r->format, D3DPOOL_DEFAULT,
                               (struct NineTexture9 **)&r->nine[index], NULL);
    }
-   return create_linear(d, r, index, arg, &r->nine[index]);
+   if (!r->turn) return create_linear(d, r, index, arg, &r->nine[index]);
+   const HRESULT hr = create_upright(d, r, index);
+   return FAILED(hr) ? hr : create_linear(d, r, index, arg, &r->turned[index]);
 }
 
 /* Gen 3 shows a flipped surface at the next vertical blank, and with one back buffer
@@ -891,13 +912,24 @@ static struct resource *new_resource(unsigned nr_info, unsigned nr_nine)
    return NULL;
 }
 
+static void turn_picture(struct device *d, struct resource *r, unsigned sub, bool back);
+static void turn_visible(struct device *d, struct resource *r, unsigned sub);
+
+static bool set_turn(struct resource *r, D3DDDI_ROTATION rotation)
+{
+   if (rotation < D3DDDI_ROTATION_90 || rotation > D3DDDI_ROTATION_270) return true;
+   r->turn = rotation - D3DDDI_ROTATION_IDENTITY;
+   r->turned = calloc(r->nr_nine, sizeof(*r->turned));
+   return r->turned != NULL;
+}
+
 static HRESULT APIENTRY create_resource(HANDLE h, D3DDDIARG_CREATERESOURCE *arg)
 {
    struct device *d = h;
    const D3DDDI_RESOURCEFLAGS f = arg->Flags;
-   TRACE("CreateResource format %d pool %d flags %08x surfaces %u mips %u %ux%ux%u", arg->Format,
+   TRACE("CreateResource format %d pool %d flags %08x surfaces %u mips %u %ux%ux%u rotation %d", arg->Format,
          arg->Pool, f.Value, arg->SurfCount, arg->MipLevels, arg->pSurfList[0].Width,
-         arg->pSurfList[0].Height, arg->pSurfList[0].Depth);
+         arg->pSurfList[0].Height, arg->pSurfList[0].Depth, arg->Rotation);
    if (!arg->SurfCount) return E_INVALIDARG;
    if (arg->MultisampleType > D3DDDIMULTISAMPLE_NONE) return D3DERR_NOTAVAILABLE;
 
@@ -912,6 +944,10 @@ static HRESULT APIENTRY create_resource(HANDLE h, D3DDDIARG_CREATERESOURCE *arg)
    r->mips = mips;
    r->attached = arg->Pool != D3DDDIPOOL_SYSTEMMEM && (f.SharedResource || f.Primary);
    r->colors = umd_overlay_colors;
+   if (d->rt && plain && f.Primary && !set_turn(r, arg->Rotation)) {
+      free_resource(d, r);
+      return E_OUTOFMEMORY;
+   }
 
    HRESULT hr = S_OK;
    const D3DDDI_SURFACEINFO *s = &r->info[0];
@@ -973,7 +1009,7 @@ static HRESULT APIENTRY open_resource(HANDLE h, D3DDDIARG_OPENRESOURCE *arg)
       umd_log("OpenResource: foreign allocation");
       return E_INVALIDARG;
    }
-   TRACE("OpenResource %ux%u pitch %u format %u", meta->Width, meta->Height, meta->Pitch, meta->Format);
+   TRACE("OpenResource %ux%u pitch %u format %u rotation %d", meta->Width, meta->Height, meta->Pitch, meta->Format, arg->Rotation);
    struct resource *r = new_resource(1, 1);
    if (!r) return E_OUTOFMEMORY;
    r->kind = TEXTURE;
@@ -985,11 +1021,16 @@ static HRESULT APIENTRY open_resource(HANDLE h, D3DDDIARG_OPENRESOURCE *arg)
       r->format = meta->BitsPerPixel == 16 ? D3DFMT_R5G6B5 : D3DFMT_X8R8G8B8;
       r->pf = d3d9_to_pipe_format_internal(r->format);
    }
-   r->info[0].Width = meta->Width;
-   r->info[0].Height = meta->Height;
    HRESULT hr = E_OUTOFMEMORY;
-   if (umd_runtime_adopt(d->rt, open->hAllocation, arg->hResource))
-      hr = wrap_texture(d, r, &r->nine[0], import(d, r, open->hAllocation, meta->Width, meta->Height, meta->Pitch));
+   if (set_turn(r, arg->Rotation) && umd_runtime_adopt(d->rt, open->hAllocation, arg->hResource))
+      hr = wrap_texture(d, r, r->turn ? &r->turned[0] : &r->nine[0],
+                        import(d, r, open->hAllocation, meta->Width, meta->Height, meta->Pitch));
+   r->info[0].Width = r->turn & 1 ? meta->Height : meta->Width;
+   r->info[0].Height = r->turn & 1 ? meta->Width : meta->Height;
+   if (r->turn && SUCCEEDED(hr) && SUCCEEDED(hr = create_upright(d, r, 0))) {
+      d->front = (struct picture_of){r, 0};
+      turn_picture(d, r, 0, true);
+   }
    if (FAILED(failed("OpenResource", hr))) {
       free_resource(d, r);
       return hr;
@@ -1154,6 +1195,7 @@ static HRESULT APIENTRY unlock_resource(HANDLE h, const D3DDDIARG_UNLOCK *arg)
       align_free(l->copy);
       l->copy = NULL;
    }
+   if (l->write) turn_visible(d, r, arg->SubResourceIndex);
    return S_OK;
 }
 
@@ -1287,7 +1329,7 @@ static HRESULT slow_blt(struct device *d, const D3DDDIARG_BLT *arg)
    const int sw = s->right - s->left, sh = s->bottom - s->top;
    const int dw = t->right - t->left, dh = t->bottom - t->top;
    const unsigned scpp = util_format_get_blocksize(src->pf), dcpp = util_format_get_blocksize(dst->pf);
-   if (arg->Flags.DstColorKey || arg->Flags.Rotate || util_format_is_compressed(src->pf) ||
+   if (arg->Flags.DstColorKey || (arg->Flags.Rotate && !src->turn && !dst->turn) || util_format_is_compressed(src->pf) ||
        util_format_is_compressed(dst->pf) || util_format_is_depth_or_stencil(src->pf)) {
       umd_log("Blt flags %x formats %d and %d", arg->Flags.Value, src->format, dst->format);
       return E_NOTIMPL;
@@ -1347,6 +1389,21 @@ static struct umd_picture picture(const struct resource *r, unsigned sub)
    return p;
 }
 
+static void turn_picture(struct device *d, struct resource *r, unsigned sub, bool back)
+{
+   const struct umd_picture upright = picture(r, sub);
+   const struct umd_picture other = {.rgb = NineResource9(r->turned[sub])->resource};
+   flush(d);
+   failed("Turn", !blender(d) ? E_OUTOFMEMORY : back ? umd_blender_turn(d->blender, &upright, &other, (4 - r->turn) & 3) :
+                                                     umd_blender_turn(d->blender, &other, &upright, r->turn));
+}
+
+/* The program may have drawn into something that is on the screen already. */
+static void turn_visible(struct device *d, struct resource *r, unsigned sub)
+{
+   if (r && r->turned && r == d->front.r && sub == d->front.sub) turn_picture(d, r, sub, false);
+}
+
 /* All planes of a YUV surface or of one in system memory */
 static struct umd_pixels map_yuv(struct resource *r, unsigned sub, bool write)
 {
@@ -1397,7 +1454,8 @@ static HRESULT APIENTRY blt(HANDLE h, const D3DDDIARG_BLT *arg)
    if (arg->SrcSubResourceIndex >= src->nr_info || arg->DstSubResourceIndex >= dst->nr_info)
       return E_INVALIDARG;
    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return S_OK;
-   const bool hard = arg->Flags.SrcColorKey || arg->Flags.DstColorKey || arg->Flags.Rotate;
+   /* The program never sees a turned surface, so that flag changes nothing. */
+   const bool hard = arg->Flags.SrcColorKey || arg->Flags.DstColorKey || (arg->Flags.Rotate && !src->turn && !dst->turn);
    const bool mirrored = arg->Flags.MirrorLeftRight || arg->Flags.MirrorUpDown;
    HRESULT hr = S_OK;
    if (src->kind == YUV || dst->kind == YUV) {
@@ -1434,6 +1492,7 @@ static HRESULT APIENTRY blt(HANDLE h, const D3DDDIARG_BLT *arg)
    }
    /* Other programs may look at the result next. */
    if (dst->attached || arg->Flags.EndPresentToDwm) flush(d);
+   turn_visible(d, dst, arg->DstSubResourceIndex);
    return failed("Blt", hr);
 }
 
@@ -1522,6 +1581,7 @@ static HRESULT APIENTRY color_fill(HANDLE h, const D3DDDIARG_COLORFILL *arg)
       struct pipe_surface s = {.format = res->format, .level = level, .first_layer = layer, .last_layer = layer, .texture = res};
       d->pipe->clear_render_target(d->pipe, &s, &color, t->left, t->top, w, ht, false);
       if (r->attached || arg->Flags.PresentToDwm) flush(d);
+      turn_visible(d, r, arg->SubResourceIndex);
       return S_OK;
    }
    union util_color uc;
@@ -1680,6 +1740,7 @@ static HRESULT APIENTRY set_render_target(HANDLE h, const D3DDDIARG_SETRENDERTAR
    struct resource *r = arg->hRenderTarget;
    TRACE("SetRenderTarget %u = %p.%u", arg->RenderTargetIndex, r, arg->SubResourceIndex);
    if (arg->RenderTargetIndex) return S_OK;
+   ((struct device *)h)->target = (struct picture_of){r, arg->SubResourceIndex};
    set_target(h, r ? surface(r, arg->SubResourceIndex) : NULL);
    return S_OK;
 }
@@ -2142,8 +2203,10 @@ static HRESULT APIENTRY draw_indexed_primitive2(HANDLE h, const D3DDDIARG_DRAWIN
 
 static HRESULT APIENTRY flush_device(HANDLE h)
 {
+   struct device *d = h;
    TRACE("Flush");
-   flush(h);
+   flush(d);
+   turn_visible(d, d->target.r, d->target.sub);
    return S_OK;
 }
 
@@ -2153,6 +2216,7 @@ static D3DKMT_HANDLE allocation(const struct resource *r, unsigned sub)
    unsigned level, layer;
    struct pipe_resource *res = r ? storage(r, sub, &level, &layer) : NULL;
    if (res && r->shown) res = NineResource9(r->shown)->resource;
+   if (res && r->turned) res = NineResource9(r->turned[sub])->resource;
    return res ? i915_wddm_handle(i915_texture(res)->buffer) : 0;
 }
 
@@ -2163,8 +2227,12 @@ static HRESULT APIENTRY present(HANDLE h, const D3DDDIARG_PRESENT *arg)
    TRACE("Present %p.%u -> %p.%u flags %x interval %d", src, arg->SrcSubResourceIndex,
          arg->hDstResource, arg->DstSubResourceIndex, arg->Flags.Value, arg->FlipInterval);
    /* The kernel needs to know the real format, and a texture of ours is described as 32 bits. */
-   const bool vague = src && src->kind == TEXTURE && !src->attached && util_format_get_blocksize(src->pf) != 4;
-   if (src && !src->shown && d->rt && video(src) && src->nr_info == 1 && (vague || unfenced(src->nine[0])))
+   if (src && src->turned && arg->SrcSubResourceIndex < src->nr_nine) {
+      turn_picture(d, src, arg->SrcSubResourceIndex, false);
+      if (arg->Flags.Flip) d->front = (struct picture_of){src, arg->SrcSubResourceIndex};
+   }
+   const bool vague = src && !src->turned && src->kind == TEXTURE && !src->attached && util_format_get_blocksize(src->pf) != 4;
+   if (src && !src->turned && !src->shown && d->rt && video(src) && src->nr_info == 1 && (vague || unfenced(src->nine[0])))
       failed("Linear copy", create_linear(d, src, 0, NULL, &src->shown));
    if (src && src->shown) {
       struct pipe_box box;
@@ -2193,7 +2261,10 @@ static HRESULT APIENTRY present(HANDLE h, const D3DDDIARG_PRESENT *arg)
    umd_runtime_leave(d->rt);
    umd_end(UMD_PRESENT, begin);
    umd_frame();
-   if (d->flips && src && !src->looked && SUCCEEDED(hr) && arg->Flags.Flip &&
+   /* DirectDraw lets Windows fill or copy into the visible surface itself. */
+   struct resource *dst = arg->hDstResource;
+   if (dst && dst->turned && arg->DstSubResourceIndex < dst->nr_nine) turn_picture(d, dst, arg->DstSubResourceIndex, true);
+   if (d->flips && src && !src->turned && !src->looked && SUCCEEDED(hr) && arg->Flags.Flip &&
        arg->FlipInterval == D3DDDI_FLIPINTERVAL_IMMEDIATE && d->back_buffers == 1 &&
        src->kind == TEXTURE && src->attached && src->nr_info == 1)
       hide_buffer(d, src);
