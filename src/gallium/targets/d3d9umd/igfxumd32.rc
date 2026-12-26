@@ -3,6 +3,12 @@
 #include <winver.h>
 #include "igfx_version.h"
 
+#ifdef _WIN64
+#define IGFX_UMD_FILENAME "igfxumd64.dll"
+#else
+#define IGFX_UMD_FILENAME "igfxumd32.dll"
+#endif
+
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION IGFX_VERSION
 PRODUCTVERSION IGFX_VERSION
@@ -17,8 +23,8 @@ BEGIN
       BEGIN
          VALUE "FileDescription", "Direct3D 9 driver for Intel Gen 3 graphics (Mesa)"
          VALUE "FileVersion", IGFX_VERSION_STR
-         VALUE "InternalName", "igfxumd32.dll"
-         VALUE "OriginalFilename", "igfxumd32.dll"
+         VALUE "InternalName", IGFX_UMD_FILENAME
+         VALUE "OriginalFilename", IGFX_UMD_FILENAME
          VALUE "ProductName", "Fri915"
          VALUE "ProductVersion", IGFX_VERSION_STR
       END

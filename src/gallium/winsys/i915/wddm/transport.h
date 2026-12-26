@@ -4,7 +4,9 @@
 
 // Plain C boundary between MinGW Gallium and the SDK-built D3DKMT bridge.
 // No cross-runtime allocation ownership. Every callback is thread safe.
-#define I915_TRANSPORT_VERSION 9u
+#define I915_TRANSPORT_VERSION 10u
+
+typedef uintptr_t i915_handle;
 
 enum { I915_MAX_WORDS = 8192, I915_MAX_RELOCS = 512, I915_MAX_BUFFERS = 256 };
 enum { I915_LOCK_READ, I915_LOCK_WRITE };
@@ -16,12 +18,15 @@ struct i915_reloc {
 
 // A surface that the desktop compositor shares with the owner of a window.
 struct i915_shared {
-   unsigned resource, handle, pitch, width, height;
+   unsigned resource;
+   i915_handle handle;
+   unsigned pitch, width, height;
 };
 
 // One frame of a window, x and y in the shared surface.
 struct i915_frame {
-   unsigned handle, pitch, width, height;
+   i915_handle handle;
+   unsigned pitch, width, height;
    int x, y;
    uint64_t token; // The compositor waits until the GPU is done with it
 };
@@ -33,18 +38,18 @@ struct i915_transport {
    unsigned tiles; // Streams may name tiled surfaces
    uint32_t luid[2];
    // Stride describes the rows of a surface. Presentation relies on it.
-   unsigned (*alloc)(void *, unsigned bytes, unsigned stride);
-   void (*release)(void *, unsigned handle);
+   i915_handle (*alloc)(void *, unsigned bytes, unsigned stride);
+   void (*release)(void *, i915_handle handle);
    // Waits until the GPU has finished with the buffer. Locks can nest.
-   void *(*lock)(void *, unsigned handle, int mode);
-   int (*unlock)(void *, unsigned handle);
-   int (*idle)(void *, unsigned handle);
+   void *(*lock)(void *, i915_handle handle, int mode);
+   int (*unlock)(void *, i915_handle handle);
+   int (*idle)(void *, i915_handle handle);
    // Queues the stream and returns. Zero if the kernel refused it.
    int (*submit)(void *, const uint32_t *words, unsigned count,
                  const struct i915_reloc *relocs, unsigned nr_relocs,
-                 const unsigned *handles, const uint8_t *written, unsigned nr_handles);
+                 const i915_handle *handles, const uint8_t *written, unsigned nr_handles);
    int (*wait)(void *); // Everything submitted so far
-   int (*present)(void *, unsigned handle, void *window, unsigned width, unsigned height);
+   int (*present)(void *, i915_handle handle, void *window, unsigned width, unsigned height);
    int (*open_shared)(void *, void *share, struct i915_shared *);
    void (*close_shared)(void *, const struct i915_shared *);
    // Zero if the frame was not copied. The token is used up in any case.
@@ -63,7 +68,7 @@ struct i915_winsys;
 struct i915_winsys_buffer;
 struct i915_winsys *i915_wddm_create(const struct i915_transport *);
 int i915_wddm_ok(struct i915_winsys *); // No submission has failed so far
-unsigned i915_wddm_handle(const struct i915_winsys_buffer *); // As returned by alloc
+i915_handle i915_wddm_handle(const struct i915_winsys_buffer *); // As returned by alloc
 int i915_wddm_present(struct i915_winsys *, struct i915_winsys_buffer *, void *window,
                       unsigned width, unsigned height);
 const struct i915_transport *i915_wddm_transport(struct i915_winsys *);

@@ -241,14 +241,14 @@ static struct { void **table; } d3d9_object = {d3d9_table};
 
 /* ---- Adapter ------------------------------------------------------------ */
 
-static unsigned none_alloc(void *p, unsigned bytes, unsigned stride) { return 0; }
-static void none_release(void *p, unsigned handle) {}
-static void *none_lock(void *p, unsigned handle, int mode) { return NULL; }
-static int none_unlock(void *p, unsigned handle) { return 1; }
-static int none_idle(void *p, unsigned handle) { return 1; }
+static i915_handle none_alloc(void *p, unsigned bytes, unsigned stride) { return 0; }
+static void none_release(void *p, i915_handle handle) {}
+static void *none_lock(void *p, i915_handle handle, int mode) { return NULL; }
+static int none_unlock(void *p, i915_handle handle) { return 1; }
+static int none_idle(void *p, i915_handle handle) { return 1; }
 static int none_submit(void *p, const uint32_t *words, unsigned count,
                        const struct i915_reloc *relocs, unsigned nr_relocs,
-                       const unsigned *handles, const uint8_t *written, unsigned nr) { return 0; }
+                       const i915_handle *handles, const uint8_t *written, unsigned nr) { return 0; }
 static int none_wait(void *p) { return 1; }
 static void none_close(void *p) {}
 

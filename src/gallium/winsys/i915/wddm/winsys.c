@@ -23,7 +23,8 @@ struct wddm {
 
 struct i915_winsys_buffer {
    volatile LONG refs;
-   unsigned handle, size;
+   i915_handle handle;
+   unsigned size;
    bool vertex;
 };
 
@@ -257,7 +258,7 @@ static void flush(struct i915_winsys_batchbuffer *bb, struct pipe_fence_handle *
    struct wddm *w = wddm(bb->iws);
    const unsigned count = (bb->ptr - bb->map) / 4;
    if (count) {
-      unsigned handles[I915_MAX_BUFFERS];
+      i915_handle handles[I915_MAX_BUFFERS];
       for (unsigned i = 0; i < b->nr_bos; i++) handles[i] = b->bos[i]->handle;
       // A refused stream loses its drawing but does no other harm.
       if (b->broken || !w->io.submit(w->io.device, b->words, count, b->relocs, bb->relocs,
@@ -342,7 +343,7 @@ static struct i915_winsys_buffer *import_bo(struct i915_winsys *ws, struct winsy
    if (!h->handle || !h->stride || !height || bytes > UINT32_MAX) return NULL;
    struct i915_winsys_buffer *bo = calloc(1, sizeof(*bo));
    if (!bo) return NULL;
-   bo->handle = (unsigned)(uintptr_t)h->handle;
+   bo->handle = (i915_handle)(uintptr_t)h->handle;
    bo->refs = 1;
    bo->size = bytes;
    *tile = I915_TILE_NONE;
@@ -361,7 +362,7 @@ static void destroy(struct i915_winsys *ws)
 }
 
 int i915_wddm_ok(struct i915_winsys *ws) { return !wddm(ws)->errors; }
-unsigned i915_wddm_handle(const struct i915_winsys_buffer *bo) { return bo->handle; }
+i915_handle i915_wddm_handle(const struct i915_winsys_buffer *bo) { return bo->handle; }
 
 int i915_wddm_present(struct i915_winsys *ws, struct i915_winsys_buffer *bo, void *window,
                       unsigned width, unsigned height)

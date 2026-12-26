@@ -41,7 +41,7 @@ struct buffer {
    LONG stale;             // On the one before the reset
    struct buffer *prev, *next;
 };
-C_ASSERT(sizeof(struct buffer *) == sizeof(unsigned));
+C_ASSERT(sizeof(struct buffer *) == sizeof(i915_handle));
 
 struct device {
    D3DKMT_HANDLE adapter, device;
@@ -59,7 +59,7 @@ struct device {
    int no_marks;
 };
 
-static struct buffer *from(unsigned h) { return (struct buffer *)(UINT_PTR)h; }
+static struct buffer *from(i915_handle h) { return (struct buffer *)h; }
 
 static int check(struct device *d, const char *step, NTSTATUS status)
 {
@@ -201,7 +201,7 @@ static int renew(struct device *d, NTSTATUS status, unsigned generation)
    return again;
 }
 
-static void release(void *ptr, unsigned h)
+static void release(void *ptr, i915_handle h)
 {
    struct device *d = ptr;
    struct buffer *b = from(h);
@@ -229,7 +229,7 @@ static NTSTATUS unlock_handle(struct device *d, struct buffer *b)
    return D3DKMTUnlock(&u);
 }
 
-static int unlock(void *ptr, unsigned h)
+static int unlock(void *ptr, i915_handle h)
 {
    struct device *d = ptr;
    struct buffer *b = from(h);
@@ -246,7 +246,7 @@ static int unlock(void *ptr, unsigned h)
    return ok;
 }
 
-static void *lock(void *ptr, unsigned h, int mode)
+static void *lock(void *ptr, i915_handle h, int mode)
 {
    struct device *d = ptr;
    struct buffer *b = from(h);
@@ -279,7 +279,7 @@ static void *lock(void *ptr, unsigned h, int mode)
    return check(d, "Lock", s) ? l.pData : NULL;
 }
 
-static int idle(void *ptr, unsigned h)
+static int idle(void *ptr, i915_handle h)
 {
    struct device *d = ptr;
    struct buffer *b = from(h);
@@ -303,7 +303,7 @@ static int idle(void *ptr, unsigned h)
    return (ULONG)s != STATUS_BUSY && check(d, "Lock", s);
 }
 
-static unsigned alloc(void *ptr, unsigned bytes, unsigned stride)
+static i915_handle alloc(void *ptr, unsigned bytes, unsigned stride)
 {
    struct device *d = ptr;
    struct buffer *b = NULL;
@@ -319,12 +319,12 @@ static unsigned alloc(void *ptr, unsigned bytes, unsigned stride)
       ReleaseSRWLockShared(&d->gate);
    } while (renew(d, status, generation));
    check(d, "CreateAllocation", status);
-   return (unsigned)(UINT_PTR)b;
+   return (i915_handle)b;
 }
 
 static int render(struct device *d, const uint32_t *words, unsigned count,
                   const struct i915_reloc *relocs, unsigned nr_relocs,
-                  const unsigned *handles, const uint8_t *written, unsigned nr_handles,
+                  const i915_handle *handles, const uint8_t *written, unsigned nr_handles,
                   const uint64_t *token)
 {
    D3DKMT_CREATECONTEXT *ctx = &d->ctx;
@@ -387,7 +387,7 @@ again:
 
 static int submit(void *ptr, const uint32_t *words, unsigned count,
                   const struct i915_reloc *relocs, unsigned nr_relocs,
-                  const unsigned *handles, const uint8_t *written, unsigned nr_handles)
+                  const i915_handle *handles, const uint8_t *written, unsigned nr_handles)
 {
    return render(ptr, words, count, relocs, nr_relocs, handles, written, nr_handles, NULL);
 }
@@ -442,7 +442,7 @@ static int open_gated(struct device *d, void *share, struct i915_shared *out, NT
        meta.Pitch < meta.Width * 4 || meta.Pitch > 32764 || meta.Height > 32767) {
       check(d, "Shared surface layout", (NTSTATUS)STATUS_REFUSED);
    } else {
-      out->handle = (unsigned)(UINT_PTR)add(d, info.hAllocation, 0, 0);
+      out->handle = (i915_handle)add(d, info.hAllocation, 0, 0);
    }
    if (!out->handle) {
       D3DKMT_DESTROYALLOCATION a = {0};
@@ -478,7 +478,7 @@ static int compose(void *ptr, const struct i915_frame *f, const struct i915_shar
 {
    struct device *d = ptr;
    static const uint32_t nothing[2] = {0, 0};
-   const unsigned handles[2] = {s->handle, f->handle};
+   const i915_handle handles[2] = {s->handle, f->handle};
    static const uint8_t written[2] = {1, 0};
    const struct i915_reloc relocs[2] = {{4, 0, 0, 1}, {7, 1, 0, 0}};
    const int right = min(f->x + (int)f->width, (int)s->width);
@@ -562,7 +562,7 @@ static int reached(void *ptr, unsigned id, unsigned milliseconds)
 }
 
 // GPU copy to the window. Win32k supplies the clip list.
-static int present(void *ptr, unsigned h, void *window, unsigned width, unsigned height)
+static int present(void *ptr, i915_handle h, void *window, unsigned width, unsigned height)
 {
    struct device *d = ptr;
    D3DKMT_PRESENT p = {0};

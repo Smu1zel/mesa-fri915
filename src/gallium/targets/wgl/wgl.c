@@ -80,10 +80,15 @@ create_i915(void)
       DWORD len = GetModuleFileNameW(self, path, ARRAY_SIZE(path));
       if (!len || len >= ARRAY_SIZE(path))
          return NULL;
+#ifdef _WIN64
+      static const WCHAR bridge_name[] = L"fri915-kmt64.dll";
+#else
+      static const WCHAR bridge_name[] = L"fri915-kmt.dll";
+#endif
       WCHAR *name = wcsrchr(path, L'\\');
-      if (!name || (name + 1 - path) + ARRAY_SIZE(L"fri915-kmt.dll") > ARRAY_SIZE(path))
+      if (!name || (name + 1 - path) + ARRAY_SIZE(bridge_name) > ARRAY_SIZE(path))
          return NULL;
-      wcscpy(name + 1, L"fri915-kmt.dll");
+      wcscpy(name + 1, bridge_name);
       bridge = LoadLibraryW(path);
    }
    i915_open_fn open = bridge ? (i915_open_fn)(void *)GetProcAddress(bridge, "fri915_open") : NULL;

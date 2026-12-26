@@ -192,7 +192,7 @@ D3DKMT_HANDLE umd_runtime_create(struct umd_runtime *r, const struct umd_surface
    return info[0].hAllocation;
 }
 
-static unsigned alloc(void *ptr, unsigned bytes, unsigned stride)
+static i915_handle alloc(void *ptr, unsigned bytes, unsigned stride)
 {
    if (!bytes || bytes > UINT_MAX - 4095 || stride < 4) return 0;
    const struct umd_surface s = {
@@ -202,17 +202,17 @@ static unsigned alloc(void *ptr, unsigned bytes, unsigned stride)
    return umd_runtime_create(ptr, &s);
 }
 
-static void release(void *ptr, unsigned handle)
+static void release(void *ptr, i915_handle handle)
 {
    struct umd_runtime *r = ptr;
-   struct attached *a = find(r, handle);
+   const D3DKMT_HANDLE list = (D3DKMT_HANDLE)handle;
+   struct attached *a = find(r, list);
    if (a) {
       if (a->dead) forget(r, a);
       else a->released = true;
       return; /* umd_runtime_destroy frees it */
    }
    D3DDDICB_DEALLOCATE d = {0};
-   const D3DKMT_HANDLE list = handle;
    d.NumAllocations = 1;
    d.HandleList = &list;
    umd_runtime_enter(r);
@@ -245,10 +245,10 @@ HRESULT umd_runtime_destroy(struct umd_runtime *r, HANDLE resource)
    return hr;
 }
 
-static HRESULT try_lock(struct umd_runtime *r, unsigned handle, bool read, bool wait, void **data)
+static HRESULT try_lock(struct umd_runtime *r, i915_handle handle, bool read, bool wait, void **data)
 {
    D3DDDICB_LOCK l = {0};
-   l.hAllocation = handle;
+   l.hAllocation = (D3DKMT_HANDLE)handle;
    l.Flags.LockEntire = 1;
    l.Flags.ReadOnly = read;
    l.Flags.DonotWait = !wait;
@@ -259,10 +259,10 @@ static HRESULT try_lock(struct umd_runtime *r, unsigned handle, bool read, bool 
    return hr;
 }
 
-static int unlock(void *ptr, unsigned handle)
+static int unlock(void *ptr, i915_handle handle)
 {
    struct umd_runtime *r = ptr;
-   const D3DKMT_HANDLE list = handle;
+   const D3DKMT_HANDLE list = (D3DKMT_HANDLE)handle;
    D3DDDICB_UNLOCK u = {0};
    u.NumAllocations = 1;
    u.phAllocations = &list;
@@ -272,7 +272,7 @@ static int unlock(void *ptr, unsigned handle)
    return check(r, "Unlock", hr);
 }
 
-static void *lock(void *ptr, unsigned handle, int mode)
+static void *lock(void *ptr, i915_handle handle, int mode)
 {
    struct umd_runtime *r = ptr;
    const DWORD start = GetTickCount();
@@ -286,7 +286,7 @@ static void *lock(void *ptr, unsigned handle, int mode)
    return check(r, "Lock", hr) ? data : NULL;
 }
 
-static int idle(void *ptr, unsigned handle)
+static int idle(void *ptr, i915_handle handle)
 {
    struct umd_runtime *r = ptr;
    void *data;
@@ -302,7 +302,7 @@ void umd_runtime_picture(struct umd_runtime *r, D3DKMT_HANDLE original, unsigned
    if (r->pictures) r->picture = (IGFX_EXEC_PICTURE){original, primary, pitch, tiled};
 }
 
-static bool take_picture(struct umd_runtime *r, const unsigned *handles, unsigned nr, IGFX_EXEC_PICTURE *out)
+static bool take_picture(struct umd_runtime *r, const i915_handle *handles, unsigned nr, IGFX_EXEC_PICTURE *out)
 {
    *out = r->picture;
    r->picture.Pitch = 0;
@@ -318,7 +318,7 @@ static bool take_picture(struct umd_runtime *r, const unsigned *handles, unsigne
 /* The record of the version comes last. */
 static bool render(struct umd_runtime *r, unsigned version, const uint32_t *words, unsigned count,
                    const struct i915_reloc *relocs, unsigned nr_relocs, const void *record, unsigned bytes,
-                   const unsigned *handles, const uint8_t *written, unsigned nr_handles)
+                   const i915_handle *handles, const uint8_t *written, unsigned nr_handles)
 {
    D3DDDICB_CREATECONTEXT *ctx = &r->ctx;
    const IGFX_EXEC_COMMAND head = {IGFX_RENDER_MAGIC, version, count, nr_relocs};
@@ -340,7 +340,7 @@ static bool render(struct umd_runtime *r, unsigned version, const uint32_t *word
    if (bytes) memcpy(out + nr_relocs * sizeof(*relocs), record, bytes);
    memset(ctx->pAllocationList, 0, a.NumAllocations * sizeof(*ctx->pAllocationList));
    for (unsigned i = 0; i < nr_handles; i++) {
-      ctx->pAllocationList[i].hAllocation = handles[i];
+      ctx->pAllocationList[i].hAllocation = (D3DKMT_HANDLE)handles[i];
       ctx->pAllocationList[i].WriteOperation = written[i] != 0;
    }
    ctx->pAllocationList[nr_handles].hAllocation = r->fence[(r->submitted + 1) % FENCES];
@@ -362,7 +362,7 @@ static bool render(struct umd_runtime *r, unsigned version, const uint32_t *word
 
 static int submit(void *ptr, const uint32_t *words, unsigned count,
                   const struct i915_reloc *relocs, unsigned nr_relocs,
-                  const unsigned *handles, const uint8_t *written, unsigned nr_handles)
+                  const i915_handle *handles, const uint8_t *written, unsigned nr_handles)
 {
    IGFX_EXEC_PICTURE picture;
    const bool copy = take_picture(ptr, handles, nr_handles, &picture);
@@ -374,7 +374,10 @@ bool umd_runtime_decode(struct umd_runtime *r, const uint32_t *words, unsigned c
                         const D3DKMT_HANDLE *handles, unsigned nr_handles)
 {
    static const uint8_t written[4] = {1};
-   return render(r, IGFX_EXEC_VIDEO_VERSION, words, count, NULL, 0, video, sizeof(*video), handles, written, nr_handles);
+   i915_handle list[4];
+   if (nr_handles > 4) return false;
+   for (unsigned i = 0; i < nr_handles; i++) list[i] = handles[i];
+   return render(r, IGFX_EXEC_VIDEO_VERSION, words, count, NULL, 0, video, sizeof(*video), list, written, nr_handles);
 }
 
 unsigned umd_runtime_sequence(struct umd_runtime *r) { return r->submitted; }

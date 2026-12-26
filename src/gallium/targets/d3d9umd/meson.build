@@ -14,10 +14,12 @@ umd_version = import('windows').compile_resources(
   depend_files : [get_option('gallium-d3d9umd-kmd-include') / 'igfx_version.h'],
 )
 
+umd_name = host_machine.cpu_family() == 'x86_64' ? 'igfxumd64' : 'igfxumd32'
+
 libigfxumd = shared_library(
-  'igfxumd32',
+  umd_name,
   ['umd.c', 'runtime.c', 'video.c', 'overlay.c', umd_version],
-  vs_module_defs : 'igfxumd32.def',
+  vs_module_defs : umd_name + '.def',
   include_directories : [
     inc_d3d9, inc_include, inc_src, inc_gallium, inc_gallium_aux,
     inc_gallium_winsys, inc_gallium_winsys_sw, inc_gallium_drivers,

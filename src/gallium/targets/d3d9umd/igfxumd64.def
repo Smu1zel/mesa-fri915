@@ -1,0 +1,3 @@
+LIBRARY igfxumd64
+EXPORTS
+    OpenAdapter
