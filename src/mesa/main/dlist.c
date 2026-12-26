@@ -187,6 +187,9 @@ typedef enum
    OPCODE_EVALMESH2,
    OPCODE_FOG,
    OPCODE_FRONT_FACE,
+   OPCODE_COLOR_TABLE,
+   OPCODE_COLOR_SUB_TABLE,
+   OPCODE_CULL_PARAMETER,
    OPCODE_FRUSTUM,
    OPCODE_HINT,
    OPCODE_INDEX_MASK,
@@ -882,6 +885,10 @@ _mesa_delete_list(struct gl_context *ctx, struct gl_display_list *dlist)
             break;
          case OPCODE_TEX_IMAGE1D:
             free(get_pointer(&n[8]));
+            break;
+         case OPCODE_COLOR_TABLE:
+         case OPCODE_COLOR_SUB_TABLE:
+            free(get_pointer(&n[6]));
             break;
          case OPCODE_TEX_IMAGE2D:
             free(get_pointer(&n[9]));
@@ -4232,6 +4239,87 @@ save_TexImage3D(GLenum target,
                                      pixels));
       }
    }
+}
+
+
+void GLAPIENTRY
+save_ColorTable(GLenum target, GLenum internalFormat, GLsizei width, GLenum format, GLenum type,
+                const GLvoid *table)
+{
+   GET_CURRENT_CONTEXT(ctx);
+   Node *n;
+
+   if (_mesa_is_proxy_texture(target)) {
+      /* don't compile, execute immediately */
+      CALL_ColorTable(ctx->Dispatch.Exec, (target, internalFormat, width, format, type, table));
+      return;
+   }
+   ASSERT_OUTSIDE_SAVE_BEGIN_END_AND_FLUSH(ctx);
+   n = alloc_instruction(ctx, OPCODE_COLOR_TABLE, 5 + POINTER_DWORDS);
+   if (n) {
+      n[1].e = target;
+      n[2].e = internalFormat;
+      n[3].i = width;
+      n[4].e = format;
+      n[5].e = type;
+      save_pointer(&n[6], unpack_image(ctx, 1, width, 1, 1, format, type, table, &ctx->Unpack));
+   }
+   if (ctx->ExecuteFlag) {
+      CALL_ColorTable(ctx->Dispatch.Exec, (target, internalFormat, width, format, type, table));
+   }
+}
+
+
+void GLAPIENTRY
+save_ColorSubTable(GLenum target, GLsizei start, GLsizei count, GLenum format, GLenum type,
+                   const GLvoid *table)
+{
+   GET_CURRENT_CONTEXT(ctx);
+   Node *n;
+
+   ASSERT_OUTSIDE_SAVE_BEGIN_END_AND_FLUSH(ctx);
+   n = alloc_instruction(ctx, OPCODE_COLOR_SUB_TABLE, 5 + POINTER_DWORDS);
+   if (n) {
+      n[1].e = target;
+      n[2].i = start;
+      n[3].i = count;
+      n[4].e = format;
+      n[5].e = type;
+      save_pointer(&n[6], unpack_image(ctx, 1, count, 1, 1, format, type, table, &ctx->Unpack));
+   }
+   if (ctx->ExecuteFlag) {
+      CALL_ColorSubTable(ctx->Dispatch.Exec, (target, start, count, format, type, table));
+   }
+}
+
+
+void GLAPIENTRY
+save_CullParameterfvEXT(GLenum pname, GLfloat *params)
+{
+   GET_CURRENT_CONTEXT(ctx);
+   Node *n;
+
+   ASSERT_OUTSIDE_SAVE_BEGIN_END_AND_FLUSH(ctx);
+   n = alloc_instruction(ctx, OPCODE_CULL_PARAMETER, 5);
+   if (n) {
+      n[1].e = pname;
+      for (unsigned i = 0; i < 4; i++)
+         n[2 + i].f = params[i];
+   }
+   if (ctx->ExecuteFlag) {
+      CALL_CullParameterfvEXT(ctx->Dispatch.Exec, (pname, params));
+   }
+}
+
+
+void GLAPIENTRY
+save_CullParameterdvEXT(GLenum pname, GLdouble *params)
+{
+   GLfloat f[4];
+
+   for (unsigned i = 0; i < 4; i++)
+      f[i] = params[i];
+   save_CullParameterfvEXT(pname, f);
 }
 
 
@@ -11348,6 +11436,30 @@ execute_list(struct gl_context *ctx, GLuint list)
                params[2] = n[5].f;
                params[3] = n[6].f;
                CALL_TexParameterfv(ctx->Dispatch.Exec, (n[1].e, n[2].e, params));
+            }
+            break;
+         case OPCODE_COLOR_TABLE:
+            {
+               const struct gl_pixelstore_attrib save = ctx->Unpack;
+               ctx->Unpack = ctx->DefaultPacking;
+               CALL_ColorTable(ctx->Dispatch.Exec, (n[1].e, n[2].e, n[3].i, n[4].e, n[5].e,
+                                                    get_pointer(&n[6])));
+               ctx->Unpack = save;      /* restore */
+            }
+            break;
+         case OPCODE_COLOR_SUB_TABLE:
+            {
+               const struct gl_pixelstore_attrib save = ctx->Unpack;
+               ctx->Unpack = ctx->DefaultPacking;
+               CALL_ColorSubTable(ctx->Dispatch.Exec, (n[1].e, n[2].i, n[3].i, n[4].e, n[5].e,
+                                                       get_pointer(&n[6])));
+               ctx->Unpack = save;      /* restore */
+            }
+            break;
+         case OPCODE_CULL_PARAMETER:
+            {
+               GLfloat params[4] = {n[2].f, n[3].f, n[4].f, n[5].f};
+               CALL_CullParameterfvEXT(ctx->Dispatch.Exec, (n[1].e, params));
             }
             break;
          case OPCODE_TEX_IMAGE1D:

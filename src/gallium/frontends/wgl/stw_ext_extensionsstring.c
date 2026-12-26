@@ -35,6 +35,7 @@
 
 
 static const char *stw_extension_string = 
+   "WGL_ARB_buffer_region "
    "WGL_ARB_create_context "
    "WGL_ARB_create_context_profile "
    "WGL_ARB_create_context_robustness "

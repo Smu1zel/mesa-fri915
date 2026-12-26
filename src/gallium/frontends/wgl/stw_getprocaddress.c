@@ -51,6 +51,12 @@ struct stw_extension_entry
 
 static const struct stw_extension_entry stw_extension_entries[] = {
 
+   /* WGL_ARB_buffer_region */
+   STW_EXTENSION_ENTRY( wglCreateBufferRegionARB ),
+   STW_EXTENSION_ENTRY( wglDeleteBufferRegionARB ),
+   STW_EXTENSION_ENTRY( wglSaveBufferRegionARB ),
+   STW_EXTENSION_ENTRY( wglRestoreBufferRegionARB ),
+
    /* WGL_ARB_extensions_string */
    STW_EXTENSION_ENTRY( wglGetExtensionsStringARB ),
 

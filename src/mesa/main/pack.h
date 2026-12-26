@@ -74,6 +74,11 @@ _mesa_pack_depth_span(struct gl_context *ctx, size_t n, GLvoid *dest,
 
 
 extern void
+_mesa_extract_uint_indexes(size_t n, GLuint indexes[],
+                           GLenum srcFormat, GLenum srcType, const GLvoid *src,
+                           const struct gl_pixelstore_attrib *unpack);
+
+extern void
 _mesa_pack_depth_stencil_span(struct gl_context *ctx, size_t n,
                               GLenum dstType, GLuint *dest,
                               const GLfloat *depthVals,

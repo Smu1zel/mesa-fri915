@@ -43,6 +43,7 @@
 #include "macros.h"
 #include "mipmap.h"
 #include "multisample.h"
+#include "palette.h"
 #include "pixel.h"
 #include "pixelstore.h"
 #include "state.h"
@@ -225,6 +226,7 @@ _mesa_delete_texture_image(struct gl_context *ctx,
     * image storage.
     */
    st_FreeTextureImageBuffer( ctx, texImage );
+   free(texImage->Indices);
    FREE(texImage);
 }
 
@@ -746,6 +748,7 @@ clear_teximage_fields(struct gl_texture_image *img)
    img->TexFormat = MESA_FORMAT_NONE;
    img->NumSamples = 0;
    img->FixedSampleLocations = GL_TRUE;
+   img->IndexFormat = 0;
 }
 
 /**
@@ -883,6 +886,9 @@ _mesa_init_teximage_fields_ms(struct gl_context *ctx,
    img->Width = width;
    img->Height = height;
    img->Depth = depth;
+   free(img->Indices);
+   img->Indices = NULL;
+   img->IndexFormat = 0;
 
    GLenum depth_mode = _mesa_is_desktop_gl_core(ctx) ? GL_RED : GL_LUMINANCE;
 
@@ -2302,6 +2308,15 @@ texsubimage_error_check(struct gl_context *ctx, GLuint dimensions,
       return GL_TRUE;
    }
 
+   if (texImage->Indices &&
+       (format != GL_COLOR_INDEX || type == GL_BITMAP || type == GL_FLOAT ||
+        type == GL_HALF_FLOAT)) {
+      _mesa_error(ctx, GL_INVALID_OPERATION,
+                  "%s(paletted, format = %s, type = %s)", callerName,
+                  _mesa_enum_to_string(format), _mesa_enum_to_string(type));
+      return GL_TRUE;
+   }
+
    if (!texture_formats_agree(texImage->InternalFormat, format)) {
       _mesa_error(ctx, GL_INVALID_OPERATION,
                   "%s(incompatible internalFormat = %s, format = %s)",
@@ -2758,6 +2773,11 @@ copytexsubimage_error_check(struct gl_context *ctx, GLuint dimensions,
       return GL_TRUE;
    }
 
+   if (texImage->Indices) {
+      _mesa_error(ctx, GL_INVALID_OPERATION, "%s(paletted)", caller);
+      return GL_TRUE;
+   }
+
    /* GL_EXT_YUV_target: Cannot copy to YUV textures */
    if (util_format_is_yuv(texImage->TexFormat)) {
       _mesa_error(ctx, GL_INVALID_OPERATION,
@@ -3038,11 +3058,11 @@ _mesa_choose_texture_format(struct gl_context *ctx,
  *
  * \param unpackNew returns the new pixel unpack parameters
  */
-static void
-strip_texture_border(GLenum target,
-                     GLint *width, GLint *height, GLint *depth,
-                     const struct gl_pixelstore_attrib *unpack,
-                     struct gl_pixelstore_attrib *unpackNew)
+void
+_mesa_strip_texture_border(GLenum target,
+                           GLint *width, GLint *height, GLint *depth,
+                           const struct gl_pixelstore_attrib *unpack,
+                           struct gl_pixelstore_attrib *unpackNew)
 {
    assert(width);
    assert(height);
@@ -3179,6 +3199,11 @@ teximage(struct gl_context *ctx, GLboolean compressed, GLuint dims,
    if (!texObj)
       texObj = _mesa_get_current_tex_object(ctx, target);
 
+   if (!compressed &&
+       _mesa_paletted_teximage(ctx, dims, texObj, target, level, internalFormat, width, height,
+                               depth, border, format, type, pixels))
+      return;
+
    if (!no_error) {
       /* general error checking */
       if (compressed) {
@@ -3297,7 +3322,7 @@ teximage(struct gl_context *ctx, GLboolean compressed, GLuint dims,
        * rarely-tested software fallback rendering.
        */
       if (border) {
-         strip_texture_border(target, &width, &height, &depth, unpack,
+         _mesa_strip_texture_border(target, &width, &height, &depth, unpack,
                               &unpack_no_border);
          border = 0;
          unpack = &unpack_no_border;
@@ -3374,6 +3399,50 @@ teximage_no_error(struct gl_context *ctx, GLboolean compressed, GLuint dims,
 {
    teximage(ctx, compressed, dims, NULL, target, level, internalFormat, width, height,
             depth, border, format, type, imageSize, pixels, true);
+}
+
+
+/* Unpack tightly and without pixel transfer operations. */
+static void
+begin_own_pixels(struct gl_context *ctx, struct gl_pixelstore_attrib *unpack,
+                 struct gl_pixel_attrib *pixel)
+{
+   *unpack = ctx->Unpack;
+   *pixel = ctx->Pixel;
+   ctx->Unpack = ctx->DefaultPacking;
+   ctx->Pixel.RedScale = ctx->Pixel.GreenScale = 1.0f;
+   ctx->Pixel.BlueScale = ctx->Pixel.AlphaScale = 1.0f;
+   ctx->Pixel.RedBias = ctx->Pixel.GreenBias = 0.0f;
+   ctx->Pixel.BlueBias = ctx->Pixel.AlphaBias = 0.0f;
+   ctx->Pixel.IndexShift = ctx->Pixel.IndexOffset = 0;
+   ctx->Pixel.MapColorFlag = GL_FALSE;
+}
+
+
+static void
+end_own_pixels(struct gl_context *ctx, const struct gl_pixelstore_attrib *unpack,
+               const struct gl_pixel_attrib *pixel)
+{
+   ctx->Unpack = *unpack;
+   ctx->Pixel = *pixel;
+   _mesa_update_pixel(ctx);
+}
+
+
+/** glTexImage with RGBA bytes of our own */
+void
+_mesa_teximage_rgba(struct gl_context *ctx, GLuint dims, struct gl_texture_object *texObj,
+                    GLenum target, GLint level, GLint internalFormat,
+                    GLsizei width, GLsizei height, GLsizei depth, GLint border,
+                    const GLvoid *pixels)
+{
+   struct gl_pixelstore_attrib unpack;
+   struct gl_pixel_attrib pixel;
+
+   begin_own_pixels(ctx, &unpack, &pixel);
+   teximage(ctx, GL_FALSE, dims, texObj, target, level, internalFormat, width, height, depth,
+            border, GL_RGBA, GL_UNSIGNED_BYTE, 0, pixels, false);
+   end_own_pixels(ctx, &unpack, &pixel);
 }
 
 
@@ -3813,6 +3882,12 @@ texture_sub_image(struct gl_context *ctx, GLuint dims,
 
    FLUSH_VERTICES(ctx, 0, 0);
 
+   if (texImage->Indices && format == GL_COLOR_INDEX) {
+      _mesa_paletted_texsubimage(ctx, dims, texObj, texImage, target, level, xoffset, yoffset,
+                                 zoffset, width, height, depth, type, pixels);
+      return;
+   }
+
    _mesa_update_pixel(ctx);
 
    _mesa_lock_texture(ctx, texObj);
@@ -3846,6 +3921,23 @@ texture_sub_image(struct gl_context *ctx, GLuint dims,
    }
    _mesa_unlock_texture(ctx, texObj);
 }
+
+/** glTexSubImage with RGBA bytes of our own */
+void
+_mesa_texsubimage_rgba(struct gl_context *ctx, GLuint dims, struct gl_texture_object *texObj,
+                       struct gl_texture_image *texImage, GLenum target, GLint level,
+                       GLint xoffset, GLint yoffset, GLint zoffset,
+                       GLsizei width, GLsizei height, GLsizei depth, const GLvoid *pixels)
+{
+   struct gl_pixelstore_attrib unpack;
+   struct gl_pixel_attrib pixel;
+
+   begin_own_pixels(ctx, &unpack, &pixel);
+   texture_sub_image(ctx, dims, texObj, texImage, target, level, xoffset, yoffset, zoffset,
+                     width, height, depth, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+   end_own_pixels(ctx, &unpack, &pixel);
+}
+
 
 /**
  * Implement all the glTexSubImage1/2/3D() functions.

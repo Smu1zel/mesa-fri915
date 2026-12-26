@@ -460,6 +460,7 @@ struct gl_hint_attrib
    GLenum16 TextureCompression;   /**< GL_ARB_texture_compression */
    GLenum16 GenerateMipmap;       /**< GL_SGIS_generate_mipmap */
    GLenum16 FragmentShaderDerivative; /**< GL_ARB_fragment_shader */
+   GLenum16 ClipVolumeClipping;   /**< GL_EXT_clip_volume_hint */
    GLuint MaxShaderCompilerThreads; /**< GL_ARB_parallel_shader_compile */
 };
 
@@ -801,6 +802,19 @@ struct gl_texture_image
     * as well as image copies.
     */
    struct st_compressed_data* compressed_data;
+
+   /** GL_EXT_paletted_texture: the image without its colors, or NULL */
+   GLushort *Indices;
+   GLenum16 IndexFormat;        /**< GL_COLOR_INDEXn_EXT, or 0 */
+};
+
+/** GL_EXT_paletted_texture */
+struct gl_palette
+{
+   GLsizei Size;                /**< 0 stands for one white entry */
+   GLenum16 InternalFormat;     /**< as given by the user */
+   GLenum16 BaseFormat;
+   uint32_t *Colors;            /**< RGBA bytes; NULL for proxies */
 };
 
 
@@ -939,6 +953,8 @@ struct gl_texture_object
 
    /* This should not be restored by glPopAttrib: */
    bool StencilSampling;       /**< Should we sample stencil instead of depth? */
+
+   struct gl_palette Palette;  /**< GL_EXT_paletted_texture */
 
    /** GL_OES_EGL_image_external */
    GLboolean External;
@@ -1362,6 +1378,9 @@ struct gl_transform_attrib
    GLbitfield ClipPlanesEnabled;                /**< on/off bitmask */
    GLboolean Normalize;				/**< Normalize all normals? */
    GLboolean RescaleNormals;			/**< GL_EXT_rescale_normal */
+   GLboolean CullVertex;			/**< GL_EXT_cull_vertex */
+   GLfloat CullEyePos[4];			/**< The viewer in eye space */
+   GLfloat CullObjPos[4];			/**< The viewer in object space */
    GLboolean RasterPositionUnclipped;           /**< GL_IBM_rasterpos_clip */
    GLboolean DepthClampNear;			/**< GL_AMD_depth_clamp_separate */
    GLboolean DepthClampFar;			/**< GL_AMD_depth_clamp_separate */
@@ -3144,6 +3163,7 @@ struct gl_enable_attrib_node
    GLboolean PolygonSmooth;
    GLboolean PolygonStipple;
    GLboolean RescaleNormals;
+   GLboolean CullVertex;
    GLbitfield Scissor;
    GLboolean Stencil;
    GLboolean StencilTwoSide;          /* GL_EXT_stencil_two_side */

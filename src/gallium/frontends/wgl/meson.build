@@ -11,6 +11,7 @@ endif
 files_libwgl = files(
   'stw_context.c',
   'stw_device.c',
+  'stw_ext_bufferregion.c',
   'stw_ext_context.c',
   'stw_ext_extensionsstring.c',
   'stw_ext_interop.c',

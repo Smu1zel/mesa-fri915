@@ -179,6 +179,7 @@ _mesa_PushAttrib(GLbitfield mask)
       attr->PolygonSmooth = ctx->Polygon.SmoothFlag;
       attr->PolygonStipple = ctx->Polygon.StippleFlag;
       attr->RescaleNormals = ctx->Transform.RescaleNormals;
+      attr->CullVertex = ctx->Transform.CullVertex;
       attr->Scissor = ctx->Scissor.EnableFlags;
       attr->Stencil = ctx->Stencil.Enabled;
       attr->StencilTwoSide = ctx->Stencil.TestTwoSide;
@@ -413,6 +414,8 @@ pop_enable_group(struct gl_context *ctx, const struct gl_enable_attrib_node *ena
    TEST_AND_UPDATE(ctx->Transform.Normalize, enable->Normalize, GL_NORMALIZE);
    TEST_AND_UPDATE(ctx->Transform.RescaleNormals, enable->RescaleNormals,
                    GL_RESCALE_NORMAL_EXT);
+   TEST_AND_UPDATE(ctx->Transform.CullVertex, enable->CullVertex,
+                   GL_CULL_VERTEX_EXT);
    TEST_AND_UPDATE(ctx->Transform.RasterPositionUnclipped,
                    enable->RasterPositionUnclipped,
                    GL_RASTER_POSITION_UNCLIPPED_IBM);
@@ -1045,6 +1048,10 @@ _mesa_PopAttrib(void)
                       GL_NORMALIZE);
       TEST_AND_UPDATE(ctx->Transform.RescaleNormals,
                       attr->Transform.RescaleNormals, GL_RESCALE_NORMAL_EXT);
+      TEST_AND_UPDATE(ctx->Transform.CullVertex, attr->Transform.CullVertex,
+                      GL_CULL_VERTEX_EXT);
+      COPY_4V(ctx->Transform.CullEyePos, attr->Transform.CullEyePos);
+      COPY_4V(ctx->Transform.CullObjPos, attr->Transform.CullObjPos);
 
       if (!ctx->Extensions.AMD_depth_clamp_separate) {
          TEST_AND_UPDATE(ctx->Transform.DepthClampNear &&

@@ -955,6 +955,15 @@ _mesa_set_enable(struct gl_context *ctx, GLenum cap, GLboolean state)
          ST_SET_STATE(ctx->NewDriverState, ST_NEW_RASTERIZER);
          ctx->Polygon.OffsetFill = state;
          break;
+      case GL_CULL_VERTEX_EXT:
+         if (!_mesa_is_desktop_gl_compat(ctx))
+            goto invalid_enum_error;
+         if (ctx->Transform.CullVertex == state)
+            return;
+         FLUSH_VERTICES(ctx, _NEW_TRANSFORM | _NEW_FF_VERT_PROGRAM,
+                        GL_TRANSFORM_BIT | GL_ENABLE_BIT);
+         ctx->Transform.CullVertex = state;
+         break;
       case GL_RESCALE_NORMAL_EXT:
          if (!_mesa_is_desktop_gl_compat(ctx) && !_mesa_is_gles1(ctx))
             goto invalid_enum_error;
@@ -1829,6 +1838,10 @@ _mesa_IsEnabled( GLenum cap )
          return ctx->Polygon.OffsetLine;
       case GL_POLYGON_OFFSET_FILL:
          return ctx->Polygon.OffsetFill;
+      case GL_CULL_VERTEX_EXT:
+         if (!_mesa_is_desktop_gl_compat(ctx))
+            goto invalid_enum_error;
+         return ctx->Transform.CullVertex;
       case GL_RESCALE_NORMAL_EXT:
          if (!_mesa_is_desktop_gl_compat(ctx) && !_mesa_is_gles1(ctx))
             goto invalid_enum_error;

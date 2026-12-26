@@ -141,6 +141,23 @@ _mesa_init_teximage_fields(struct gl_context *ctx,
                            GLint border, GLenum internalFormat,
                            mesa_format format);
 extern void
+_mesa_strip_texture_border(GLenum target, GLint *width, GLint *height, GLint *depth,
+                           const struct gl_pixelstore_attrib *unpack,
+                           struct gl_pixelstore_attrib *unpackNew);
+
+extern void
+_mesa_teximage_rgba(struct gl_context *ctx, GLuint dims, struct gl_texture_object *texObj,
+                    GLenum target, GLint level, GLint internalFormat,
+                    GLsizei width, GLsizei height, GLsizei depth, GLint border,
+                    const GLvoid *pixels);
+
+extern void
+_mesa_texsubimage_rgba(struct gl_context *ctx, GLuint dims, struct gl_texture_object *texObj,
+                       struct gl_texture_image *texImage, GLenum target, GLint level,
+                       GLint xoffset, GLint yoffset, GLint zoffset,
+                       GLsizei width, GLsizei height, GLsizei depth, const GLvoid *pixels);
+
+extern void
 _mesa_init_teximage_fields_ms(struct gl_context *ctx,
                               struct gl_texture_image *img,
                               GLsizei width, GLsizei height, GLsizei depth,

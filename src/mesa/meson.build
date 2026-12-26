@@ -135,6 +135,8 @@ files_libmesa = files(
   'main/objectlabel.c',
   'main/pack.c',
   'main/pack.h',
+  'main/palette.c',
+  'main/palette.h',
   'main/pbo.c',
   'main/pbo.h',
   'main/performance_monitor.c',

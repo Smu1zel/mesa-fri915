@@ -116,6 +116,15 @@ _mesa_Hint( GLenum target, GLenum mode )
          ctx->Hint.FragmentShaderDerivative = mode;
          break;
 
+      case GL_CLIP_VOLUME_CLIPPING_HINT_EXT:
+         if (!_mesa_is_desktop_gl_compat(ctx))
+            goto invalid_target;
+         if (ctx->Hint.ClipVolumeClipping == mode)
+            return;
+         FLUSH_VERTICES(ctx, 0, GL_HINT_BIT);
+         ctx->Hint.ClipVolumeClipping = mode;
+         break;
+
       default:
          goto invalid_target;
    }
@@ -139,6 +148,12 @@ _mesa_MaxShaderCompilerThreadsKHR(GLuint count)
       screen->set_max_shader_compiler_threads(screen, count);
 }
 
+/* GL_WIN_swap_hint: the next swap may be limited to these rectangles. We always show everything. */
+void GLAPIENTRY
+_mesa_AddSwapHintRectWIN(GLint x, GLint y, GLsizei width, GLsizei height)
+{
+}
+
 /**********************************************************************/
 /*****                      Initialization                        *****/
 /**********************************************************************/
@@ -154,5 +169,6 @@ void _mesa_init_hint( struct gl_context * ctx )
    ctx->Hint.TextureCompression = GL_DONT_CARE;
    ctx->Hint.GenerateMipmap = GL_DONT_CARE;
    ctx->Hint.FragmentShaderDerivative = GL_DONT_CARE;
+   ctx->Hint.ClipVolumeClipping = GL_DONT_CARE;
    ctx->Hint.MaxShaderCompilerThreads = 0xffffffff;
 }

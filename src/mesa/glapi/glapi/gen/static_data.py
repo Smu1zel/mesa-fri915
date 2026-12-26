@@ -1630,6 +1630,9 @@ all_functions = [
     "AddClientPointerRangeMESA",
     "ReleaseClientPointerRangeMESA",
     "RenderbufferStorageMultisampleEXT",
+    "CullParameterdvEXT",
+    "CullParameterfvEXT",
+    "AddSwapHintRectWIN",
 
     # Keep these last. They are never used by any app.
     "ColorTable",

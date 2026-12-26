@@ -66,7 +66,7 @@ cull_face(struct gl_context *ctx, GLenum mode, bool no_error)
       return;
    }
 
-   FLUSH_VERTICES(ctx, 0,
+   FLUSH_VERTICES(ctx, ctx->Transform.CullVertex ? _NEW_FF_VERT_PROGRAM : 0,
                   GL_POLYGON_BIT);
    ST_SET_STATE(ctx->NewDriverState, ST_NEW_RASTERIZER);
    ctx->Polygon.CullFaceMode = mode;

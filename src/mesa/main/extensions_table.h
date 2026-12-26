@@ -229,6 +229,7 @@ EXT(EXT_blend_subtract                      , dummy_true                        
 EXT(EXT_buffer_storage                      , ARB_buffer_storage                     ,  x ,  x ,  x ,  31, 2015)
 EXT(EXT_clear_texture                       , dummy_true                             ,  x ,  x ,  x ,  31, 2016)
 EXT(EXT_clip_control                        , ARB_clip_control                       ,  x ,  x ,  x , ES2, 2017)
+EXT(EXT_clip_volume_hint                    , dummy_true                             , GLL,  x ,  x ,  x , 1996)
 EXT(EXT_clip_cull_distance                  , ARB_cull_distance                      ,  x ,  x ,  x ,  30, 2016)
 EXT(EXT_color_buffer_float                  , EXT_color_buffer_float                 ,  x ,  x ,  x ,  30, 2013)
 EXT(EXT_color_buffer_half_float             , EXT_color_buffer_half_float            ,  x ,  x ,  x ,  20, 2017)
@@ -237,6 +238,7 @@ EXT(EXT_compressed_ETC1_RGB8_sub_texture    , OES_compressed_ETC1_RGB8_texture  
 EXT(EXT_conservative_depth                  , ARB_conservative_depth                 ,  x ,  x,   x ,  30, 2016)
 EXT(EXT_copy_image                          , OES_copy_image                         ,  x ,  x ,  x ,  30, 2014)
 EXT(EXT_copy_texture                        , dummy_true                             , GLL,  x ,  x ,  x , 1995)
+EXT(EXT_cull_vertex                         , dummy_true                             , GLL,  x ,  x ,  x , 1996)
 EXT(EXT_debug_label                         , dummy_true                             , GLL, GLC,  11, ES2, 2013)
 EXT(EXT_demote_to_helper_invocation         , EXT_demote_to_helper_invocation        , GLL, GLC, ES1, ES2, 2019)
 EXT(EXT_depth_bounds_test                   , EXT_depth_bounds_test                  , GLL, GLC,  x ,  x , 2002)
@@ -279,6 +281,7 @@ EXT(EXT_occlusion_query_boolean             , ARB_occlusion_query2              
 EXT(EXT_packed_depth_stencil                , dummy_true                             , GLL, GLC,  x ,  x , 2005)
 EXT(EXT_packed_float                        , EXT_packed_float                       , GLL, GLC,  x ,  x , 2004)
 EXT(EXT_packed_pixels                       , dummy_true                             , GLL,  x ,  x ,  x , 1997)
+EXT(EXT_paletted_texture                    , dummy_true                             , GLL,  x ,  x ,  x , 1997)
 EXT(EXT_pixel_buffer_object                 , dummy_true                             , GLL, GLC,  x ,  x , 2004)
 EXT(EXT_point_parameters                    , dummy_true                             , GLL,  x ,  x ,  x , 1997)
 EXT(EXT_polygon_offset_clamp                , ARB_polygon_offset_clamp               , GLL, GLC, ES1, ES2, 2014)
@@ -526,6 +529,7 @@ EXT(SGIS_texture_edge_clamp                 , dummy_true                        
 EXT(SGIS_texture_lod                        , dummy_true                             , GLL,  x ,  x ,  x , 1997)
 
 EXT(SUN_multi_draw_arrays                   , dummy_true                             , GLL,  x ,  x ,  x , 1999)
+EXT(WIN_swap_hint                           , dummy_true                             , GLL,  x ,  x ,  x , 1999)
 #undef GLL
 #undef GLC
 #undef ES1

@@ -988,7 +988,7 @@ do_assignment(ir_exec_list *instructions, struct _mesa_glsl_parse_state *state,
             error_emitted = true;
          }
       } else if (glsl_type_is_array(lhs->type) &&
-                 !state->check_version(state->allow_glsl_120_subset_in_110 ? 110 : 120,
+                 !state->check_version(state->array_version(),
                                        300, &lhs_loc,
                                        "whole array assignment forbidden")) {
          /* From page 32 (page 38 of the PDF) of the GLSL 1.10 spec:
@@ -1613,7 +1613,7 @@ ast_expression::do_hir(ir_exec_list *instructions,
                           "type", (this->oper == ast_equal) ? "==" : "!=");
          error_emitted = true;
       } else if ((glsl_type_is_array(op[0]->type) || glsl_type_is_array(op[1]->type)) &&
-                 !state->check_version(120, 300, &loc,
+                 !state->check_version(state->array_version(), 300, &loc,
                                        "array comparisons forbidden")) {
          error_emitted = true;
       } else if ((glsl_contains_subroutine(op[0]->type) ||
@@ -6257,7 +6257,7 @@ ast_parameter_declarator::hir(ir_exec_list *instructions,
     */
    if ((var->data.mode == ir_var_function_inout || var->data.mode == ir_var_function_out)
        && glsl_type_is_array(type)
-       && !state->check_version(state->allow_glsl_120_subset_in_110 ? 110 : 120, 100, &loc,
+       && !state->check_version(state->array_version(), 100, &loc,
                                 "arrays cannot be out or inout parameters")) {
       type = &glsl_type_builtin_error;
    }

@@ -37,6 +37,7 @@
 #include "format_unpack.h"
 #include "glformats.h"
 #include "image.h"
+#include "palette.h"
 #include "mtypes.h"
 #include "pack.h"
 #include "pbo.h"
@@ -1149,6 +1150,9 @@ teximage_error_check(struct gl_context *ctx,
     * GetTextureImage so that it happens before getting the texImage object.
     */
 
+   if (texImage->Indices && format == GL_COLOR_INDEX)
+      return false;
+
    baseFormat = _mesa_get_format_base_format(texImage->TexFormat);
 
    /* Make sure the requested image format is compatible with the
@@ -1430,9 +1434,13 @@ get_texture_image(struct gl_context *ctx,
       texImage = texObj->Image[firstFace + i][level];
       assert(texImage);
 
-      st_GetTexSubImage(ctx, xoffset, yoffset, zoffset,
-                        width, height, depth,
-                        format, type, pixels, texImage);
+      if (texImage->Indices && format == GL_COLOR_INDEX)
+         _mesa_get_teximage_indices(ctx, texImage, xoffset, yoffset, zoffset,
+                                    width, height, depth, type, pixels);
+      else
+         st_GetTexSubImage(ctx, xoffset, yoffset, zoffset,
+                           width, height, depth,
+                           format, type, pixels, texImage);
 
       /* next cube face */
       pixels = (GLubyte *) pixels + imageStride;

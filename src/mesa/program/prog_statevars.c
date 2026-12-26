@@ -560,6 +560,10 @@ fetch_state(struct gl_context *ctx, const gl_state_index16 state[],
       return;
    }
 
+   case STATE_CULL_VERTEX_POSITION:
+      COPY_4V(value, ctx->Transform.CullObjPos);
+      return;
+
    case STATE_NORMAL_SCALE_EYESPACE:
       ASSIGN_4V(value, ctx->_ModelViewInvScaleEyespace, 0, 0, 1);
       return;
@@ -854,6 +858,7 @@ _mesa_program_state_flags(const gl_state_index16 state[STATE_LENGTH])
       return _NEW_FOG;
 
    case STATE_CLIPPLANE:
+   case STATE_CULL_VERTEX_POSITION:
       return _NEW_TRANSFORM;
 
    case STATE_POINT_SIZE:
@@ -1159,6 +1164,9 @@ append_token(char *dst, gl_state_index k)
    case STATE_CURRENT_ATTRIB_MAYBE_VP_CLAMPED:
       append(dst, "currentAttribMaybeVPClamped");
       break;
+   case STATE_CULL_VERTEX_POSITION:
+      append(dst, "cullVertexPosition");
+      break;
    case STATE_NORMAL_SCALE_EYESPACE:
       append(dst, "normalScaleEyeSpace");
       break;
@@ -1350,6 +1358,7 @@ _mesa_program_state_string(const gl_state_index16 state[STATE_LENGTH])
    case STATE_FOG_COLOR:
    case STATE_NUM_SAMPLES:
    case STATE_DEPTH_RANGE:
+   case STATE_CULL_VERTEX_POSITION:
    case STATE_NORMAL_SCALE_EYESPACE:
    case STATE_NORMAL_SCALE:
    case STATE_FOG_PARAMS_OPTIMIZED:

@@ -38,6 +38,7 @@
 #include "main/glformats.h"
 #include "main/macros.h"
 #include "main/mtypes.h"
+#include "main/palette.h"
 #include "main/state.h"
 #include "main/texcompress.h"
 #include "main/texobj.h"
@@ -1804,8 +1805,16 @@ get_tex_level_parameter_image(struct gl_context *ctx,
       case GL_TEXTURE_DEPTH:
          *params = img->Depth;
          break;
+      case GL_TEXTURE_INDEX_SIZE_EXT:
+         if (!_mesa_is_desktop_gl_compat(ctx))
+            goto invalid_pname;
+         *params = _mesa_texture_index_size(img);
+         break;
       case GL_TEXTURE_INTERNAL_FORMAT:
-         if (_mesa_is_format_compressed(texFormat)) {
+         if (img->IndexFormat) {
+            *params = img->IndexFormat;
+         }
+         else if (_mesa_is_format_compressed(texFormat)) {
             /* need to return the actual compressed format */
             *params = _mesa_compressed_format_to_glenum(ctx, texFormat);
          }

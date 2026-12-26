@@ -253,10 +253,10 @@ _mesa_pack_bitmap( GLint width, GLint height, const GLubyte *source,
    }
 
 
-static void
-extract_uint_indexes(size_t n, GLuint indexes[],
-                     GLenum srcFormat, GLenum srcType, const GLvoid *src,
-                     const struct gl_pixelstore_attrib *unpack )
+void
+_mesa_extract_uint_indexes(size_t n, GLuint indexes[],
+                            GLenum srcFormat, GLenum srcType, const GLvoid *src,
+                            const struct gl_pixelstore_attrib *unpack )
 {
    assert(srcFormat == GL_COLOR_INDEX || srcFormat == GL_STENCIL_INDEX);
 
@@ -450,7 +450,7 @@ extract_uint_indexes(size_t n, GLuint indexes[],
          break;
 
       default:
-         UNREACHABLE("bad srcType in extract_uint_indexes");
+         UNREACHABLE("bad srcType in _mesa_extract_uint_indexes");
    }
 }
 
@@ -524,7 +524,7 @@ _mesa_unpack_stencil_span( struct gl_context *ctx, size_t n,
          return;
       }
 
-      extract_uint_indexes(n, indexes, GL_STENCIL_INDEX, srcType, source,
+      _mesa_extract_uint_indexes(n, indexes, GL_STENCIL_INDEX, srcType, source,
                            srcPacking);
 
       if (transferOps & IMAGE_SHIFT_OFFSET_BIT) {
@@ -1532,7 +1532,7 @@ _mesa_unpack_color_index_to_rgba_float(struct gl_context *ctx, GLuint dims,
                                                srcFormat, srcType,
                                                img, 0, 0);
 
-      extract_uint_indexes(count, indexes, srcFormat, srcType, srcPtr, srcPacking);
+      _mesa_extract_uint_indexes(count, indexes, srcFormat, srcType, srcPtr, srcPacking);
 
       if (transferOps & IMAGE_SHIFT_OFFSET_BIT)
          _mesa_shift_and_offset_ci(ctx, count, indexes);

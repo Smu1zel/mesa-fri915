@@ -71,6 +71,8 @@ struct state_key {
    unsigned fog_distance_mode:2;
    unsigned separate_specular:1;
    unsigned point_attenuated:1;
+   unsigned cull_front:1;
+   unsigned cull_back:1;
 
    struct {
       unsigned char light_enabled:1;
@@ -235,6 +237,11 @@ static void make_state_key( struct gl_context *ctx, struct state_key *key )
 
    if (ctx->Transform.RescaleNormals)
       key->rescale_normals = 1;
+
+   if (ctx->Transform.CullVertex) {
+      key->cull_front = ctx->Polygon.CullFaceMode != GL_BACK;
+      key->cull_back = ctx->Polygon.CullFaceMode != GL_FRONT;
+   }
 
    /* Only distinguish fog parameters if we actually need */
    if (key->fragprog_inputs_read & VARYING_BIT_FOGC)
@@ -1271,6 +1278,35 @@ static void build_array_pointsize( struct tnl_program *p )
 }
 
 
+/**
+ * GL_EXT_cull_vertex: a primitive is dropped when all its vertices are. That is what cull
+ * distances do.
+ */
+static void build_cull_vertex( struct tnl_program *p )
+{
+   nir_builder *b = p->b;
+   nir_def *dist;
+
+   if (p->state->cull_front && p->state->cull_back) {
+      dist = nir_imm_float(b, -1.0f);
+   } else {
+      nir_def *viewer = load_state_vec4(p, STATE_CULL_VERTEX_POSITION, 0, 0, 0);
+      nir_def *pos = load_input_vec4(p, VERT_ATTRIB_POS);
+      nir_def *normal = load_input(p, VERT_ATTRIB_NORMAL, 3);
+      nir_def *dir = nir_fsub(b, nir_fmul(b, nir_trim_vector(b, viewer, 3), nir_channel(b, pos, 3)),
+                              nir_fmul(b, nir_trim_vector(b, pos, 3), nir_channel(b, viewer, 3)));
+      nir_def *back = nir_fge(b, nir_imm_float(b, 0.0f), nir_fdot3(b, normal, dir));
+
+      dist = nir_bcsel(b, back,
+                       nir_imm_float(b, p->state->cull_back ? -1.0f : 1.0f),
+                       nir_imm_float(b, p->state->cull_front ? -1.0f : 1.0f));
+   }
+
+   store_output_float(p, VARYING_SLOT_CLIP_DIST0, dist);
+   b->shader->info.cull_distance_array_size = 1;
+}
+
+
 static void build_tnl_program( struct tnl_program *p )
 {
    /* Emit the program (except for the MVP transform, which is a separate pass) */
@@ -1295,6 +1331,9 @@ static void build_tnl_program( struct tnl_program *p )
 
    if (p->state->fragprog_inputs_read & VARYING_BITS_TEX_ANY)
       build_texture_transform(p);
+
+   if (p->state->cull_front || p->state->cull_back)
+      build_cull_vertex(p);
 
    if (p->state->point_attenuated)
       build_atten_pointsize(p);

@@ -3803,7 +3803,7 @@
         <glx handcode="true"/>
     </function>
 
-    <function name="ColorTable" deprecated="3.1" exec="skip">
+    <function name="ColorTable" deprecated="3.1" exec="dlist" marshal="sync">
         <param name="target" type="GLenum"/>
         <param name="internalformat" type="GLenum"/>
         <param name="width" type="GLsizei"/>
@@ -3836,7 +3836,7 @@
         <glx rop="2056"/>
     </function>
 
-    <function name="GetColorTable" deprecated="3.1" exec="skip">
+    <function name="GetColorTable" deprecated="3.1" marshal="sync">
         <param name="target" type="GLenum"/>
         <param name="format" type="GLenum"/>
         <param name="type" type="GLenum"/>
@@ -3844,21 +3844,21 @@
         <glx sop="147" dimensions_in_reply="true"/>
     </function>
 
-    <function name="GetColorTableParameterfv" deprecated="3.1" exec="skip">
+    <function name="GetColorTableParameterfv" deprecated="3.1" marshal="sync">
         <param name="target" type="GLenum"/>
         <param name="pname" type="GLenum"/>
         <param name="params" type="GLfloat *" output="true" variable_param="pname"/>
         <glx sop="148"/>
     </function>
 
-    <function name="GetColorTableParameteriv" deprecated="3.1" exec="skip">
+    <function name="GetColorTableParameteriv" deprecated="3.1" marshal="sync">
         <param name="target" type="GLenum"/>
         <param name="pname" type="GLenum"/>
         <param name="params" type="GLint *" output="true" variable_param="pname"/>
         <glx sop="149"/>
     </function>
 
-    <function name="ColorSubTable" deprecated="3.1" exec="skip">
+    <function name="ColorSubTable" deprecated="3.1" exec="dlist" marshal="sync">
         <param name="target" type="GLenum"/>
         <param name="start" type="GLsizei"/>
         <param name="count" type="GLsizei"/>
@@ -8870,6 +8870,44 @@
 
 <!-- Extension number 75 is a GLU extension. -->
 
+<category name="GL_EXT_paletted_texture" number="78">
+    <enum name="COLOR_INDEX1_EXT"                         value="0x80E2"/>
+    <enum name="COLOR_INDEX2_EXT"                         value="0x80E3"/>
+    <enum name="COLOR_INDEX4_EXT"                         value="0x80E4"/>
+    <enum name="COLOR_INDEX8_EXT"                         value="0x80E5"/>
+    <enum name="COLOR_INDEX12_EXT"                        value="0x80E6"/>
+    <enum name="COLOR_INDEX16_EXT"                        value="0x80E7"/>
+    <enum name="TEXTURE_INDEX_SIZE_EXT"                   value="0x80ED"/>
+
+    <function name="ColorTableEXT" alias="ColorTable">
+        <param name="target" type="GLenum"/>
+        <param name="internalformat" type="GLenum"/>
+        <param name="width" type="GLsizei"/>
+        <param name="format" type="GLenum"/>
+        <param name="type" type="GLenum"/>
+        <param name="table" type="const GLvoid *"/>
+    </function>
+
+    <function name="GetColorTableEXT" alias="GetColorTable">
+        <param name="target" type="GLenum"/>
+        <param name="format" type="GLenum"/>
+        <param name="type" type="GLenum"/>
+        <param name="table" type="GLvoid *" output="true"/>
+    </function>
+
+    <function name="GetColorTableParameterivEXT" alias="GetColorTableParameteriv">
+        <param name="target" type="GLenum"/>
+        <param name="pname" type="GLenum"/>
+        <param name="params" type="GLint *" output="true"/>
+    </function>
+
+    <function name="GetColorTableParameterfvEXT" alias="GetColorTableParameterfv">
+        <param name="target" type="GLenum"/>
+        <param name="pname" type="GLenum"/>
+        <param name="params" type="GLfloat *" output="true"/>
+    </function>
+</category>
+
 <category name="GL_EXT_clip_volume_hint" number="79">
     <enum name="CLIP_VOLUME_CLIPPING_HINT_EXT" count="1"  value="0x80F0">
         <size name="Get" mode="get"/>
@@ -8906,6 +8944,37 @@
 <!-- Extension number 88 is not listed in the extension registry. -->
 <!-- Extension number 89 is not listed in the extension registry. -->
 
+
+<category name="GL_EXT_cull_vertex" number="98">
+    <enum name="CULL_VERTEX_EXT"               count="1"  value="0x81AA">
+        <size name="Get" mode="get"/>
+    </enum>
+    <enum name="CULL_VERTEX_EYE_POSITION_EXT"  count="4"  value="0x81AB">
+        <size name="Get" mode="get"/>
+    </enum>
+    <enum name="CULL_VERTEX_OBJECT_POSITION_EXT" count="4" value="0x81AC">
+        <size name="Get" mode="get"/>
+    </enum>
+
+    <function name="CullParameterdvEXT" deprecated="3.1" exec="dlist">
+        <param name="pname" type="GLenum"/>
+        <param name="params" type="GLdouble *" count="4"/>
+    </function>
+
+    <function name="CullParameterfvEXT" deprecated="3.1" exec="dlist">
+        <param name="pname" type="GLenum"/>
+        <param name="params" type="GLfloat *" count="4"/>
+    </function>
+</category>
+
+<category name="GL_WIN_swap_hint">
+    <function name="AddSwapHintRectWIN" deprecated="3.1">
+        <param name="x" type="GLint"/>
+        <param name="y" type="GLint"/>
+        <param name="width" type="GLsizei"/>
+        <param name="height" type="GLsizei"/>
+    </function>
+</category>
 
 <category name="GL_SGIX_shadow_ambient" number="90">
     <enum name="SHADOW_AMBIENT_SGIX"           count="1"  value="0x80BF">

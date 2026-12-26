@@ -114,3 +114,41 @@ _mesa_GetClipPlane( GLenum plane, GLdouble *equation )
    equation[2] = (GLdouble) ctx->Transform.EyeUserPlane[p][2];
    equation[3] = (GLdouble) ctx->Transform.EyeUserPlane[p][3];
 }
+
+
+/* GL_EXT_cull_vertex */
+void GLAPIENTRY
+_mesa_CullParameterfvEXT(GLenum pname, GLfloat *params)
+{
+   GET_CURRENT_CONTEXT(ctx);
+   const GLmatrix *modelview = ctx->ModelviewMatrixStack.Top;
+   GLfloat pos[4];
+
+   if (pname != GL_CULL_VERTEX_EYE_POSITION_EXT && pname != GL_CULL_VERTEX_OBJECT_POSITION_EXT) {
+      _mesa_error(ctx, GL_INVALID_ENUM, "glCullParameterfvEXT");
+      return;
+   }
+   if (_math_matrix_is_dirty(ctx->ModelviewMatrixStack.Top))
+      _math_matrix_analyse(ctx->ModelviewMatrixStack.Top);
+
+   COPY_4V(pos, params);
+   FLUSH_VERTICES(ctx, _NEW_TRANSFORM, GL_TRANSFORM_BIT);
+   if (pname == GL_CULL_VERTEX_EYE_POSITION_EXT) {
+      COPY_4V(ctx->Transform.CullEyePos, pos);
+      TRANSFORM_POINT(ctx->Transform.CullObjPos, modelview->inv, pos);
+   } else {
+      COPY_4V(ctx->Transform.CullObjPos, pos);
+      TRANSFORM_POINT(ctx->Transform.CullEyePos, modelview->m, pos);
+   }
+}
+
+
+void GLAPIENTRY
+_mesa_CullParameterdvEXT(GLenum pname, GLdouble *params)
+{
+   GLfloat pos[4];
+
+   for (unsigned i = 0; i < 4; i++)
+      pos[i] = params[i];
+   _mesa_CullParameterfvEXT(pname, pos);
+}

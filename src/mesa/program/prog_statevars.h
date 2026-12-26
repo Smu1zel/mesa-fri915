@@ -114,6 +114,7 @@ typedef enum gl_state_index_ {
    STATE_VERTEX_PROGRAM_LOCAL,
    STATE_VERTEX_PROGRAM_LOCAL_ARRAY,
 
+   STATE_CULL_VERTEX_POSITION,  /* the viewer in object space */
    STATE_NORMAL_SCALE_EYESPACE,
    STATE_CURRENT_ATTRIB,        /* ctx->Current vertex attrib value */
    STATE_CURRENT_ATTRIB_MAYBE_VP_CLAMPED,        /* ctx->Current vertex attrib value after passthrough vertex processing */

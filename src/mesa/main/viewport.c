@@ -444,6 +444,8 @@ void _mesa_init_viewport(struct gl_context *ctx)
 
    ctx->Transform.ClipOrigin = GL_LOWER_LEFT;
    ctx->Transform.ClipDepthMode = GL_NEGATIVE_ONE_TO_ONE;
+   ASSIGN_4V(ctx->Transform.CullEyePos, 0, 0, 1, 0);
+   ASSIGN_4V(ctx->Transform.CullObjPos, 0, 0, 1, 0);
 
    /* Note: ctx->Const.MaxViewports may not have been set by the driver yet,
     * so just initialize all of them.

@@ -361,6 +361,12 @@ struct _mesa_glsl_parse_state {
       return EXT_shader_image_load_formatted_enable;
    }
 
+   /* The first version of GLSL in which arrays are objects */
+   unsigned array_version() const
+   {
+      return allow_glsl_120_subset_in_110 || array_objects_3DL_enable ? 110 : 120;
+   }
+
    bool has_implicit_conversions() const
    {
       return EXT_shader_implicit_conversions_enable ||
@@ -849,6 +855,8 @@ struct _mesa_glsl_parse_state {
 
    /* All other extensions go here, sorted alphabetically.
     */
+   bool array_objects_3DL_enable;
+   bool array_objects_3DL_warn;
    bool AMD_conservative_depth_enable;
    bool AMD_conservative_depth_warn;
    bool AMD_gpu_shader_half_float_enable;

@@ -2084,7 +2084,7 @@ ast_function_expression::handle_method(ir_exec_list *instructions,
    ir_rvalue *result;
    /* Handle "method calls" in GLSL 1.20 - namely, array.length() */
    YYLTYPE loc = get_location();
-   state->check_version(120, 300, &loc, "methods not supported");
+   state->check_version(state->array_version(), 300, &loc, "methods not supported");
 
    const char *method;
    method = field->primary_expression.identifier;
@@ -2218,7 +2218,7 @@ ast_function_expression::hir(ir_exec_list *instructions,
       }
 
       if (glsl_type_is_array(constructor_type)) {
-         if (!state->check_version(state->allow_glsl_120_subset_in_110 ? 110 : 120,
+         if (!state->check_version(state->array_version(),
                                    300, &loc, "array constructors forbidden")) {
             return ir_rvalue::error_value(state->linalloc);
          }

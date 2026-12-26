@@ -539,6 +539,7 @@ _mesa_delete_texture_object(struct gl_context *ctx,
 
    _mesa_reference_buffer_object_shared(ctx, &texObj->BufferObject, NULL);
    free(texObj->Label);
+   free(texObj->Palette.Colors);
 
    /* free this object */
    FREE(texObj);

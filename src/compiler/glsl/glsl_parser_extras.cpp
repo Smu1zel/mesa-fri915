@@ -701,6 +701,13 @@ has_KHR_shader_subgroup_quad(const _mesa_glsl_parse_state *state, gl_api api, ui
        state->consts->ShaderSubgroupQuadAllStages);
 }
 
+/* The arrays of GLSL 1.20 in GLSL 1.10 */
+static bool
+has_3DL_array_objects(const _mesa_glsl_parse_state *state, gl_api api, uint8_t version)
+{
+   return api == API_OPENGL_COMPAT;
+}
+
 #define EXT(NAME)                                           \
    { "GL_" #NAME, false, has_##NAME,                        \
      &_mesa_glsl_parse_state::NAME##_enable,                \
@@ -809,6 +816,9 @@ static const _mesa_glsl_extension _mesa_glsl_supported_extensions[] = {
 
    /* All other extensions go here, sorted alphabetically.
     */
+   { "GL_3DL_array_objects", false, has_3DL_array_objects,
+     &_mesa_glsl_parse_state::array_objects_3DL_enable,
+     &_mesa_glsl_parse_state::array_objects_3DL_warn },
    EXT(AMD_conservative_depth),
    EXT(AMD_gpu_shader_half_float),
    EXT(AMD_gpu_shader_int64),
