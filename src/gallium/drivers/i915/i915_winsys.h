@@ -214,6 +214,12 @@ struct i915_winsys {
                           struct i915_winsys_buffer *buffer);
 
    /**
+    * Optional: the buffer needs one more buffer_destroy before it goes away.
+    */
+   void (*buffer_reference)(struct i915_winsys *iws,
+                            struct i915_winsys_buffer *buffer);
+
+   /**
     * Check if a buffer is busy.
     */
    bool (*buffer_is_busy)(struct i915_winsys *iws,

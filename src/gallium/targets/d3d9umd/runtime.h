@@ -35,6 +35,10 @@ HANDLE umd_runtime_context(struct umd_runtime *);
  * flip to. The kernel driver may leave that out, see IGFX_EXEC_PICTURE. */
 void umd_runtime_picture(struct umd_runtime *, D3DKMT_HANDLE original, unsigned pitch, bool tiled,
                          D3DKMT_HANDLE primary);
+/* MPEG-2 motion compensation. The buffers in the record are indices into the handles: the target
+ * comes first. */
+bool umd_runtime_decode(struct umd_runtime *, const uint32_t *words, unsigned count, const IGFX_EXEC_VIDEO *,
+                        const D3DKMT_HANDLE *handles, unsigned nr_handles);
 /* Only one thread at a time may call back into Direct3D for a device. */
 void umd_runtime_enter(struct umd_runtime *);
 void umd_runtime_leave(struct umd_runtime *);

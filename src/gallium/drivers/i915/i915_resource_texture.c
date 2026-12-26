@@ -1172,6 +1172,33 @@ fail:
 }
 
 struct pipe_resource *
+i915_texture_view(struct pipe_screen *screen,
+                  const struct pipe_resource *template,
+                  struct i915_winsys_buffer *buffer, unsigned offset,
+                  unsigned stride)
+{
+   struct i915_winsys *iws = i915_screen(screen)->iws;
+   struct i915_texture *tex = CALLOC_STRUCT(i915_texture);
+
+   if (!tex)
+      return NULL;
+
+   tex->b = *template;
+   pipe_reference_init(&tex->b.reference, 1);
+   tex->b.screen = screen;
+   tex->stride = stride;
+   tex->tiling = I915_TILE_NONE;
+   tex->total_nblocksy = tex->b.height0;
+   i915_texture_set_level_info(tex, 0, 1);
+   tex->image_offset[0][0].nblocksx =
+      offset % stride / util_format_get_blocksize(tex->b.format);
+   tex->image_offset[0][0].nblocksy = offset / stride;
+   iws->buffer_reference(iws, buffer);
+   tex->buffer = buffer;
+   return &tex->b;
+}
+
+struct pipe_resource *
 i915_texture_from_handle(struct pipe_screen *screen,
                          const struct pipe_resource *template,
                          struct winsys_handle *whandle)

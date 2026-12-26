@@ -154,6 +154,14 @@ i915_texture_from_handle(struct pipe_screen *screen,
                          const struct pipe_resource *template,
                          struct winsys_handle *whandle);
 
+/* A linear texture somewhere in a buffer, which it shares with others. The offset is a
+ * multiple of 64 and also of the block size. For sampling and copies only.
+ */
+struct pipe_resource *i915_texture_view(struct pipe_screen *screen,
+                                        const struct pipe_resource *template,
+                                        struct i915_winsys_buffer *buffer,
+                                        unsigned offset, unsigned stride);
+
 struct pipe_resource *i915_user_buffer_create(struct pipe_screen *screen,
                                               void *ptr, unsigned bytes,
                                               unsigned usage);

@@ -345,7 +345,8 @@ update_map(struct i915_context *i915, uint32_t unit,
                ((maxlod) << MS4_MAX_LOD_SHIFT) |
                ((depth - 1) << MS4_VOLUME_DEPTH_SHIFT));
 
-   state[2] = 0;
+   /* Zero, except for i915_texture_view() */
+   state[2] = i915_texture_offset(tex, 0, 0);
 }
 
 static void

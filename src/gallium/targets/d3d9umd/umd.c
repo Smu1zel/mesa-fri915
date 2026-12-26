@@ -44,6 +44,7 @@
 
 #include "ddi.h"
 #include "runtime.h"
+#include "video.h"
 
 _Static_assert(sizeof(D3DDDIVERTEXELEMENT) == sizeof(D3DVERTEXELEMENT9), "declarations");
 _Static_assert(sizeof(D3DDDI_LIGHT) == sizeof(D3DLIGHT9), "lights");
@@ -73,7 +74,7 @@ struct adapter {
    bool soft; /* Tests without the hardware */
    struct pipe_screen *screen; /* Answers questions only */
    D3DCAPS9 caps;
-   FORMATOP formats[40];
+   FORMATOP formats[48];
    unsigned nr_formats;
 };
 
@@ -85,6 +86,11 @@ enum {
 
 struct state_set {
    struct NineStateBlock9 *block;
+};
+
+struct decoder {
+   struct umd_decoder *umd;
+   struct decoder *next;
 };
 
 struct device {
@@ -104,9 +110,11 @@ struct device {
    struct { const void *data; unsigned stride; } um[STREAMS];
    const void *um_index;
    unsigned um_index_size;
+   struct umd_blender *blender; /* For video, made when needed */
+   struct decoder *decoders;
 };
 
-enum kind { SYSTEM, TEXTURE, CUBE, VOLUME, DEPTH, VERTICES, INDICES };
+enum kind { SYSTEM, TEXTURE, CUBE, VOLUME, DEPTH, VERTICES, INDICES, YUV, DECODER_INPUT };
 
 struct resource {
    enum kind kind;
@@ -128,6 +136,7 @@ struct resource {
    volatile LONG taken[COPIES];
    unsigned current;
    struct pipe_transfer *persistent;
+   struct umd_yuv **yuv; /* One per subresource */
    struct lock {
       struct pipe_transfer *transfer;
       uint8_t *copy; /* Instead of the texture itself, see needs_copy */
@@ -389,6 +398,19 @@ static void read_formats(struct adapter *a)
       }
       if (op) a->formats[a->nr_formats++] = (FORMATOP){(D3DDDIFORMAT)f, op, 0, 0, 0};
    }
+   /* For video. Direct3D converts them only to RGB, and only when it copies. The chip can
+    * also convert two of them while it samples a texture. */
+   static const D3DFORMAT yuv[] = {
+      MAKEFOURCC('N', 'V', '1', '2'), MAKEFOURCC('Y', 'V', '1', '2'), MAKEFOURCC('I', 'M', 'C', '3'),
+      D3DFMT_YUY2, D3DFMT_UYVY, MAKEFOURCC('A', 'Y', 'U', 'V'), MAKEFOURCC('A', 'I', '4', '4'),
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(yuv) && !a->soft; i++) {
+      UINT op = FORMATOP_OFFSCREENPLAIN | (i < 5 ? FORMATOP_CONVERT_TO_ARGB : 0);
+      if ((yuv[i] == D3DFMT_YUY2 || yuv[i] == D3DFMT_UYVY) &&
+          usable(a, yuv[i], PIPE_TEXTURE_2D, PIPE_BIND_SAMPLER_VIEW, false))
+         op |= FORMATOP_TEXTURE;
+      a->formats[a->nr_formats++] = (FORMATOP){(D3DDDIFORMAT)yuv[i], op, 0, 0, 0};
+   }
 }
 
 /* DirectDraw and Direct3D 3 to 7 describe a device with structures that clash with
@@ -530,7 +552,8 @@ static HRESULT APIENTRY get_caps(HANDLE h, const D3DDDIARG_GETCAPS *arg)
       from = &count;
       bytes = sizeof(count);
       break;
-   default: /* No overlays, video or encryption */
+   default: /* No overlays or encryption */
+      if (!a->soft && umd_video_caps(arg, (a->info.Features & IGFX_FEATURE_VIDEO) != 0)) return S_OK;
       memset(arg->pData, 0, arg->DataSize);
       return S_OK;
    }
@@ -635,6 +658,11 @@ static void free_resource(struct device *d, struct resource *r)
    for (unsigned i = 0; i < r->nr_nine; i++)
       if (r->nine[i]) NineUnknown_Release(r->nine[i]);
    if (r->shown) NineUnknown_Release(r->shown);
+   for (unsigned i = 0; r->yuv && i < r->nr_info; i++) {
+      for (struct decoder *q = d->decoders; q; q = q->next) umd_decoder_forget(q->umd, r->yuv[i]);
+      umd_yuv_destroy(r->yuv[i]);
+   }
+   free(r->yuv);
    free(r->nine);
    free(r->info);
    free(r);
@@ -812,6 +840,19 @@ static void hide_buffer(struct device *d, struct resource *r)
    if (bound) set_target(d, surface(r, 0));
 }
 
+static HRESULT create_yuv(struct device *d, struct resource *r)
+{
+   r->kind = YUV;
+   r->nr_nine = 0;
+   if (!d->rt || r->attached || r->mips > 1) return E_NOTIMPL;
+   r->yuv = calloc(r->nr_info, sizeof(*r->yuv));
+   if (!r->yuv) return E_OUTOFMEMORY;
+   for (unsigned i = 0; i < r->nr_info; i++)
+      if (!(r->yuv[i] = umd_yuv_create(d->screen, (D3DDDIFORMAT)r->format, r->info[i].Width, r->info[i].Height)))
+         return D3DERR_OUTOFVIDEOMEMORY;
+   return S_OK;
+}
+
 static struct resource *new_resource(unsigned nr_info, unsigned nr_nine)
 {
    struct resource *r = calloc(1, sizeof(*r));
@@ -853,8 +894,15 @@ static HRESULT APIENTRY create_resource(HANDLE h, D3DDDIARG_CREATERESOURCE *arg)
 
    HRESULT hr = S_OK;
    const D3DDDI_SURFACEINFO *s = &r->info[0];
+   const bool packed_yuv = r->format == D3DFMT_YUY2 || r->format == D3DFMT_UYVY;
    if (f.VertexBuffer || f.IndexBuffer) {
       hr = create_buffer(d, r);
+   } else if (f.DecodeCompressedBuffer) {
+      r->kind = DECODER_INPUT;
+      r->nr_nine = 0;
+      if (arg->Pool != D3DDDIPOOL_SYSTEMMEM) hr = E_NOTIMPL; /* The runtime keeps their memory */
+   } else if (arg->Pool != D3DDDIPOOL_SYSTEMMEM && umd_yuv_format(arg->Format) && !(f.Texture && packed_yuv)) {
+      hr = create_yuv(d, r);
    } else {
       r->pf = d3d9_to_pipe_format_internal(r->format);
       if (arg->Pool == D3DDDIPOOL_SYSTEMMEM) {
@@ -996,6 +1044,19 @@ static HRESULT APIENTRY lock_resource(HANDLE h, D3DDDIARG_LOCK *arg)
       return S_OK;
    }
    if (arg->Flags.NotifyOnly) return S_OK;
+   if (r->kind == YUV) {
+      flush(d);
+      if (arg->Flags.DoNotWait && umd_yuv_busy(r->yuv[sub])) return D3DERR_WASSTILLDRAWING;
+      unsigned pitch;
+      uint8_t *data = umd_yuv_map(r->yuv[sub], !arg->Flags.ReadOnly, &pitch);
+      if (!data) return failed("Lock", D3DERR_DRIVERINTERNALERROR);
+      const unsigned cpp = r->format == MAKEFOURCC('A', 'Y', 'U', 'V') ? 4 :
+                           r->format == D3DFMT_YUY2 || r->format == D3DFMT_UYVY ? 2 : 1;
+      arg->pSurfData = data + box.y * pitch + box.x * cpp;
+      arg->Pitch = pitch;
+      arg->SlicePitch = pitch * r->info[sub].Height;
+      return S_OK;
+   }
 
    struct lock *l = &r->locks[sub];
    unsigned level, layer;
@@ -1057,6 +1118,8 @@ static HRESULT APIENTRY unlock_resource(HANDLE h, const D3DDDIARG_UNLOCK *arg)
    struct device *d = h;
    struct resource *r = arg->hResource;
    TRACE("Unlock %p.%u", r, arg->SubResourceIndex);
+   if (r->kind == YUV && arg->SubResourceIndex < r->nr_info && !arg->Flags.NotifyOnly)
+      umd_yuv_unmap(r->yuv[arg->SubResourceIndex]);
    if (!video(r) || arg->SubResourceIndex >= r->nr_info) return S_OK;
    struct lock *l = &r->locks[arg->SubResourceIndex];
    if (l->transfer) d->pipe->texture_unmap(d->pipe, l->transfer);
@@ -1249,6 +1312,57 @@ static HRESULT slow_blt(struct device *d, const D3DDDIARG_BLT *arg)
    return to ? S_OK : D3DERR_DRIVERINTERNALERROR;
 }
 
+static struct umd_blender *blender(struct device *d)
+{
+   if (!d->blender && d->rt) d->blender = umd_blender_create(d->screen);
+   return d->blender;
+}
+
+static struct umd_picture picture(const struct resource *r, unsigned sub)
+{
+   struct umd_picture p = {NULL};
+   if (r->kind == YUV && sub < r->nr_info) p.yuv = r->yuv[sub];
+   else p.rgb = storage(r, sub, &p.level, &p.layer);
+   return p;
+}
+
+/* All planes of a YUV surface or of one in system memory */
+static struct umd_pixels map_yuv(struct resource *r, unsigned sub, bool write)
+{
+   struct umd_pixels p = {.height = r->info[sub].Height};
+   if (r->kind == YUV) {
+      p.data = umd_yuv_map(r->yuv[sub], write, &p.pitch);
+   } else {
+      p.data = (uint8_t *)r->info[sub].pSysMem;
+      p.pitch = r->info[sub].SysMemPitch;
+   }
+   return p;
+}
+
+static HRESULT blt_yuv(struct device *d, const D3DDDIARG_BLT *arg)
+{
+   struct resource *src = arg->hSrcResource, *dst = arg->hDstResource;
+   const RECT *s = &arg->SrcRect, *t = &arg->DstRect;
+   const bool same = s->right - s->left == t->right - t->left && s->bottom - s->top == t->bottom - t->top;
+   if (src->kind == YUV && video(dst)) {
+      const struct umd_picture to = picture(dst, arg->DstSubResourceIndex), from = picture(src, arg->SrcSubResourceIndex);
+      flush(d);
+      return blender(d) ? umd_blender_convert(d->blender, &to, t, &from, s, arg->Flags.Linear) : E_OUTOFMEMORY;
+   }
+   if (src->format != dst->format || !same || video(src)) return E_NOTIMPL;
+   if (src->kind == YUV && dst->kind == YUV) {
+      umd_yuv_copy(d->pipe, dst->yuv[arg->DstSubResourceIndex], t->left, t->top, src->yuv[arg->SrcSubResourceIndex], s);
+      return S_OK;
+   }
+   flush(d);
+   const struct umd_pixels from = map_yuv(src, arg->SrcSubResourceIndex, false);
+   const struct umd_pixels to = map_yuv(dst, arg->DstSubResourceIndex, true);
+   if (from.data && to.data) umd_yuv_copy_memory((D3DDDIFORMAT)src->format, to, t->left, t->top, from, s);
+   if (from.data && src->kind == YUV) umd_yuv_unmap(src->yuv[arg->SrcSubResourceIndex]);
+   if (to.data && dst->kind == YUV) umd_yuv_unmap(dst->yuv[arg->DstSubResourceIndex]);
+   return from.data && to.data ? S_OK : D3DERR_DRIVERINTERNALERROR;
+}
+
 static HRESULT APIENTRY blt(HANDLE h, const D3DDDIARG_BLT *arg)
 {
    struct device *d = h;
@@ -1265,7 +1379,9 @@ static HRESULT APIENTRY blt(HANDLE h, const D3DDDIARG_BLT *arg)
    const bool hard = arg->Flags.SrcColorKey || arg->Flags.DstColorKey || arg->Flags.Rotate;
    const bool mirrored = arg->Flags.MirrorLeftRight || arg->Flags.MirrorUpDown;
    HRESULT hr = S_OK;
-   if (sw == dw && sh == dh && src->pf == dst->pf && !mirrored && !hard) {
+   if (src->kind == YUV || dst->kind == YUV) {
+      hr = blt_yuv(d, arg);
+   } else if (sw == dw && sh == dh && src->pf == dst->pf && !mirrored && !hard) {
       struct pipe_box box;
       u_box_2d(s->left, s->top, sw, sh, &box);
       hr = copy(d, dst, arg->DstSubResourceIndex, t->left, t->top, 0, src, arg->SrcSubResourceIndex, &box);
@@ -1370,6 +1486,14 @@ static HRESULT APIENTRY color_fill(HANDLE h, const D3DDDIARG_COLORFILL *arg)
    TRACE("ColorFill %p.%u %08lx", r, arg->SubResourceIndex, arg->Color);
    if (arg->SubResourceIndex >= r->nr_info) return E_INVALIDARG;
    if (w <= 0 || ht <= 0) return S_OK;
+   if (r->kind == YUV) {
+      flush(d);
+      const struct umd_pixels to = map_yuv(r, arg->SubResourceIndex, true);
+      if (!to.data) return D3DERR_DRIVERINTERNALERROR;
+      umd_yuv_fill_memory((D3DDDIFORMAT)r->format, to, t, arg->Color);
+      umd_yuv_unmap(r->yuv[arg->SubResourceIndex]);
+      return S_OK;
+   }
    struct pipe_resource *res = storage(r, arg->SubResourceIndex, &level, &layer);
    union pipe_color_union color;
    d3dcolor_to_pipe_color_union(&color, arg->Color);
@@ -2047,6 +2171,154 @@ static HRESULT APIENTRY get_query_data(HANDLE h, const D3DDDIARG_GETQUERYDATA *a
    return S_OK;
 }
 
+/* ---- Video -------------------------------------------------------------- */
+
+static HRESULT APIENTRY create_decoder(HANDLE h, D3DDDIARG_CREATEDECODEDEVICE *arg)
+{
+   struct device *d = h;
+   TRACE("CreateDecodeDevice %08lx format %x %ux%u", arg->pGuid->Data1, arg->VideoDesc.Format,
+         arg->VideoDesc.SampleWidth, arg->VideoDesc.SampleHeight);
+   if (!d->rt || !(d->adapter->info.Features & IGFX_FEATURE_VIDEO)) return D3DERR_NOTAVAILABLE;
+   if (arg->VideoDesc.Format != (D3DDDIFORMAT)MAKEFOURCC('I', 'M', 'C', '3')) return E_INVALIDARG;
+   struct decoder *q = calloc(1, sizeof(*q));
+   if (!q) return E_OUTOFMEMORY;
+   q->umd = umd_decoder_create(d->rt, d->screen, arg->pGuid);
+   if (!q->umd) {
+      free(q);
+      return failed("CreateDecodeDevice", E_INVALIDARG);
+   }
+   q->next = d->decoders;
+   d->decoders = q;
+   arg->hDecode = q;
+   return S_OK;
+}
+
+static HRESULT APIENTRY destroy_decoder(HANDLE h, HANDLE decoder)
+{
+   struct device *d = h;
+   TRACE("DestroyDecodeDevice");
+   for (struct decoder **q = &d->decoders; *q; q = &(*q)->next) {
+      struct decoder *old = *q;
+      if (old != decoder) continue;
+      *q = old->next;
+      umd_decoder_destroy(old->umd);
+      free(old);
+      break;
+   }
+   return S_OK;
+}
+
+static HRESULT APIENTRY set_decode_target(HANDLE h, const D3DDDIARG_SETDECODERENDERTARGET *arg)
+{
+   const struct resource *r = arg->hRenderTarget;
+   TRACE("SetDecodeRenderTarget %p.%u", r, arg->SubResourceIndex);
+   if (!r || r->kind != YUV || arg->SubResourceIndex >= r->nr_info) return failed("SetDecodeRenderTarget", E_INVALIDARG);
+   umd_decoder_target(((struct decoder *)arg->hDecode)->umd, r->yuv[arg->SubResourceIndex]);
+   umd_decoder_surfaces(((struct decoder *)arg->hDecode)->umd, r->yuv, r->nr_info);
+   return S_OK;
+}
+
+static HRESULT APIENTRY begin_decoding(HANDLE h, D3DDDIARG_DECODEBEGINFRAME *arg)
+{
+   TRACE("DecodeBeginFrame");
+   umd_decoder_begin(((struct decoder *)arg->hDecode)->umd);
+   return S_OK;
+}
+
+static HRESULT APIENTRY execute_decoding(HANDLE h, const D3DDDIARG_DECODEEXECUTE *arg)
+{
+   struct umd_decode_data data[16];
+   TRACE("DecodeExecute %u buffers", arg->NumCompBuffers);
+   if (arg->NumCompBuffers > ARRAY_SIZE(data)) return E_INVALIDARG;
+   for (unsigned i = 0; i < arg->NumCompBuffers; i++) {
+      const DXVADDI_DECODEBUFFERDESC *b = &arg->pCompressedBuffers[i];
+      const struct resource *r = b->hBuffer;
+      TRACE(" type %d, %u bytes at %u, %u macroblocks", b->CompressedBufferType, b->DataSize, b->DataOffset,
+            b->NumMBsInBuffer);
+      if (!r || r->kind != DECODER_INPUT) return failed("DecodeExecute", E_INVALIDARG);
+      const D3DDDI_SURFACEINFO *s = &r->info[0];
+      const unsigned size = s->Width * MAX2(s->Height, 1);
+      if (b->DataOffset > size || b->DataSize > size - b->DataOffset) return failed("DecodeExecute", E_INVALIDARG);
+      data[i] = (struct umd_decode_data){b->CompressedBufferType, (const uint8_t *)s->pSysMem + b->DataOffset,
+                                         b->DataSize, b->NumMBsInBuffer};
+   }
+   flush(h); /* The program may have copied one of these surfaces */
+   return failed("DecodeExecute",
+                 umd_decoder_execute(((struct decoder *)arg->hDecode)->umd, data, arg->NumCompBuffers));
+}
+
+static HRESULT APIENTRY end_decoding(HANDLE h, D3DDDIARG_DECODEENDFRAME *arg)
+{
+   TRACE("DecodeEndFrame");
+   return S_OK;
+}
+
+struct processor {
+   GUID id;
+   const struct resource *target;
+   unsigned sub;
+};
+
+static HRESULT APIENTRY create_processor(HANDLE h, D3DDDIARG_CREATEVIDEOPROCESSDEVICE *arg)
+{
+   struct device *d = h;
+   TRACE("CreateVideoProcessDevice %08lx format %x %ux%u to %d", arg->pVideoProcGuid->Data1, arg->VideoDesc.Format,
+         arg->VideoDesc.SampleWidth, arg->VideoDesc.SampleHeight, arg->RenderTargetFormat);
+   struct processor *p = blender(d) ? calloc(1, sizeof(*p)) : NULL;
+   if (!p) return E_OUTOFMEMORY;
+   p->id = *arg->pVideoProcGuid;
+   arg->hVideoProcess = p;
+   return S_OK;
+}
+
+static HRESULT APIENTRY destroy_processor(HANDLE h, HANDLE processor)
+{
+   TRACE("DestroyVideoProcessDevice");
+   free(processor);
+   return S_OK;
+}
+
+static HRESULT APIENTRY set_process_target(HANDLE h, const D3DDDIARG_SETVIDEOPROCESSRENDERTARGET *arg)
+{
+   struct processor *p = arg->hVideoProcess;
+   TRACE("SetVideoProcessRenderTarget %p.%u", arg->hRenderTarget, arg->SubResourceIndex);
+   p->target = arg->hRenderTarget;
+   p->sub = arg->SubResourceIndex;
+   return S_OK;
+}
+
+static HRESULT APIENTRY begin_processing(HANDLE h, HANDLE processor)
+{
+   TRACE("VideoProcessBeginFrame");
+   return S_OK;
+}
+
+static HRESULT APIENTRY process_video(HANDLE h, const D3DDDIARG_VIDEOPROCESSBLT *arg)
+{
+   struct device *d = h;
+   const struct processor *p = arg->hVideoProcess;
+   struct umd_picture samples[32];
+   TRACE("VideoProcessBlt of %u surfaces", arg->NumSrcSurfaces);
+   if (!p->target || arg->NumSrcSurfaces > ARRAY_SIZE(samples)) return E_INVALIDARG;
+   const struct umd_picture target = picture(p->target, p->sub);
+   if (!target.rgb) return failed("VideoProcessBlt target", E_INVALIDARG);
+   for (unsigned i = 0; i < arg->NumSrcSurfaces; i++) {
+      const DXVADDI_VIDEOSAMPLE *s = &arg->pSrcSurfaces[i];
+      TRACE(" sample %x format %d (%ld,%ld %ld,%ld) -> (%ld,%ld %ld,%ld)", s->SampleFormat.Value,
+            ((const struct resource *)s->SrcResource)->format, s->SrcRect.left, s->SrcRect.top, s->SrcRect.right,
+            s->SrcRect.bottom, s->DstRect.left, s->DstRect.top, s->DstRect.right, s->DstRect.bottom);
+      samples[i] = picture(s->SrcResource, s->SrcSubResourceIndex);
+   }
+   flush(d);
+   return failed("VideoProcessBlt", umd_blender_run(d->blender, &p->id, &target, arg, samples));
+}
+
+static HRESULT APIENTRY end_processing(HANDLE h, D3DDDIARG_VIDEOPROCESSENDFRAME *arg)
+{
+   TRACE("VideoProcessEndFrame");
+   return S_OK;
+}
+
 /* ---- Entry points without work to do ------------------------------------ */
 
 static HRESULT APIENTRY validate_device(HANDLE h, D3DDDIARG_VALIDATETEXTURESTAGESTATE *arg)
@@ -2069,6 +2341,8 @@ static HRESULT APIENTRY destroy_device(HANDLE h)
 {
    struct device *d = h;
    TRACE("DestroyDevice");
+   while (d->decoders) destroy_decoder(d, d->decoders);
+   umd_blender_destroy(d->blender);
    if (d->nine) {
       flush(d);
       NineUnknown_Release(NineUnknown(d->nine));
@@ -2195,6 +2469,18 @@ static HRESULT APIENTRY create_device(HANDLE h, D3DDDIARG_CREATEDEVICE *arg)
    f->pfnSetPixelShaderConstB = set_ps_b;
    f->pfnCreatePixelShader = create_ps;
    f->pfnDeletePixelShader = delete_object;
+   f->pfnCreateDecodeDevice = create_decoder;
+   f->pfnDestroyDecodeDevice = destroy_decoder;
+   f->pfnSetDecodeRenderTarget = set_decode_target;
+   f->pfnDecodeBeginFrame = begin_decoding;
+   f->pfnDecodeEndFrame = end_decoding;
+   f->pfnDecodeExecute = execute_decoding;
+   f->pfnCreateVideoProcessDevice = create_processor;
+   f->pfnDestroyVideoProcessDevice = destroy_processor;
+   f->pfnSetVideoProcessRenderTarget = set_process_target;
+   f->pfnVideoProcessBeginFrame = begin_processing;
+   f->pfnVideoProcessEndFrame = end_processing;
+   f->pfnVideoProcessBlt = process_video;
    f->pfnDestroyDevice = destroy_device;
    f->pfnQueryResourceResidency = (void *)ignore2;
    f->pfnOpenResource = open_resource;

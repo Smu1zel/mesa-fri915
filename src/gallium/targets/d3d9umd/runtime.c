@@ -314,33 +314,29 @@ static bool take_picture(struct umd_runtime *r, const unsigned *handles, unsigne
    return original < nr && primary < nr;
 }
 
-static int submit(void *ptr, const uint32_t *words, unsigned count,
-                  const struct i915_reloc *relocs, unsigned nr_relocs,
-                  const unsigned *handles, const uint8_t *written, unsigned nr_handles)
+/* The record of the version comes last. */
+static bool render(struct umd_runtime *r, unsigned version, const uint32_t *words, unsigned count,
+                   const struct i915_reloc *relocs, unsigned nr_relocs, const void *record, unsigned bytes,
+                   const unsigned *handles, const uint8_t *written, unsigned nr_handles)
 {
-   struct umd_runtime *r = ptr;
    D3DDDICB_CREATECONTEXT *ctx = &r->ctx;
-   IGFX_EXEC_PICTURE picture;
-   const bool copy = take_picture(r, handles, nr_handles, &picture);
-   const IGFX_EXEC_COMMAND head = {IGFX_RENDER_MAGIC, copy ? IGFX_EXEC_PICTURE_VERSION : IGFX_EXEC_VERSION,
-                                   count, nr_relocs};
+   const IGFX_EXEC_COMMAND head = {IGFX_RENDER_MAGIC, version, count, nr_relocs};
    D3DDDICB_RENDER a = {0};
-   a.CommandLength = sizeof(head) + count * sizeof(*words) + nr_relocs * sizeof(*relocs) +
-                     (copy ? sizeof(picture) : 0);
+   a.CommandLength = sizeof(head) + count * sizeof(*words) + nr_relocs * sizeof(*relocs) + bytes;
    a.NumAllocations = nr_handles + 1; /* The fence comes last */
    a.hContext = ctx->hContext;
    if (!count || count > I915_MAX_WORDS || nr_relocs > I915_MAX_RELOCS ||
        a.CommandLength > ctx->CommandBufferSize || a.NumAllocations > ctx->AllocationListSize) {
       umd_log("Stream too large: %u words, %u relocations, %u buffers", count, nr_relocs, nr_handles);
-      return 0;
+      return false;
    }
    uint8_t *out = ctx->pCommandBuffer;
    memcpy(out, &head, sizeof(head));
    out += sizeof(head);
    memcpy(out, words, count * sizeof(*words));
    out += count * sizeof(*words);
-   memcpy(out, relocs, nr_relocs * sizeof(*relocs));
-   if (copy) memcpy(out + nr_relocs * sizeof(*relocs), &picture, sizeof(picture));
+   if (nr_relocs) memcpy(out, relocs, nr_relocs * sizeof(*relocs));
+   if (bytes) memcpy(out + nr_relocs * sizeof(*relocs), record, bytes);
    memset(ctx->pAllocationList, 0, a.NumAllocations * sizeof(*ctx->pAllocationList));
    for (unsigned i = 0; i < nr_handles; i++) {
       ctx->pAllocationList[i].hAllocation = handles[i];
@@ -355,12 +351,29 @@ static int submit(void *ptr, const uint32_t *words, unsigned count,
    umd_runtime_leave(r);
    umd_end(UMD_SUBMIT, begin);
    words_sent += count;
-   if (!check(r, "Render", hr)) return 0;
+   if (!check(r, "Render", hr)) return false;
    ctx->pCommandBuffer = a.pNewCommandBuffer;
    ctx->CommandBufferSize = a.NewCommandBufferSize;
    ctx->pAllocationList = a.pNewAllocationList;
    ctx->AllocationListSize = a.NewAllocationListSize;
-   return 1;
+   return true;
+}
+
+static int submit(void *ptr, const uint32_t *words, unsigned count,
+                  const struct i915_reloc *relocs, unsigned nr_relocs,
+                  const unsigned *handles, const uint8_t *written, unsigned nr_handles)
+{
+   IGFX_EXEC_PICTURE picture;
+   const bool copy = take_picture(ptr, handles, nr_handles, &picture);
+   return render(ptr, copy ? IGFX_EXEC_PICTURE_VERSION : IGFX_EXEC_VERSION, words, count, relocs, nr_relocs,
+                 &picture, copy ? sizeof(picture) : 0, handles, written, nr_handles);
+}
+
+bool umd_runtime_decode(struct umd_runtime *r, const uint32_t *words, unsigned count, const IGFX_EXEC_VIDEO *video,
+                        const D3DKMT_HANDLE *handles, unsigned nr_handles)
+{
+   static const uint8_t written[4] = {1};
+   return render(r, IGFX_EXEC_VIDEO_VERSION, words, count, NULL, 0, video, sizeof(*video), handles, written, nr_handles);
 }
 
 unsigned umd_runtime_sequence(struct umd_runtime *r) { return r->submitted; }

@@ -132,6 +132,8 @@ static void release(struct i915_winsys *ws, struct i915_winsys_buffer *bo)
    LeaveCriticalSection(&w->guard);
 }
 
+static void share(struct i915_winsys *ws, struct i915_winsys_buffer *bo) { InterlockedIncrement(&bo->refs); }
+
 static void *map(struct i915_winsys *ws, struct i915_winsys_buffer *bo, bool write)
 {
    struct wddm *w = wddm(ws);
@@ -382,6 +384,7 @@ struct i915_winsys *i915_wddm_create(const struct i915_transport *io)
       .pci_id = io->pci_id, .aperture_size = aperture, .get_fd = fd, .destroy = destroy,
       .buffer_create = create, .buffer_create_tiled = surface, .buffer_map = map,
       .buffer_unmap = unmap, .buffer_write = write_bo, .buffer_destroy = release,
+      .buffer_reference = share,
       .buffer_is_busy = busy, .buffer_from_handle = import_bo, .buffer_get_handle = export_bo,
       .batchbuffer_create = new_batch, .batchbuffer_destroy = destroy_batch,
       .batchbuffer_reloc = reloc, .validate_buffers = validate, .batchbuffer_flush = flush,

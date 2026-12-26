@@ -8,7 +8,7 @@ endforeach
 
 libigfxumd = shared_library(
   'igfxumd32',
-  ['umd.c', 'runtime.c'],
+  ['umd.c', 'runtime.c', 'video.c'],
   vs_module_defs : 'igfxumd32.def',
   include_directories : [
     inc_d3d9, inc_include, inc_src, inc_gallium, inc_gallium_aux,
