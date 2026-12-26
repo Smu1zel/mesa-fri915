@@ -824,6 +824,7 @@ struct i915_upload {
    uint8_t *map;
    unsigned size, used;
    unsigned users; /* Transfers, and the context while pieces are left */
+   unsigned resets; /* Of the GPU when the buffer was mapped */
 };
 
 #define UPLOAD_SIZE (512 * 1024)
@@ -850,6 +851,7 @@ upload_create(struct i915_context *i915, unsigned size)
    upload->users = 1;
    /* The winsys keeps vertex buffers for later, which suits these as well. */
    upload->buffer = iws->buffer_create(iws, size, I915_NEW_VERTEX);
+   upload->resets = iws->resets ? *iws->resets : 0;
    if (upload->buffer)
       upload->map = iws->buffer_map(iws, upload->buffer, true);
    if (upload->map)
@@ -870,7 +872,8 @@ upload_alloc(struct i915_context *i915, unsigned size, unsigned *offset)
    if (size > UPLOAD_SIZE / 2)
       return upload_create(i915, size);
 
-   if (upload && upload->size - upload->used < size) {
+   if (upload && (upload->size - upload->used < size ||
+                  (i915->iws->resets && *i915->iws->resets != upload->resets))) {
       i915_upload_release(i915, upload);
       i915->upload = upload = NULL;
    }

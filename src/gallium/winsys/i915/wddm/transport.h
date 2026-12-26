@@ -4,7 +4,7 @@
 
 // Plain C boundary between MinGW Gallium and the SDK-built D3DKMT bridge.
 // No cross-runtime allocation ownership. Every callback is thread safe.
-#define I915_TRANSPORT_VERSION 8u
+#define I915_TRANSPORT_VERSION 9u
 
 enum { I915_MAX_WORDS = 8192, I915_MAX_RELOCS = 512, I915_MAX_BUFFERS = 256 };
 enum { I915_LOCK_READ, I915_LOCK_WRITE };
@@ -54,6 +54,8 @@ struct i915_transport {
    // Optional. Marks the end of what has been submitted. Zero if Windows can't, then use wait.
    unsigned (*mark)(void *);
    int (*reached)(void *, unsigned mark, unsigned milliseconds);
+   // Optional. Goes up when the GPU was reset: every buffer is empty and has other memory.
+   const volatile unsigned *resets;
 };
 
 typedef int (*i915_open_fn)(struct i915_transport *);

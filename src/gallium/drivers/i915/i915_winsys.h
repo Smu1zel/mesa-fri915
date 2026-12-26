@@ -87,6 +87,9 @@ struct i915_winsys {
    /** There are tiled surfaces but no fences, so only the 3D engine can use them. */
    bool unfenced_tiles;
    bool append_vertices; /**< A mapped vertex buffer outlives a batch. */
+   /** Counts the resets of the GPU. Each empties all buffers, and a mapping from before
+    * no longer leads to its buffer. Optional. */
+   const volatile unsigned *resets;
 
    /**
     * Batchbuffer functions.

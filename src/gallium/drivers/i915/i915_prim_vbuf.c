@@ -77,6 +77,7 @@ struct i915_vbuf_render {
    size_t vbo_sw_offset;  /**< offset that we work with */
    size_t vbo_index;      /**< index offset to be added to all indices */
    void *vbo_ptr;
+   unsigned vbo_resets;   /**< of the GPU when the buffer was mapped */
    size_t vbo_max_used;
    size_t vbo_max_index; /**< index offset to be added to all indices */
 };
@@ -193,6 +194,9 @@ i915_vbuf_render_reserve(struct i915_vbuf_render *i915_render, size_t size)
    if (i915->vbo_flushed && !i915->iws->append_vertices)
       return false;
 
+   if (i915->iws->resets && *i915->iws->resets != i915_render->vbo_resets)
+      return false;
+
    return true;
 }
 
@@ -231,6 +235,7 @@ i915_vbuf_render_new_buf(struct i915_vbuf_render *i915_render, size_t size)
 
    i915_render->vbo =
       iws->buffer_create(iws, i915_render->vbo_size, I915_NEW_VERTEX);
+   i915_render->vbo_resets = iws->resets ? *iws->resets : 0;
    i915_render->vbo_ptr = iws->buffer_map(iws, i915_render->vbo, true);
 
    /* Without memory only this draw is lost. The next one tries again. */
