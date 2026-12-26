@@ -1610,6 +1610,27 @@ CSMT_ITEM_NO_WAIT(nine_context_set_sampler_state,
     context->changed.sampler[Sampler] |= 1 << Type;
 }
 
+CSMT_ITEM_NO_WAIT(nine_context_set_color_key,
+                  ARG_VAL(DWORD, Sampler),
+                  ARG_VAL(DWORD, Mode),
+                  ARG_VAL(DWORD, Low),
+                  ARG_VAL(DWORD, High))
+{
+    struct nine_context *context = &device->context;
+    DWORD *samp = context->samp[Sampler];
+
+    if (samp[NINED3DSAMP_KEYMODE] == Mode &&
+        samp[NINED3DSAMP_KEYLOW] == Low &&
+        samp[NINED3DSAMP_KEYHIGH] == High)
+        return;
+
+    samp[NINED3DSAMP_KEYMODE] = Mode;
+    samp[NINED3DSAMP_KEYLOW] = Low;
+    samp[NINED3DSAMP_KEYHIGH] = High;
+    context->changed.group |= NINE_STATE_SAMPLER;
+    context->changed.sampler[Sampler] |= 1 << D3DSAMP_MAGFILTER;
+}
+
 CSMT_ITEM_NO_WAIT(nine_context_set_stream_source_apply,
                   ARG_VAL(UINT, StreamNumber),
                   ARG_BIND_RES(struct pipe_resource, res),
@@ -2928,7 +2949,10 @@ static const DWORD nine_samp_state_defaults[NINED3DSAMP_LAST + 1] =
     [D3DSAMP_DMAPOFFSET] = 0,
     [NINED3DSAMP_MINLOD] = 0,
     [NINED3DSAMP_SHADOW] = 0,
-    [NINED3DSAMP_CUBETEX] = 0
+    [NINED3DSAMP_CUBETEX] = 0,
+    [NINED3DSAMP_KEYMODE] = 0,
+    [NINED3DSAMP_KEYLOW] = 0,
+    [NINED3DSAMP_KEYHIGH] = 0
 };
 
 /* Note: The following 4 functions assume there is no

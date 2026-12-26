@@ -486,6 +486,12 @@ struct pipe_sampler_state
    float lod_bias;               /**< LOD/lambda bias */
    float min_lod, max_lod;       /**< LOD clamp range, after bias */
    union pipe_color_union border_color;
+   /* For Direct3D. Only i915 looks at these. */
+   unsigned min_4x4:2;           /**< PIPE_TEX_4X4_x, instead of min_img_filter */
+   unsigned mag_4x4:2;
+   unsigned color_key_mode:2;    /**< PIPE_TEX_COLOR_KEY_x */
+   unsigned pad2:26;
+   uint32_t color_key[2];        /**< Lowest and highest A8R8G8B8 color */
    enum pipe_format border_color_format;      /**< only with PIPE_QUIRK_TEXTURE_BORDER_COLOR_SWIZZLE_FREEDRENO, must be last */
 };
 

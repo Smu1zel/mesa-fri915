@@ -171,6 +171,12 @@ struct i915_state {
    unsigned sampler_enable_flags;
    unsigned sampler_enable_nr;
 
+   /* Color keys that the samplers refer to, and the palette for L4A4 */
+   uint32_t color_key[4][2];
+   unsigned num_color_keys;
+   bool grey_palette;
+   bool wide_filters; /* 4x4 texels, need their coefficients */
+
    /* texture image buffers */
    unsigned texbuffer[I915_SAMPLERS][3];
 

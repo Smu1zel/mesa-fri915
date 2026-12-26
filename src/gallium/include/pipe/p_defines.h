@@ -143,6 +143,20 @@ enum pipe_tex_mipfilter {
    PIPE_TEX_MIPFILTER_NONE,
 };
 
+/** Filters of Direct3D 9 that weigh 4x4 texels */
+enum pipe_tex_4x4 {
+   PIPE_TEX_4X4_NONE,
+   PIPE_TEX_4X4_PYRAMIDAL,
+   PIPE_TEX_4X4_GAUSSIAN,
+};
+
+/** What happens to texels within the range of a color key */
+enum pipe_tex_color_key {
+   PIPE_TEX_COLOR_KEY_NONE,
+   PIPE_TEX_COLOR_KEY_KILL,  /**< The pixel is not drawn */
+   PIPE_TEX_COLOR_KEY_BLEND, /**< They are transparent and black */
+};
+
 /** Within a mipmap, ie min/mag filter */
 enum pipe_tex_filter {
    PIPE_TEX_FILTER_NEAREST,

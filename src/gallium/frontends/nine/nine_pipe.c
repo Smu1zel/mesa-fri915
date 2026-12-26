@@ -200,6 +200,13 @@ nine_convert_blend_state(struct pipe_blend_state *blend_state, const DWORD *rs)
     *blend_state = blend;
 }
 
+static unsigned
+tex_4x4(DWORD filter)
+{
+    return filter == D3DTEXF_PYRAMIDALQUAD ? PIPE_TEX_4X4_PYRAMIDAL :
+           filter == D3DTEXF_GAUSSIANQUAD ? PIPE_TEX_4X4_GAUSSIAN : PIPE_TEX_4X4_NONE;
+}
+
 void
 nine_convert_sampler_state(struct cso_context *ctx, int idx, const DWORD *ss)
 {
@@ -245,6 +252,12 @@ nine_convert_sampler_state(struct cso_context *ctx, int idx, const DWORD *ss)
     samp.reduction_mode = 0;
     samp.pad = 0;
     samp.border_color_format = PIPE_FORMAT_NONE;
+    samp.min_4x4 = ss[NINED3DSAMP_SHADOW] ? PIPE_TEX_4X4_NONE : tex_4x4(ss[D3DSAMP_MINFILTER]);
+    samp.mag_4x4 = ss[NINED3DSAMP_SHADOW] ? PIPE_TEX_4X4_NONE : tex_4x4(ss[D3DSAMP_MAGFILTER]);
+    samp.color_key_mode = ss[NINED3DSAMP_KEYMODE];
+    samp.pad2 = 0;
+    samp.color_key[0] = ss[NINED3DSAMP_KEYLOW];
+    samp.color_key[1] = ss[NINED3DSAMP_KEYHIGH];
     d3dcolor_to_pipe_color_union(&samp.border_color, ss[D3DSAMP_BORDERCOLOR]);
 
     /* see nine_state.h */
@@ -280,7 +293,7 @@ const enum pipe_format nine_d3d9_to_pipe_format_map[120] =
    [D3DFMT_A8L8]          = PIPE_FORMAT_L8A8_UNORM,
    [D3DFMT_A4L4]          = PIPE_FORMAT_L4A4_UNORM,
    [D3DFMT_V8U8]          = PIPE_FORMAT_R8G8_SNORM,
-   [D3DFMT_L6V5U5]        = PIPE_FORMAT_NONE, /* Should be PIPE_FORMAT_R5SG5SB6U_NORM, but interpretation of the data differs a bit. */
+   [D3DFMT_L6V5U5]        = PIPE_FORMAT_R5SG5SB6U_NORM,
    [D3DFMT_X8L8V8U8]      = PIPE_FORMAT_R8SG8SB8UX8U_NORM,
    [D3DFMT_Q8W8V8U8]      = PIPE_FORMAT_R8G8B8A8_SNORM,
    [D3DFMT_V16U16]        = PIPE_FORMAT_R16G16_SNORM,
@@ -342,7 +355,7 @@ const D3DFORMAT nine_pipe_to_d3d9_format_map[PIPE_FORMAT_COUNT] =
    [PIPE_FORMAT_L4A4_UNORM]         = D3DFMT_A4L4,
 
    [PIPE_FORMAT_R8G8_SNORM]           = D3DFMT_V8U8,
-/* [PIPE_FORMAT_?]                    = D3DFMT_L6V5U5, */
+[PIPE_FORMAT_R5SG5SB6U_NORM]     = D3DFMT_L6V5U5,
 /* [PIPE_FORMAT_?]                    = D3DFMT_X8L8V8U8, */
    [PIPE_FORMAT_R8G8B8A8_SNORM]       = D3DFMT_Q8W8V8U8,
    [PIPE_FORMAT_R16G16_SNORM]         = D3DFMT_V16U16,

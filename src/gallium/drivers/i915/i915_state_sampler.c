@@ -72,6 +72,29 @@ max_lod(const struct i915_sampler_state *sampler,
                view->u.tex.last_level * 4);
 }
 
+/* The hardware keeps four color keys for all samplers. */
+static void
+update_color_key(struct i915_context *i915, const struct pipe_sampler_state *s,
+                 unsigned state[3])
+{
+   struct i915_state *current = &i915->current;
+   unsigned i;
+
+   for (i = 0; i < current->num_color_keys; i++)
+      if (!memcmp(current->color_key[i], s->color_key, sizeof(s->color_key)))
+         break;
+   if (i == ARRAY_SIZE(current->color_key))
+      return;
+   if (i == current->num_color_keys)
+      memcpy(current->color_key[current->num_color_keys++], s->color_key,
+             sizeof(s->color_key));
+
+   state[0] |= i << SS2_CHROMAKEY_SHIFT;
+   state[1] |= SS3_CHROMAKEY_ENABLE;
+   if (s->color_key_mode == PIPE_TEX_COLOR_KEY_KILL)
+      state[1] |= SS3_KILL_PIXEL_ENABLE;
+}
+
 /**
  * Compute i915 texture sampling state.
  *
@@ -178,6 +201,9 @@ update_sampler(struct i915_context *i915, uint32_t unit,
 
    state[1] |= (minlod << SS3_MIN_LOD_SHIFT);
    state[1] |= (unit << SS3_TEXTUREMAP_INDEX_SHIFT);
+
+   if (sampler->templ.color_key_mode)
+      update_color_key(i915, &sampler->templ, state);
 }
 
 /***********************************************************************
@@ -206,6 +232,8 @@ translate_texture_format(enum pipe_format pipeFormat,
       return MAPSURF_8BIT | MT_8BIT_A8;
    case PIPE_FORMAT_L8A8_UNORM:
       return MAPSURF_16BIT | MT_16BIT_AY88;
+   case PIPE_FORMAT_L4A4_UNORM: /* With a palette of 16 greys */
+      return MAPSURF_8BIT | MT_8BIT_A4P4;
    case PIPE_FORMAT_B5G6R5_UNORM:
       return MAPSURF_16BIT | MT_16BIT_RGB565;
    case PIPE_FORMAT_B5G5R5A1_UNORM:
@@ -226,6 +254,8 @@ translate_texture_format(enum pipe_format pipeFormat,
       return MAPSURF_32BIT | MT_32BIT_XBGR8888;
    case PIPE_FORMAT_R8G8_SNORM:
       return MAPSURF_16BIT | MT_16BIT_88DVDU;
+   case PIPE_FORMAT_R5SG5SB6U_NORM:
+      return MAPSURF_16BIT | MT_16BIT_BUMP_655LDVDU;
    case PIPE_FORMAT_R8G8B8A8_SNORM:
       return MAPSURF_32BIT | MT_32BIT_QWVU8888;
    case PIPE_FORMAT_R8SG8SB8UX8U_NORM:
@@ -360,6 +390,9 @@ update_samplers(struct i915_context *i915)
 
    i915->current.sampler_enable_nr = 0;
    i915->current.sampler_enable_flags = 0x0;
+   i915->current.num_color_keys = 0;
+   i915->current.grey_palette = false;
+   i915->current.wide_filters = false;
 
    const uint32_t units = MIN3(i915->num_fragment_sampler_views,
                                i915->num_samplers, I915_SAMPLERS);
@@ -379,6 +412,12 @@ update_samplers(struct i915_context *i915)
                     i915->fragment_sampler[unit],       /* sampler state */
                     i915->fragment_sampler_views[unit], /* sampler view */
                     i915->current.texbuffer[unit]);     /* the result */
+
+         if (i915->fragment_sampler_views[unit]->format == PIPE_FORMAT_L4A4_UNORM)
+            i915->current.grey_palette = true;
+         if (i915->fragment_sampler[unit]->templ.min_4x4 ||
+             i915->fragment_sampler[unit]->templ.mag_4x4)
+            i915->current.wide_filters = true;
 
          i915->current.sampler_enable_nr++;
          i915->current.sampler_enable_flags |= (1 << unit);

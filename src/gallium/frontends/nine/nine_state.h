@@ -15,6 +15,10 @@
 #define NINED3DSAMP_MINLOD (D3DSAMP_DMAPOFFSET + 1)
 #define NINED3DSAMP_SHADOW (D3DSAMP_DMAPOFFSET + 2)
 #define NINED3DSAMP_CUBETEX (D3DSAMP_DMAPOFFSET + 3)
+/* Color keys, for Direct3D 7 and older */
+#define NINED3DSAMP_KEYMODE (D3DSAMP_DMAPOFFSET + 4)
+#define NINED3DSAMP_KEYLOW (D3DSAMP_DMAPOFFSET + 5)
+#define NINED3DSAMP_KEYHIGH (D3DSAMP_DMAPOFFSET + 6)
 
 #define NINED3DRS_VSPOINTSIZE (D3DRS_BLENDOPALPHA + 1)
 #define NINED3DRS_RTMASK      (D3DRS_BLENDOPALPHA + 2)
@@ -31,7 +35,7 @@
 #define D3DRS_LAST       D3DRS_BLENDOPALPHA
 #define D3DSAMP_LAST     D3DSAMP_DMAPOFFSET
 #define NINED3DRS_LAST   NINED3DRS_POSITIONT /* 217 */
-#define NINED3DSAMP_LAST NINED3DSAMP_CUBETEX /* 16 */
+#define NINED3DSAMP_LAST NINED3DSAMP_KEYHIGH /* 19 */
 #define NINED3DTSS_LAST  D3DTSS_CONSTANT
 #define NINED3DTS_LAST   D3DTS_WORLDMATRIX(255)
 
@@ -390,6 +394,13 @@ nine_context_set_sampler_state(struct NineDevice9 *device,
                                DWORD Sampler,
                                D3DSAMPLERSTATETYPE Type,
                                DWORD Value);
+
+void
+nine_context_set_color_key(struct NineDevice9 *device,
+                           DWORD Sampler,
+                           DWORD Mode,
+                           DWORD Low,
+                           DWORD High);
 
 void
 nine_context_set_stream_source(struct NineDevice9 *device,

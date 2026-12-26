@@ -101,7 +101,10 @@
 /* Dword 2 */
 #define BUF_3D_ADDR(x) ((x) & ~0x3)
 
-/* 3DSTATE_CHROMA_KEY */
+/* 3DSTATE_CHROMA_KEY: the lowest and highest color of one of four keys */
+#define _3DSTATE_CHROMA_KEY (CMD_3D | (0x1d << 24) | (0x86 << 16) | 2)
+/* Dword 1 */
+#define CHROMA_KEY_INDEX_SHIFT 30
 
 /* 3DSTATE_CLEAR_PARAMETERS, p150 */
 #define _3DSTATE_CLEAR_PARAMETERS (CMD_3D | (0x1d << 24) | (0x9c << 16) | 5)
@@ -192,7 +195,8 @@
 #define DRAW_YORG(x) ((x) << 16)
 #define DRAW_XORG(x) (x)
 
-/* 3DSTATE_FILTER_COEFFICIENTS_4X4, p170 */
+/* 3DSTATE_FILTER_COEFFICIENTS_4X4, p170: two tables of 32 words */
+#define _3DSTATE_FILTER_COEFFICIENTS_4X4 (CMD_3D | (0x1d << 24) | (0x9d << 16) | 63)
 
 /* 3DSTATE_FILTER_COEFFICIENTS_6X5, p172 */
 
@@ -778,8 +782,8 @@
 #define FILTER_NEAREST              0
 #define FILTER_LINEAR               1
 #define FILTER_ANISOTROPIC          2
-#define FILTER_4X4_1                3
-#define FILTER_4X4_2                4
+#define FILTER_4X4_1                3 /* First table of coefficients */
+#define FILTER_4X4_2                4 /* Second table */
 #define FILTER_4X4_FLAT             5
 #define FILTER_6X5_MONO             6 /* XXX - check */
 #define SS2_MIN_FILTER_SHIFT        14
@@ -803,6 +807,7 @@
 #define SS3_MIN_LOD_ONE            (0x10 << 24)
 #define SS3_MIN_LOD_MASK           (0xff << 24)
 #define SS3_KILL_PIXEL_ENABLE      (1 << 17)
+#define SS3_CHROMAKEY_ENABLE       (1 << 15)
 #define SS3_TCX_ADDR_MODE_SHIFT    12
 #define SS3_TCX_ADDR_MODE_MASK     (0x7 << 12)
 #define TEXCOORDMODE_WRAP          0

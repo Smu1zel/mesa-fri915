@@ -314,6 +314,11 @@ i915_create_sampler_state(struct pipe_context *pipe,
       magFilt = FILTER_4X4_FLAT;
    }
 
+   if (sampler->min_4x4)
+      minFilt = sampler->min_4x4 == PIPE_TEX_4X4_PYRAMIDAL ? FILTER_4X4_1 : FILTER_4X4_2;
+   if (sampler->mag_4x4)
+      magFilt = sampler->mag_4x4 == PIPE_TEX_4X4_PYRAMIDAL ? FILTER_4X4_1 : FILTER_4X4_2;
+
    cso->state[0] |=
       ((minFilt << SS2_MIN_FILTER_SHIFT) | (mipFilt << SS2_MIP_FILTER_SHIFT) |
        (magFilt << SS2_MAG_FILTER_SHIFT));

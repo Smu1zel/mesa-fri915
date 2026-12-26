@@ -418,6 +418,7 @@ i915_is_format_supported(struct pipe_screen *screen, enum pipe_format format,
       PIPE_FORMAT_R8G8B8A8_SNORM, PIPE_FORMAT_R16G16_SNORM,
       PIPE_FORMAT_R16G16_UNORM, PIPE_FORMAT_L16_UNORM,
       PIPE_FORMAT_R8SG8SB8UX8U_NORM, PIPE_FORMAT_R10SG10SB10SA2U_NORM,
+      PIPE_FORMAT_R5SG5SB6U_NORM, PIPE_FORMAT_L4A4_UNORM,
       PIPE_FORMAT_NONE /* list terminator */
    };
    static const enum pipe_format render_supported[] = {

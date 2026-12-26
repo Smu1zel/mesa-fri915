@@ -111,6 +111,7 @@ struct device {
    const void *um_index;
    unsigned um_index_size;
    struct umd_blender *blender; /* For video, made when needed */
+   bool keys, keys_changed; /* Color keys of textures are on, their state is out of date */
    struct decoder *decoders;
 };
 
@@ -336,6 +337,12 @@ static bool read_caps(struct adapter *a)
    c->PS20Caps = (D3DPSHADERCAPS2_0){.NumTemps = 12, .NumInstructionSlots = 96};
    c->MaxVertexShader30InstructionSlots = c->MaxPixelShader30InstructionSlots = 0;
    c->VertexTextureFilterCaps = 0;
+   if (!a->soft) {
+      const DWORD wide = D3DPTFILTERCAPS_MINFPYRAMIDALQUAD | D3DPTFILTERCAPS_MINFGAUSSIANQUAD |
+                         D3DPTFILTERCAPS_MAGFPYRAMIDALQUAD | D3DPTFILTERCAPS_MAGFGAUSSIANQUAD;
+      c->TextureFilterCaps |= wide;
+      c->CubeTextureFilterCaps |= wide;
+   }
    c->MaxTextureBlendStages = c->MaxSimultaneousTextures = 8;
    return true;
 }
@@ -356,7 +363,7 @@ static void read_formats(struct adapter *a)
       D3DFMT_X8R8G8B8, D3DFMT_A8R8G8B8, D3DFMT_R5G6B5, D3DFMT_X1R5G5B5, D3DFMT_A1R5G5B5,
       D3DFMT_A4R4G4B4, D3DFMT_X4R4G4B4, D3DFMT_X8B8G8R8, D3DFMT_A8B8G8R8, D3DFMT_A2R10G10B10,
       D3DFMT_L8, D3DFMT_A8, D3DFMT_A8L8, D3DFMT_L16, D3DFMT_G16R16, D3DFMT_V8U8, D3DFMT_Q8W8V8U8, D3DFMT_V16U16,
-      D3DFMT_X8L8V8U8, D3DFMT_A2W10V10U10,
+      D3DFMT_X8L8V8U8, D3DFMT_A2W10V10U10, D3DFMT_L6V5U5, D3DFMT_A4L4,
       D3DFMT_DXT1, D3DFMT_DXT2, D3DFMT_DXT3, D3DFMT_DXT4, D3DFMT_DXT5,
       D3DFMT_D16, D3DFMT_D24X8, D3DFMT_D24S8,
    };
@@ -379,7 +386,7 @@ static void read_formats(struct adapter *a)
              usable(a, f, PIPE_TEXTURE_2D, PIPE_BIND_SAMPLER_VIEW, true))
             op |= FORMATOP_SRGBREAD;
          const bool bump = f == D3DFMT_V8U8 || f == D3DFMT_Q8W8V8U8 || f == D3DFMT_V16U16 ||
-                           f == D3DFMT_X8L8V8U8 || f == D3DFMT_A2W10V10U10;
+                           f == D3DFMT_X8L8V8U8 || f == D3DFMT_A2W10V10U10 || f == D3DFMT_L6V5U5;
          if (bump && op) op |= FORMATOP_BUMPMAP;
          if (!packed && !bump && f != D3DFMT_L16 && f != D3DFMT_G16R16 &&
              usable(a, f, PIPE_TEXTURE_2D, PIPE_BIND_RENDER_TARGET, false)) {
@@ -455,7 +462,8 @@ static struct global_data old_global_data(const D3DCAPS9 *c)
       .zcmp = c->ZCmpCaps, .src_blend = c->SrcBlendCaps & 0x1fff, .dst_blend = c->DestBlendCaps & 0x1fff,
       .alpha_cmp = c->AlphaCmpCaps,
       .shade = c->ShadeCaps | 0x4108a, /* Everything flat, too */
-      .texture = c->TextureCaps & 0xfff, .filter = c->TextureFilterCaps | 0x3f,
+      .texture = (c->TextureCaps & 0xfff) | 0x1008, /* Color keys, also blended */
+      .filter = c->TextureFilterCaps | 0x3f,
       .texture_blend = 0xcf, .address = c->TextureAddressCaps & 0x1f,
    };
    return (struct global_data){
@@ -1558,10 +1566,56 @@ static HRESULT APIENTRY generate_mips(HANDLE h, const D3DDDIARG_GENERATEMIPSUBLE
 
 /* ---- State -------------------------------------------------------------- */
 
+/* The range of A8R8G8B8 colors that a key in the format of the texture stands for.
+ * The chip compares after it has widened the channels, and that fills the low bits. */
+static bool key_range(D3DFORMAT f, DWORD key, DWORD range[2])
+{
+   static const struct { D3DFORMAT format; uint8_t bits[4], shift[4]; } all[] = { /* B, G, R, A */
+      {D3DFMT_A8R8G8B8, {8, 8, 8, 8}, {0, 8, 16, 24}}, {D3DFMT_X8R8G8B8, {8, 8, 8}, {0, 8, 16}},
+      {D3DFMT_A8B8G8R8, {8, 8, 8, 8}, {16, 8, 0, 24}}, {D3DFMT_X8B8G8R8, {8, 8, 8}, {16, 8, 0}},
+      {D3DFMT_R5G6B5, {5, 6, 5}, {0, 5, 11}}, {D3DFMT_X1R5G5B5, {5, 5, 5}, {0, 5, 10}},
+      {D3DFMT_A1R5G5B5, {5, 5, 5, 1}, {0, 5, 10, 15}}, {D3DFMT_A4R4G4B4, {4, 4, 4, 4}, {0, 4, 8, 12}},
+      {D3DFMT_X4R4G4B4, {4, 4, 4}, {0, 4, 8}}, {D3DFMT_L8, {8, 8, 8}, {0, 0, 0}},
+      {D3DFMT_A8L8, {8, 8, 8, 8}, {0, 0, 0, 8}}, {D3DFMT_A4L4, {4, 4, 4, 4}, {0, 0, 0, 4}},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(all); i++) {
+      if (all[i].format != f) continue;
+      range[0] = range[1] = 0;
+      for (unsigned c = 0; c < 4; c++) {
+         const unsigned bits = all[i].bits[c], open = 8 - bits;
+         const DWORD low = (key >> all[i].shift[c] & ((1u << bits) - 1)) << open;
+         range[0] |= low << 8 * c;
+         range[1] |= (low | ((1u << open) - 1)) << 8 * c;
+      }
+      return true;
+   }
+   return false;
+}
+
+static void update_keys(struct device *d)
+{
+   const struct nine_state *s = &d->nine->state;
+   const bool on = s->rs_advertised[D3DDDIRS_COLORKEYENABLE] != 0;
+   const bool blend = s->rs_advertised[D3DDDIRS_COLORKEYBLENDENABLE] != 0;
+   for (unsigned i = 0; i < 8; i++) {
+      const struct NineBaseTexture9 *t = s->texture[i];
+      DWORD range[2] = {0, 0};
+      const bool use = on && t && t->keyed && key_range(t->format, t->color_key, range);
+      if (use) TRACE("Color key %u: %08lx to %08lx", i, range[0], range[1]);
+      nine_context_set_color_key(d->nine, i, !use ? PIPE_TEX_COLOR_KEY_NONE : blend ?
+                                 PIPE_TEX_COLOR_KEY_BLEND : PIPE_TEX_COLOR_KEY_KILL,
+                                 use ? range[0] : 0, use ? range[1] : 0);
+   }
+   d->keys = on;
+   d->keys_changed = false;
+}
+
 static HRESULT APIENTRY set_render_state(HANDLE h, const D3DDDIARG_RENDERSTATE *arg)
 {
    struct device *d = h;
    TRACE("RenderState %d = %08x", arg->State, arg->Value);
+   if (arg->State == D3DDDIRS_COLORKEYENABLE || arg->State == D3DDDIRS_COLORKEYBLENDENABLE)
+      d->keys_changed = true;
    NineDevice9_SetRenderState(d->nine, (D3DRENDERSTATETYPE)arg->State, arg->Value);
    return S_OK;
 }
@@ -1579,8 +1633,16 @@ static HRESULT APIENTRY set_stage_state(HANDLE h, const D3DDDIARG_TEXTURESTAGEST
       [D3DDDITSS_DMAPOFFSET] = D3DSAMP_DMAPOFFSET,
    };
    TRACE("StageState %u.%d = %08x", arg->Stage, arg->State, arg->Value);
-   if (arg->Stage >= TEXTURES || arg->State <= 0 || arg->State > D3DDDITSS_CONSTANT) return S_OK;
-   if (arg->State < 32 && sampler[arg->State])
+   if (arg->Stage >= TEXTURES || arg->State <= 0 || arg->State > D3DDDITSS_TEXTURECOLORKEYVAL) return S_OK;
+   if (arg->State == D3DDDITSS_DISABLETEXTURECOLORKEY || arg->State == D3DDDITSS_TEXTURECOLORKEYVAL) {
+      /* These belong to the texture that is bound. */
+      struct NineBaseTexture9 *t = d->nine->state.texture[arg->Stage];
+      if (t) {
+         t->keyed = arg->State == D3DDDITSS_TEXTURECOLORKEYVAL;
+         if (t->keyed) t->color_key = arg->Value;
+         d->keys_changed = true;
+      }
+   } else if (arg->State < 32 && sampler[arg->State])
       NineDevice9_SetSamplerState(d->nine, arg->Stage, sampler[arg->State], arg->Value);
    else if (arg->Stage < 8)
       NineDevice9_SetTextureStageState(d->nine, arg->Stage, (D3DTEXTURESTAGESTATETYPE)arg->State,
@@ -1598,6 +1660,7 @@ static HRESULT APIENTRY set_texture(HANDLE h, UINT stage, HANDLE texture)
       umd_log("SetTexture: kind %d", r->kind);
       r = NULL;
    }
+   d->keys_changed |= d->keys;
    return NineDevice9_SetTexture(d->nine, stage, r ? (IDirect3DBaseTexture9 *)r->nine[0] : NULL);
 }
 
@@ -1735,6 +1798,7 @@ static HRESULT APIENTRY state_set(HANDLE h, D3DDDIARG_STATESET *arg)
       if (s && s->block) {
          /* Streams of the block replace memory that the program has passed in. */
          const struct nine_state *b = &s->block->state;
+         d->keys_changed = true;
          hr = NineStateBlock9_Apply(s->block);
          for (unsigned i = 0; i < ARRAY_SIZE(d->um); i++)
             if (b->changed.vtxbuf & (1u << i)) d->um[i].data = NULL;
@@ -1959,6 +2023,7 @@ static HRESULT APIENTRY draw_primitive(HANDLE h, const D3DDDIARG_DRAWPRIMITIVE *
    struct device *d = h;
    TRACE("DrawPrimitive type %d start %u count %u", arg->PrimitiveType, arg->VStart, arg->PrimitiveCount);
    const int64_t begin = umd_begin();
+   if (d->keys_changed) update_keys(d);
    HRESULT hr = attach_streams(d, arg->VStart + corners(arg->PrimitiveType, arg->PrimitiveCount));
    if (SUCCEEDED(hr))
       hr = NineDevice9_DrawPrimitive(d->nine, arg->PrimitiveType, arg->VStart, arg->PrimitiveCount);
@@ -1971,6 +2036,7 @@ static HRESULT draw_indexed(struct device *d, const D3DDDIARG_DRAWINDEXEDPRIMITI
                             const void *indices, unsigned size)
 {
    const int64_t begin = umd_begin();
+   if (d->keys_changed) update_keys(d);
    HRESULT hr = attach_streams(d, arg->BaseVertexIndex + arg->MinIndex + arg->NumVertices);
    if (SUCCEEDED(hr) && indices)
       hr = attach_indices(d, indices, size, arg->StartIndex + corners(arg->PrimitiveType, arg->PrimitiveCount));

@@ -28,6 +28,10 @@ struct NineBaseTexture9
     bool fetch4_compatible;
     uint8_t pstype; /* 0: 2D, 1: 1D, 2: CUBE, 3: 3D */
 
+    /* Set with DirectDraw */
+    bool keyed;
+    DWORD color_key;
+
     bool dirty_mip;
     D3DTEXTUREFILTERTYPE mipfilter;
 

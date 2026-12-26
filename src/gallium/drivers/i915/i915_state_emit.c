@@ -286,11 +286,57 @@ validate_sampler(struct i915_context *i915, unsigned *batch_space)
    *batch_space = i915->current.sampler_enable_nr
                      ? 2 + 3 * i915->current.sampler_enable_nr
                      : 0;
+   *batch_space += 4 * i915->current.num_color_keys;
+   if (i915->current.grey_palette)
+      *batch_space += 17;
+   if (i915->current.wide_filters)
+      *batch_space += 65;
+}
+
+/* The weights of two of the four texels of a row, for 32 positions between texels: the
+ * nearer one on the left in the high half and the one behind it. The two on the right use
+ * the same words from the other end. All four add up to 0x1000, the hardware has 8 bits.
+ */
+static void
+emit_filter_coefficients(struct i915_context *i915)
+{
+   const float s = 1 / (2 * 0.6f * 0.6f); /* Gaussian */
+
+   OUT_BATCH(_3DSTATE_FILTER_COEFFICIENTS_4X4);
+   for (int table = 0; table < 2; table++) {
+      for (int i = 0; i < 32; i++) {
+         const float x = i / 32.0f;
+         float near = 2 - x, far = 1 - x, sum = 4;
+         if (table) {
+            near = expf(-x * x * s);
+            far = expf(-(1 + x) * (1 + x) * s);
+            sum = near + far + expf(-(1 - x) * (1 - x) * s) + expf(-(2 - x) * (2 - x) * s);
+         }
+         OUT_BATCH((uint32_t)(near / sum * 256 + 0.5f) << 20 |
+                   (uint32_t)(far / sum * 256 + 0.5f) << 4);
+      }
+   }
 }
 
 static void
 emit_sampler(struct i915_context *i915)
 {
+   for (unsigned i = 0; i < i915->current.num_color_keys; i++) {
+      OUT_BATCH(_3DSTATE_CHROMA_KEY);
+      OUT_BATCH(i << CHROMA_KEY_INDEX_SHIFT);
+      OUT_BATCH(i915->current.color_key[i][0]);
+      OUT_BATCH(i915->current.color_key[i][1]);
+   }
+
+   if (i915->current.wide_filters)
+      emit_filter_coefficients(i915);
+
+   if (i915->current.grey_palette) {
+      OUT_BATCH(_3DSTATE_MAP_PALETTE_LOAD_32 | 15);
+      for (unsigned i = 0; i < 16; i++)
+         OUT_BATCH(0xff000000 | i * 0x111111);
+   }
+
    if (i915->current.sampler_enable_nr) {
       int i;
 
