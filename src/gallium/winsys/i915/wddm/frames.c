@@ -132,7 +132,7 @@ static int benchmark(HWND window, HDC dc, int width, int height, const char *mod
     const int noscan = !strcmp(mode, "noscan");
     const int swap = present || !strcmp(mode, "full");
     const float aspect = (float)height/width;
-    HMODULE dll = GetModuleHandleA("fri915-kmt.dll");
+    HMODULE dll = GetModuleHandleA(sizeof(void *) == 8 ? "fri915-kmt64.dll" : "fri915-kmt.dll");
     fri915_stats_fn get = dll ? (fri915_stats_fn)(void *)GetProcAddress(dll,"fri915_profile") : NULL;
     struct fri915_stats *s = get ? get(sizeof(*s)) : NULL;
     if (!s) {

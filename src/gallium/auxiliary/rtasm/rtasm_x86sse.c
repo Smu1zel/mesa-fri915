@@ -220,6 +220,32 @@ static void emit_3ub( struct x86_function *p, unsigned char b0, unsigned char b1
 }
 
 
+/* The prefix for XMM8 to XMM15, which only x86-64 has. It goes between the mandatory prefix
+ * (0x66, 0xf2 or 0xf3) and the opcode.
+ */
+static void emit_rex( struct x86_function *p,
+                      struct x86_reg reg,
+                      struct x86_reg regmem )
+{
+   const unsigned bits = (reg.idx >> 3) << 2 | regmem.idx >> 3;
+
+   if (bits) {
+      assert(x86_target(p) != X86_32);
+      emit_1ub(p, 0x40 | bits);
+   }
+}
+
+/* The same for the instructions of emit_op_modrm */
+static void emit_op_rex( struct x86_function *p,
+                         struct x86_reg dst,
+                         struct x86_reg src )
+{
+   if (dst.mod == mod_REG)
+      emit_rex(p, dst, src);
+   else
+      emit_rex(p, src, dst);
+}
+
 /* Build a modRM byte + possible displacement.  No treatment of SIB
  * indexing.  BZZT - no way to encode an absolute address.
  *
@@ -233,13 +259,13 @@ static void emit_modrm( struct x86_function *p,
 
    assert(reg.mod == mod_REG);
 
-   /* TODO: support extended x86-64 registers */
-   assert(reg.idx < 8);
-   assert(regmem.idx < 8);
+   /* TODO: support the extended general registers of x86-64 */
+   assert(reg.idx < 8 || reg.file == file_XMM);
+   assert(regmem.idx < 8 || regmem.file == file_XMM);
 
    val |= regmem.mod << 6;             /* mod field */
-   val |= reg.idx << 3;                /* reg field */
-   val |= regmem.idx;                  /* r/m field */
+   val |= (reg.idx & 7) << 3;          /* reg field */
+   val |= regmem.idx & 7;              /* r/m field */
 
    emit_1ub(p, val);
 
@@ -460,6 +486,18 @@ void x86_mov_reg_imm( struct x86_function *p, struct x86_reg dst, int imm )
    assert(dst.mod == mod_REG);
    emit_1ub(p, 0xb8 + dst.idx);
    emit_1i(p, imm);
+}
+
+void x64_mov64_imm( struct x86_function *p, struct x86_reg dst, uint64_t imm )
+{
+   DUMP_RI( dst, (unsigned)imm );
+   assert(x86_target(p) != X86_32);
+   assert(dst.file == file_REG32);
+   assert(dst.mod == mod_REG);
+   assert(dst.idx < 8);
+   emit_2ub(p, 0x48, 0xb8 + dst.idx);
+   emit_1i(p, (int)imm);
+   emit_1i(p, (int)(imm >> 32));
 }
 
 void x86_mov_imm( struct x86_function *p, struct x86_reg dst, int imm )
@@ -925,6 +963,7 @@ void sse_movntps( struct x86_function *p,
 
    assert(dst.mod != mod_REG);
    assert(src.mod == mod_REG);
+   emit_rex(p, src, dst);
    emit_2ub(p, 0x0f, 0x2b);
    emit_modrm(p, src, dst);
 }
@@ -937,7 +976,9 @@ void sse_movss( struct x86_function *p,
                 struct x86_reg src )
 {
    DUMP_RR( dst, src );
-   emit_2ub(p, 0xF3, X86_TWOB);
+   emit_1ub(p, 0xF3);
+   emit_op_rex(p, dst, src);
+   emit_1ub(p, X86_TWOB);
    emit_op_modrm( p, 0x10, 0x11, dst, src );
 }
 
@@ -946,6 +987,7 @@ void sse_movaps( struct x86_function *p,
                  struct x86_reg src )
 {
    DUMP_RR( dst, src );
+   emit_op_rex(p, dst, src);
    emit_1ub(p, X86_TWOB);
    emit_op_modrm( p, 0x28, 0x29, dst, src );
 }
@@ -955,6 +997,7 @@ void sse_movups( struct x86_function *p,
                  struct x86_reg src )
 {
    DUMP_RR( dst, src );
+   emit_op_rex(p, dst, src);
    emit_1ub(p, X86_TWOB);
    emit_op_modrm( p, 0x10, 0x11, dst, src );
 }
@@ -965,6 +1008,7 @@ void sse_movhps( struct x86_function *p,
 {
    DUMP_RR( dst, src );
    assert(dst.mod != mod_REG || src.mod != mod_REG);
+   emit_op_rex(p, dst, src);
    emit_1ub(p, X86_TWOB);
    emit_op_modrm( p, 0x16, 0x17, dst, src ); /* cf movlhps */
 }
@@ -975,6 +1019,7 @@ void sse_movlps( struct x86_function *p,
 {
    DUMP_RR( dst, src );
    assert(dst.mod != mod_REG || src.mod != mod_REG);
+   emit_op_rex(p, dst, src);
    emit_1ub(p, X86_TWOB);
    emit_op_modrm( p, 0x12, 0x13, dst, src ); /* cf movhlps */
 }
@@ -984,6 +1029,7 @@ void sse_maxps( struct x86_function *p,
                 struct x86_reg src )
 {
    DUMP_RR( dst, src );
+   emit_rex(p, dst, src);
    emit_2ub(p, X86_TWOB, 0x5F);
    emit_modrm( p, dst, src );
 }
@@ -993,7 +1039,9 @@ void sse_maxss( struct x86_function *p,
                 struct x86_reg src )
 {
    DUMP_RR( dst, src );
-   emit_3ub(p, 0xF3, X86_TWOB, 0x5F);
+   emit_1ub(p, 0xF3);
+   emit_rex(p, dst, src);
+   emit_2ub(p, X86_TWOB, 0x5F);
    emit_modrm( p, dst, src );
 }
 
@@ -1002,7 +1050,9 @@ void sse_divss( struct x86_function *p,
                 struct x86_reg src )
 {
    DUMP_RR( dst, src );
-   emit_3ub(p, 0xF3, X86_TWOB, 0x5E);
+   emit_1ub(p, 0xF3);
+   emit_rex(p, dst, src);
+   emit_2ub(p, X86_TWOB, 0x5E);
    emit_modrm( p, dst, src );
 }
 
@@ -1011,6 +1061,7 @@ void sse_minps( struct x86_function *p,
                 struct x86_reg src )
 {
    DUMP_RR( dst, src );
+   emit_rex(p, dst, src);
    emit_2ub(p, X86_TWOB, 0x5D);
    emit_modrm( p, dst, src );
 }
@@ -1020,6 +1071,7 @@ void sse_subps( struct x86_function *p,
                 struct x86_reg src )
 {
    DUMP_RR( dst, src );
+   emit_rex(p, dst, src);
    emit_2ub(p, X86_TWOB, 0x5C);
    emit_modrm( p, dst, src );
 }
@@ -1029,6 +1081,7 @@ void sse_divps( struct x86_function *p,
                 struct x86_reg src )
 {
    DUMP_RR( dst, src );
+   emit_rex(p, dst, src);
    emit_2ub(p, X86_TWOB, 0x5e);
    emit_modrm( p, dst, src );
 }
@@ -1038,6 +1091,7 @@ void sse_sqrtps( struct x86_function *p,
                  struct x86_reg src )
 {
    DUMP_RR( dst, src );
+   emit_rex(p, dst, src);
    emit_2ub(p, X86_TWOB, 0x51);
    emit_modrm( p, dst, src );
 }
@@ -1047,7 +1101,9 @@ void sse2_pcmpeqd( struct x86_function *p,
                    struct x86_reg src )
 {
    DUMP_RR( dst, src );
-   emit_3ub(p, 0x66, X86_TWOB, 0x76);
+   emit_1ub(p, 0x66);
+   emit_rex(p, dst, src);
+   emit_2ub(p, X86_TWOB, 0x76);
    emit_modrm( p, dst, src );
 }
 
@@ -1056,7 +1112,9 @@ void sse2_paddd( struct x86_function *p,
                  struct x86_reg src )
 {
    DUMP_RR( dst, src );
-   emit_3ub(p, 0x66, X86_TWOB, 0xfe);
+   emit_1ub(p, 0x66);
+   emit_rex(p, dst, src);
+   emit_2ub(p, X86_TWOB, 0xfe);
    emit_modrm( p, dst, src );
 }
 
@@ -1065,7 +1123,9 @@ void sse2_psubd( struct x86_function *p,
                  struct x86_reg src )
 {
    DUMP_RR( dst, src );
-   emit_3ub(p, 0x66, X86_TWOB, 0xfa);
+   emit_1ub(p, 0x66);
+   emit_rex(p, dst, src);
+   emit_2ub(p, X86_TWOB, 0xfa);
    emit_modrm( p, dst, src );
 }
 
@@ -1074,6 +1134,7 @@ void sse_mulps( struct x86_function *p,
                 struct x86_reg src )
 {
    DUMP_RR( dst, src );
+   emit_rex(p, dst, src);
    emit_2ub(p, X86_TWOB, 0x59);
    emit_modrm( p, dst, src );
 }
@@ -1083,7 +1144,9 @@ void sse_mulss( struct x86_function *p,
                 struct x86_reg src )
 {
    DUMP_RR( dst, src );
-   emit_3ub(p, 0xF3, X86_TWOB, 0x59);
+   emit_1ub(p, 0xF3);
+   emit_rex(p, dst, src);
+   emit_2ub(p, X86_TWOB, 0x59);
    emit_modrm( p, dst, src );
 }
 
@@ -1092,6 +1155,7 @@ void sse_addps( struct x86_function *p,
                 struct x86_reg src )
 {
    DUMP_RR( dst, src );
+   emit_rex(p, dst, src);
    emit_2ub(p, X86_TWOB, 0x58);
    emit_modrm( p, dst, src );
 }
@@ -1101,7 +1165,9 @@ void sse_addss( struct x86_function *p,
                 struct x86_reg src )
 {
    DUMP_RR( dst, src );
-   emit_3ub(p, 0xF3, X86_TWOB, 0x58);
+   emit_1ub(p, 0xF3);
+   emit_rex(p, dst, src);
+   emit_2ub(p, X86_TWOB, 0x58);
    emit_modrm( p, dst, src );
 }
 
@@ -1110,6 +1176,7 @@ void sse_andnps( struct x86_function *p,
                  struct x86_reg src )
 {
    DUMP_RR( dst, src );
+   emit_rex(p, dst, src);
    emit_2ub(p, X86_TWOB, 0x55);
    emit_modrm( p, dst, src );
 }
@@ -1119,6 +1186,7 @@ void sse_andps( struct x86_function *p,
                 struct x86_reg src )
 {
    DUMP_RR( dst, src );
+   emit_rex(p, dst, src);
    emit_2ub(p, X86_TWOB, 0x54);
    emit_modrm( p, dst, src );
 }
@@ -1128,6 +1196,7 @@ void sse_rsqrtps( struct x86_function *p,
                   struct x86_reg src )
 {
    DUMP_RR( dst, src );
+   emit_rex(p, dst, src);
    emit_2ub(p, X86_TWOB, 0x52);
    emit_modrm( p, dst, src );
 }
@@ -1137,7 +1206,9 @@ void sse_rsqrtss( struct x86_function *p,
                   struct x86_reg src )
 {
    DUMP_RR( dst, src );
-   emit_3ub(p, 0xF3, X86_TWOB, 0x52);
+   emit_1ub(p, 0xF3);
+   emit_rex(p, dst, src);
+   emit_2ub(p, X86_TWOB, 0x52);
    emit_modrm( p, dst, src );
 
 }
@@ -1148,6 +1219,7 @@ void sse_movhlps( struct x86_function *p,
 {
    DUMP_RR( dst, src );
    assert(dst.mod == mod_REG && src.mod == mod_REG);
+   emit_rex(p, dst, src);
    emit_2ub(p, X86_TWOB, 0x12);
    emit_modrm( p, dst, src );
 }
@@ -1158,6 +1230,7 @@ void sse_movlhps( struct x86_function *p,
 {
    DUMP_RR( dst, src );
    assert(dst.mod == mod_REG && src.mod == mod_REG);
+   emit_rex(p, dst, src);
    emit_2ub(p, X86_TWOB, 0x16);
    emit_modrm( p, dst, src );
 }
@@ -1167,6 +1240,7 @@ void sse_orps( struct x86_function *p,
                struct x86_reg src )
 {
    DUMP_RR( dst, src );
+   emit_rex(p, dst, src);
    emit_2ub(p, X86_TWOB, 0x56);
    emit_modrm( p, dst, src );
 }
@@ -1176,6 +1250,7 @@ void sse_xorps( struct x86_function *p,
                 struct x86_reg src )
 {
    DUMP_RR( dst, src );
+   emit_rex(p, dst, src);
    emit_2ub(p, X86_TWOB, 0x57);
    emit_modrm( p, dst, src );
 }
@@ -1190,6 +1265,7 @@ void sse_cvtps2pi( struct x86_function *p,
 
    p->need_emms = 1;
 
+   emit_rex(p, dst, src);
    emit_2ub(p, X86_TWOB, 0x2d);
    emit_modrm( p, dst, src );
 }
@@ -1199,6 +1275,7 @@ void sse2_cvtdq2ps( struct x86_function *p,
                     struct x86_reg src )
 {
    DUMP_RR( dst, src );
+   emit_rex(p, dst, src);
    emit_2ub(p, X86_TWOB, 0x5b);
    emit_modrm( p, dst, src );
 }
@@ -1213,6 +1290,7 @@ void sse_shufps( struct x86_function *p,
                  unsigned char shuf)
 {
    DUMP_RRI( dst, src, shuf );
+   emit_rex(p, dst, src);
    emit_2ub(p, X86_TWOB, 0xC6);
    emit_modrm(p, dst, src);
    emit_1ub(p, shuf);
@@ -1221,14 +1299,16 @@ void sse_shufps( struct x86_function *p,
 void sse_unpckhps( struct x86_function *p, struct x86_reg dst, struct x86_reg src )
 {
    DUMP_RR( dst, src );
-   emit_2ub( p, X86_TWOB, 0x15 );
+   emit_rex(p, dst, src);
+   emit_2ub(p, X86_TWOB, 0x15);
    emit_modrm( p, dst, src );
 }
 
 void sse_unpcklps( struct x86_function *p, struct x86_reg dst, struct x86_reg src )
 {
    DUMP_RR( dst, src );
-   emit_2ub( p, X86_TWOB, 0x14 );
+   emit_rex(p, dst, src);
+   emit_2ub(p, X86_TWOB, 0x14);
    emit_modrm( p, dst, src );
 }
 
@@ -1238,6 +1318,7 @@ void sse_cmpps( struct x86_function *p,
                 enum sse_cc cc)
 {
    DUMP_RRI( dst, src, cc );
+   emit_rex(p, dst, src);
    emit_2ub(p, X86_TWOB, 0xC2);
    emit_modrm(p, dst, src);
    emit_1ub(p, cc);
@@ -1248,7 +1329,9 @@ void sse_pmovmskb( struct x86_function *p,
                    struct x86_reg src)
 {
    DUMP_RR( dst, src );
-   emit_3ub(p, 0x66, X86_TWOB, 0xD7);
+   emit_1ub(p, 0x66);
+   emit_rex(p, dst, src);
+   emit_2ub(p, X86_TWOB, 0xD7);
    emit_modrm(p, dst, src);
 }
 
@@ -1257,6 +1340,7 @@ void sse_movmskps( struct x86_function *p,
                    struct x86_reg src)
 {
    DUMP_RR( dst, src );
+   emit_rex(p, dst, src);
    emit_2ub(p, X86_TWOB, 0x50);
    emit_modrm(p, dst, src);
 }
@@ -1268,7 +1352,9 @@ void sse_movmskps( struct x86_function *p,
 void sse2_movd( struct x86_function *p, struct x86_reg dst, struct x86_reg src )
 {
    DUMP_RR(dst, src);
-   emit_2ub(p, 0x66, 0x0f);
+   emit_1ub(p, 0x66);
+   emit_op_rex(p, dst.file == file_REG32 ? src : dst, dst.file == file_REG32 ? dst : src);
+   emit_1ub(p, 0x0f);
    if(dst.mod == mod_REG && dst.file == file_REG32)
    {
       emit_1ub(p, 0x7e);
@@ -1285,14 +1371,18 @@ void sse2_movq( struct x86_function *p, struct x86_reg dst, struct x86_reg src )
    DUMP_RR(dst, src);
    switch (dst.mod) {
    case mod_REG:
-      emit_3ub(p, 0xf3, 0x0f, 0x7e);
+      emit_1ub(p, 0xf3);
+      emit_rex(p, dst, src);
+      emit_2ub(p, 0x0f, 0x7e);
       emit_modrm(p, dst, src);
       break;
    case mod_INDIRECT:
    case mod_DISP32:
    case mod_DISP8:
       assert(src.mod == mod_REG);
-      emit_3ub(p, 0x66, 0x0f, 0xd6);
+      emit_1ub(p, 0x66);
+      emit_rex(p, src, dst);
+      emit_2ub(p, 0x0f, 0xd6);
       emit_modrm(p, src, dst);
       break;
    default:
@@ -1304,35 +1394,45 @@ void sse2_movq( struct x86_function *p, struct x86_reg dst, struct x86_reg src )
 void sse2_movdqu( struct x86_function *p, struct x86_reg dst, struct x86_reg src )
 {
    DUMP_RR(dst, src);
-   emit_2ub(p, 0xf3, 0x0f);
+   emit_1ub(p, 0xf3);
+   emit_op_rex(p, dst, src);
+   emit_1ub(p, 0x0f);
    emit_op_modrm(p, 0x6f, 0x7f, dst, src);
 }
 
 void sse2_movdqa( struct x86_function *p, struct x86_reg dst, struct x86_reg src )
 {
    DUMP_RR(dst, src);
-   emit_2ub(p, 0x66, 0x0f);
+   emit_1ub(p, 0x66);
+   emit_op_rex(p, dst, src);
+   emit_1ub(p, 0x0f);
    emit_op_modrm(p, 0x6f, 0x7f, dst, src);
 }
 
 void sse2_movsd( struct x86_function *p, struct x86_reg dst, struct x86_reg src )
 {
    DUMP_RR(dst, src);
-   emit_2ub(p, 0xf2, 0x0f);
+   emit_1ub(p, 0xf2);
+   emit_op_rex(p, dst, src);
+   emit_1ub(p, 0x0f);
    emit_op_modrm(p, 0x10, 0x11, dst, src);
 }
 
 void sse2_movupd( struct x86_function *p, struct x86_reg dst, struct x86_reg src )
 {
    DUMP_RR(dst, src);
-   emit_2ub(p, 0x66, 0x0f);
+   emit_1ub(p, 0x66);
+   emit_op_rex(p, dst, src);
+   emit_1ub(p, 0x0f);
    emit_op_modrm(p, 0x10, 0x11, dst, src);
 }
 
 void sse2_movapd( struct x86_function *p, struct x86_reg dst, struct x86_reg src )
 {
    DUMP_RR(dst, src);
-   emit_2ub(p, 0x66, 0x0f);
+   emit_1ub(p, 0x66);
+   emit_op_rex(p, dst, src);
+   emit_1ub(p, 0x0f);
    emit_op_modrm(p, 0x28, 0x29, dst, src);
 }
 
@@ -1345,7 +1445,9 @@ void sse2_pshufd( struct x86_function *p,
                   unsigned char shuf)
 {
    DUMP_RRI( dst, src, shuf );
-   emit_3ub(p, 0x66, X86_TWOB, 0x70);
+   emit_1ub(p, 0x66);
+   emit_rex(p, dst, src);
+   emit_2ub(p, X86_TWOB, 0x70);
    emit_modrm(p, dst, src);
    emit_1ub(p, shuf);
 }
@@ -1356,7 +1458,9 @@ void sse2_pshuflw( struct x86_function *p,
                   unsigned char shuf)
 {
    DUMP_RRI( dst, src, shuf );
-   emit_3ub(p, 0xf2, X86_TWOB, 0x70);
+   emit_1ub(p, 0xf2);
+   emit_rex(p, dst, src);
+   emit_2ub(p, X86_TWOB, 0x70);
    emit_modrm(p, dst, src);
    emit_1ub(p, shuf);
 }
@@ -1367,7 +1471,9 @@ void sse2_pshufhw( struct x86_function *p,
                   unsigned char shuf)
 {
    DUMP_RRI( dst, src, shuf );
-   emit_3ub(p, 0xf3, X86_TWOB, 0x70);
+   emit_1ub(p, 0xf3);
+   emit_rex(p, dst, src);
+   emit_2ub(p, X86_TWOB, 0x70);
    emit_modrm(p, dst, src);
    emit_1ub(p, shuf);
 }
@@ -1377,7 +1483,9 @@ void sse2_cvttps2dq( struct x86_function *p,
                      struct x86_reg src )
 {
    DUMP_RR( dst, src );
-   emit_3ub( p, 0xF3, X86_TWOB, 0x5B );
+   emit_1ub(p, 0xF3);
+   emit_rex(p, dst, src);
+   emit_2ub(p, X86_TWOB, 0x5B);
    emit_modrm( p, dst, src );
 }
 
@@ -1386,7 +1494,9 @@ void sse2_cvtps2dq( struct x86_function *p,
                     struct x86_reg src )
 {
    DUMP_RR( dst, src );
-   emit_3ub(p, 0x66, X86_TWOB, 0x5B);
+   emit_1ub(p, 0x66);
+   emit_rex(p, dst, src);
+   emit_2ub(p, X86_TWOB, 0x5B);
    emit_modrm( p, dst, src );
 }
 
@@ -1395,7 +1505,9 @@ void sse2_cvtsd2ss( struct x86_function *p,
                     struct x86_reg src )
 {
    DUMP_RR( dst, src );
-   emit_3ub(p, 0xf2, 0x0f, 0x5a);
+   emit_1ub(p, 0xf2);
+   emit_rex(p, dst, src);
+   emit_2ub(p, 0x0f, 0x5a);
    emit_modrm( p, dst, src );
 }
 
@@ -1404,7 +1516,9 @@ void sse2_cvtpd2ps( struct x86_function *p,
                     struct x86_reg src )
 {
    DUMP_RR( dst, src );
-   emit_3ub(p, 0x66, 0x0f, 0x5a);
+   emit_1ub(p, 0x66);
+   emit_rex(p, dst, src);
+   emit_2ub(p, 0x0f, 0x5a);
    emit_modrm( p, dst, src );
 }
 
@@ -1413,7 +1527,9 @@ void sse2_packssdw( struct x86_function *p,
                     struct x86_reg src )
 {
    DUMP_RR( dst, src );
-   emit_3ub(p, 0x66, X86_TWOB, 0x6B);
+   emit_1ub(p, 0x66);
+   emit_rex(p, dst, src);
+   emit_2ub(p, X86_TWOB, 0x6B);
    emit_modrm( p, dst, src );
 }
 
@@ -1422,7 +1538,9 @@ void sse2_packsswb( struct x86_function *p,
                     struct x86_reg src )
 {
    DUMP_RR( dst, src );
-   emit_3ub(p, 0x66, X86_TWOB, 0x63);
+   emit_1ub(p, 0x66);
+   emit_rex(p, dst, src);
+   emit_2ub(p, X86_TWOB, 0x63);
    emit_modrm( p, dst, src );
 }
 
@@ -1431,7 +1549,9 @@ void sse2_packuswb( struct x86_function *p,
                     struct x86_reg src )
 {
    DUMP_RR( dst, src );
-   emit_3ub(p, 0x66, X86_TWOB, 0x67);
+   emit_1ub(p, 0x66);
+   emit_rex(p, dst, src);
+   emit_2ub(p, X86_TWOB, 0x67);
    emit_modrm( p, dst, src );
 }
 
@@ -1440,35 +1560,45 @@ void sse2_punpcklbw( struct x86_function *p,
                      struct x86_reg src )
 {
    DUMP_RR( dst, src );
-   emit_3ub(p, 0x66, X86_TWOB, 0x60);
+   emit_1ub(p, 0x66);
+   emit_rex(p, dst, src);
+   emit_2ub(p, X86_TWOB, 0x60);
    emit_modrm( p, dst, src );
 }
 
 void sse2_punpcklwd( struct x86_function *p, struct x86_reg dst, struct x86_reg src )
 {
    DUMP_RR( dst, src );
-   emit_3ub(p, 0x66, 0x0f, 0x61);
+   emit_1ub(p, 0x66);
+   emit_rex(p, dst, src);
+   emit_2ub(p, 0x0f, 0x61);
    emit_modrm( p, dst, src );
 }
 
 void sse2_punpckldq( struct x86_function *p, struct x86_reg dst, struct x86_reg src )
 {
    DUMP_RR( dst, src );
-   emit_3ub(p, 0x66, 0x0f, 0x62);
+   emit_1ub(p, 0x66);
+   emit_rex(p, dst, src);
+   emit_2ub(p, 0x0f, 0x62);
    emit_modrm( p, dst, src );
 }
 
 void sse2_punpcklqdq( struct x86_function *p, struct x86_reg dst, struct x86_reg src )
 {
    DUMP_RR( dst, src );
-   emit_3ub(p, 0x66, 0x0f, 0x6c);
+   emit_1ub(p, 0x66);
+   emit_rex(p, dst, src);
+   emit_2ub(p, 0x0f, 0x6c);
    emit_modrm( p, dst, src );
 }
 
 void sse2_psllw_imm( struct x86_function *p, struct x86_reg dst, unsigned imm )
 {
    DUMP_RI(dst, imm);
-   emit_3ub(p, 0x66, 0x0f, 0x71);
+   emit_1ub(p, 0x66);
+   emit_rex(p, x86_make_reg(file_REG32, 0), dst);
+   emit_2ub(p, 0x0f, 0x71);
    emit_modrm_noreg(p, 6, dst);
    emit_1ub(p, imm);
 }
@@ -1476,7 +1606,9 @@ void sse2_psllw_imm( struct x86_function *p, struct x86_reg dst, unsigned imm )
 void sse2_pslld_imm( struct x86_function *p, struct x86_reg dst, unsigned imm )
 {
    DUMP_RI(dst, imm);
-   emit_3ub(p, 0x66, 0x0f, 0x72);
+   emit_1ub(p, 0x66);
+   emit_rex(p, x86_make_reg(file_REG32, 0), dst);
+   emit_2ub(p, 0x0f, 0x72);
    emit_modrm_noreg(p, 6, dst);
    emit_1ub(p, imm);
 }
@@ -1484,7 +1616,9 @@ void sse2_pslld_imm( struct x86_function *p, struct x86_reg dst, unsigned imm )
 void sse2_psllq_imm( struct x86_function *p, struct x86_reg dst, unsigned imm )
 {
    DUMP_RI(dst, imm);
-   emit_3ub(p, 0x66, 0x0f, 0x73);
+   emit_1ub(p, 0x66);
+   emit_rex(p, x86_make_reg(file_REG32, 0), dst);
+   emit_2ub(p, 0x0f, 0x73);
    emit_modrm_noreg(p, 6, dst);
    emit_1ub(p, imm);
 }
@@ -1492,7 +1626,9 @@ void sse2_psllq_imm( struct x86_function *p, struct x86_reg dst, unsigned imm )
 void sse2_psrlw_imm( struct x86_function *p, struct x86_reg dst, unsigned imm )
 {
    DUMP_RI(dst, imm);
-   emit_3ub(p, 0x66, 0x0f, 0x71);
+   emit_1ub(p, 0x66);
+   emit_rex(p, x86_make_reg(file_REG32, 0), dst);
+   emit_2ub(p, 0x0f, 0x71);
    emit_modrm_noreg(p, 2, dst);
    emit_1ub(p, imm);
 }
@@ -1500,7 +1636,9 @@ void sse2_psrlw_imm( struct x86_function *p, struct x86_reg dst, unsigned imm )
 void sse2_psrld_imm( struct x86_function *p, struct x86_reg dst, unsigned imm )
 {
    DUMP_RI(dst, imm);
-   emit_3ub(p, 0x66, 0x0f, 0x72);
+   emit_1ub(p, 0x66);
+   emit_rex(p, x86_make_reg(file_REG32, 0), dst);
+   emit_2ub(p, 0x0f, 0x72);
    emit_modrm_noreg(p, 2, dst);
    emit_1ub(p, imm);
 }
@@ -1508,7 +1646,9 @@ void sse2_psrld_imm( struct x86_function *p, struct x86_reg dst, unsigned imm )
 void sse2_psrlq_imm( struct x86_function *p, struct x86_reg dst, unsigned imm )
 {
    DUMP_RI(dst, imm);
-   emit_3ub(p, 0x66, 0x0f, 0x73);
+   emit_1ub(p, 0x66);
+   emit_rex(p, x86_make_reg(file_REG32, 0), dst);
+   emit_2ub(p, 0x0f, 0x73);
    emit_modrm_noreg(p, 2, dst);
    emit_1ub(p, imm);
 }
@@ -1516,7 +1656,9 @@ void sse2_psrlq_imm( struct x86_function *p, struct x86_reg dst, unsigned imm )
 void sse2_psraw_imm( struct x86_function *p, struct x86_reg dst, unsigned imm )
 {
    DUMP_RI(dst, imm);
-   emit_3ub(p, 0x66, 0x0f, 0x71);
+   emit_1ub(p, 0x66);
+   emit_rex(p, x86_make_reg(file_REG32, 0), dst);
+   emit_2ub(p, 0x0f, 0x71);
    emit_modrm_noreg(p, 4, dst);
    emit_1ub(p, imm);
 }
@@ -1524,7 +1666,9 @@ void sse2_psraw_imm( struct x86_function *p, struct x86_reg dst, unsigned imm )
 void sse2_psrad_imm( struct x86_function *p, struct x86_reg dst, unsigned imm )
 {
    DUMP_RI(dst, imm);
-   emit_3ub(p, 0x66, 0x0f, 0x72);
+   emit_1ub(p, 0x66);
+   emit_rex(p, x86_make_reg(file_REG32, 0), dst);
+   emit_2ub(p, 0x0f, 0x72);
    emit_modrm_noreg(p, 4, dst);
    emit_1ub(p, imm);
 }
@@ -1532,7 +1676,9 @@ void sse2_psrad_imm( struct x86_function *p, struct x86_reg dst, unsigned imm )
 void sse2_por( struct x86_function *p, struct x86_reg dst, struct x86_reg src )
 {
    DUMP_RR(dst, src);
-   emit_3ub(p, 0x66, 0x0f, 0xeb);
+   emit_1ub(p, 0x66);
+   emit_rex(p, dst, src);
+   emit_2ub(p, 0x0f, 0xeb);
    emit_modrm(p, dst, src);
 }
 
@@ -1541,6 +1687,7 @@ void sse2_rcpps( struct x86_function *p,
                  struct x86_reg src )
 {
    DUMP_RR( dst, src );
+   emit_rex(p, dst, src);
    emit_2ub(p, X86_TWOB, 0x53);
    emit_modrm( p, dst, src );
 }
@@ -1550,7 +1697,9 @@ void sse2_rcpss( struct x86_function *p,
                  struct x86_reg src )
 {
    DUMP_RR( dst, src );
-   emit_3ub(p, 0xF3, X86_TWOB, 0x53);
+   emit_1ub(p, 0xF3);
+   emit_rex(p, dst, src);
+   emit_2ub(p, X86_TWOB, 0x53);
    emit_modrm( p, dst, src );
 }
 
@@ -1559,7 +1708,9 @@ void sse2_pcmpgtd(struct x86_function *p,
                   struct x86_reg src)
 {
    DUMP_RR(dst, src);
-   emit_3ub(p, 0x66, X86_TWOB, 0x66);
+   emit_1ub(p, 0x66);
+   emit_rex(p, dst, src);
+   emit_2ub(p, X86_TWOB, 0x66);
    emit_modrm(p, dst, src);
 }
 
@@ -1569,14 +1720,18 @@ void sse2_pcmpgtd(struct x86_function *p,
 void sse3_lddqu( struct x86_function *p, struct x86_reg dst, struct x86_reg src )
 {
    DUMP_RR(dst, src);
-   emit_3ub(p, 0xf2, X86_TWOB, 0xf0);
+   emit_1ub(p, 0xf2);
+   emit_rex(p, dst, src);
+   emit_2ub(p, X86_TWOB, 0xf0);
    emit_modrm(p, dst, src);
 }
 
 static void emit_0f38( struct x86_function *p, unsigned char op,
                        struct x86_reg dst, struct x86_reg src )
 {
-   emit_3ub(p, 0x66, X86_TWOB, 0x38);
+   emit_1ub(p, 0x66);
+   emit_rex(p, dst, src);
+   emit_2ub(p, X86_TWOB, 0x38);
    emit_1ub(p, op);
    emit_modrm(p, dst, src);
 }
@@ -1645,7 +1800,9 @@ void sse41_roundps( struct x86_function *p, struct x86_reg dst, struct x86_reg s
                     enum sse_round mode )
 {
    DUMP_RRI(dst, src, mode);
-   emit_3ub(p, 0x66, X86_TWOB, 0x3a);
+   emit_1ub(p, 0x66);
+   emit_rex(p, dst, src);
+   emit_2ub(p, X86_TWOB, 0x3a);
    emit_1ub(p, 0x08);
    emit_modrm(p, dst, src);
    emit_1ub(p, mode | 8); /* No exception for inexact results */

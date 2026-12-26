@@ -144,7 +144,7 @@ int main(int argc, char **argv)
                                unlock_mem, idle_mem, capture, wait_mem, NULL, close_mem};
    HMODULE dll = NULL;
    if (!offline) {
-      dll = LoadLibraryA("fri915-kmt.dll");
+      dll = LoadLibraryA(sizeof(void *) == 8 ? "fri915-kmt64.dll" : "fri915-kmt.dll");
       i915_open_fn open = dll ? (i915_open_fn)(void *)GetProcAddress(dll, "fri915_open") : NULL;
       if (!open || !open(&io)) { puts("Cannot open Fri915 transport"); return 1; }
    }

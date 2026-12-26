@@ -122,7 +122,7 @@ dot4(const float *a, const float *b)
 #include "draw_cliptest_tmp.h"
 
 
-#if DETECT_ARCH_X86 && defined(__SSE2__)
+#if (DETECT_ARCH_X86 || DETECT_ARCH_X86_64) && defined(__SSE2__)
 #include <emmintrin.h>
 
 /* The usual flags without clip distances and viewport indices. Gives the same bits as the code

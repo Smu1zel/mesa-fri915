@@ -408,7 +408,7 @@ static void read_formats(struct adapter *a)
                op |= FORMATOP_CONVERT_TO_ARGB;
             /* The runtime turns the whole driver down for any other member. */
             if (f != D3DFMT_L8 && f != D3DFMT_A8 && f != D3DFMT_A8L8 && f != D3DFMT_A4R4G4B4 &&
-                f != D3DFMT_X4R4G4B4)
+                f != D3DFMT_X4R4G4B4 && f != D3DFMT_A4L4)
                op |= FORMATOP_MEMBEROFGROUP_ARGB;
          }
          /* What the kernel driver shows */

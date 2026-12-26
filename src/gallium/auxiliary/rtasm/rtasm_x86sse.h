@@ -202,6 +202,7 @@ void x86_jmp( struct x86_function *p, int label );
 void x86_call( struct x86_function *p, struct x86_reg reg);
 
 void x86_mov_reg_imm( struct x86_function *p, struct x86_reg dst, int imm );
+void x64_mov64_imm( struct x86_function *p, struct x86_reg dst, uint64_t imm );
 void x86_add_imm( struct x86_function *p, struct x86_reg dst, int imm );
 void x86_or_imm( struct x86_function *p, struct x86_reg dst, int imm );
 void x86_and_imm( struct x86_function *p, struct x86_reg dst, int imm );

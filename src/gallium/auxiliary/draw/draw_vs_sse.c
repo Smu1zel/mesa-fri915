@@ -5,20 +5,22 @@
  * blendvps is not among them: it was no faster than three logical instructions on a Core 2.
  *
  * Four vertices are shaded at once. Each channel of each register has a slot of four floats in the
- * machine, and the eight SSE registers cache slots. Conditions are masks: both branches run, and
- * writes only change the vertices whose mask is set. Loops really jump.
+ * machine, and the SSE registers cache slots. Conditions are masks: both branches run, and writes
+ * only change the vertices whose mask is set. Loops really jump.
  *
  * Before that, a walk over the shader (see trace) finds everything that only depends on constants.
  * It is calculated once for each draw. Branches and loops with such a condition, like the one over
  * the lights in the fixed function shaders of Direct3D, disappear: there is code for each way
  * through the shader that was needed, and it is only used where the same conditions are met.
+ *
+ * The code is for x86, or for x86-64 with the calling convention of Windows.
  */
 
 #include "draw_vs_sse.h"
 
-#include "util/detect_arch.h"
+#include "util/detect.h"
 
-#if DETECT_ARCH_X86 && defined(__SSE2__)
+#if (DETECT_ARCH_X86 || (DETECT_ARCH_X86_64 && DETECT_OS_WINDOWS)) && defined(__SSE2__)
 
 #include <emmintrin.h>
 #include <math.h>
@@ -43,12 +45,16 @@
 #define LOOP_LIMIT 65536
 #define FAR 1000000u
 
+#define X64 DETECT_ARCH_X86_64
+#define NUM_REGS (X64 ? 16 : 8)
+#define NUM_LOST (X64 ? 6 : 8) /* The first ones do not survive a call. */
+
 /* Head of the machine. Slots of 16 bytes follow. */
 struct head {
    const char *in;
    char *out;
-   int in_stride, out_stride;
-   int in_step, out_step;
+   intptr_t in_stride, out_stride;
+   intptr_t in_step, out_step;
    int groups;
    const struct vs_sse_clip *clip;
    struct tgsi_sampler *sampler;
@@ -159,7 +165,8 @@ struct compiler {
    bool failed;
    unsigned now;                  /* Instruction */
    unsigned stamp;
-   struct cached reg[8];
+   struct cached reg[NUM_REGS];
+   unsigned touched;              /* Mask of the registers that the code changes */
 
    unsigned num_slots, max_slots;
    uint32_t *init;                /* First contents of all slots */
@@ -358,6 +365,38 @@ static struct x86_reg gpr(enum x86_reg_name r) { return x86_make_reg(file_REG32,
 static struct x86_reg head(size_t offset) { return x86_make_disp(gpr(reg_SI), offset); }
 static struct x86_reg memory(int slot) { return x86_make_disp(gpr(reg_SI), SLOT_OFFSET(slot)); }
 
+/* These work on whole pointers, the functions of rtasm without them on 32 bits. */
+static void
+mov_pointer(struct x86_function *f, struct x86_reg dst, struct x86_reg src)
+{
+   x64_rexw(f);
+   x86_mov(f, dst, src);
+}
+
+static void
+add_pointer(struct x86_function *f, struct x86_reg dst, struct x86_reg src)
+{
+   x64_rexw(f);
+   x86_add(f, dst, src);
+}
+
+static void
+lea_pointer(struct x86_function *f, struct x86_reg dst, struct x86_reg src)
+{
+   x64_rexw(f);
+   x86_lea(f, dst, src);
+}
+
+static void
+call_address(struct x86_function *f, uintptr_t function)
+{
+   if (X64)
+      x64_mov64_imm(f, gpr(reg_AX), function);
+   else
+      x86_mov_reg_imm(f, gpr(reg_AX), (int)function);
+   x86_call(f, gpr(reg_AX));
+}
+
 static int
 new_slots(struct compiler *c, unsigned n)
 {
@@ -439,7 +478,7 @@ spill(struct compiler *c, int r)
 static int
 find(const struct compiler *c, int slot)
 {
-   for (int r = 0; r < 8; r++)
+   for (int r = 0; r < NUM_REGS; r++)
       if (c->reg[r].slot == slot)
          return r;
    return -1;
@@ -451,7 +490,7 @@ grab(struct compiler *c)
 {
    int best = -1;
    unsigned best_score = 0;
-   for (int r = 0; r < 8; r++) {
+   for (int r = 0; r < NUM_REGS; r++) {
       const struct cached *k = &c->reg[r];
       if (k->locked)
          continue;
@@ -474,6 +513,7 @@ grab(struct compiler *c)
    spill(c, best);
    c->reg[best].slot = -1;
    c->reg[best].locked = true;
+   c->touched |= 1u << best;
    return best;
 }
 
@@ -503,11 +543,11 @@ static void
 vertex_pointers(struct compiler *c, size_t first, size_t stride)
 {
    static const enum x86_reg_name v[4] = {reg_AX, reg_CX, reg_DX, reg_BX};
-   x86_mov(c->f, gpr(v[0]), head(first));
-   x86_mov(c->f, gpr(reg_DI), head(stride));
+   mov_pointer(c->f, gpr(v[0]), head(first));
+   mov_pointer(c->f, gpr(reg_DI), head(stride));
    for (unsigned i = 1; i < 4; i++) {
-      x86_mov(c->f, gpr(v[i]), gpr(v[i - 1]));
-      x86_add(c->f, gpr(v[i]), gpr(reg_DI));
+      mov_pointer(c->f, gpr(v[i]), gpr(v[i - 1]));
+      add_pointer(c->f, gpr(v[i]), gpr(reg_DI));
    }
 }
 
@@ -590,10 +630,23 @@ write_back(struct compiler *c, int slot)
 static void
 forget_all(struct compiler *c)
 {
-   for (int r = 0; r < 8; r++) {
+   for (int r = 0; r < NUM_REGS; r++) {
       assert(!c->reg[r].locked);
       spill(c, r);
       release(c, r);
+   }
+}
+
+/* Before a call that reads or writes some slots */
+static void
+forget_lost(struct compiler *c, int slot, int n)
+{
+   for (int r = 0; r < NUM_REGS; r++) {
+      assert(!c->reg[r].locked);
+      if (r < NUM_LOST || (c->reg[r].slot >= slot && c->reg[r].slot < slot + n)) {
+         spill(c, r);
+         release(c, r);
+      }
    }
 }
 
@@ -728,7 +781,7 @@ fetch_indirect(struct compiler *c, const struct tgsi_full_src_register *s)
 
    struct x86_function *f = c->f;
    write_back(c, addr);
-   x86_lea(f, gpr(reg_CX), memory(c->zero));
+   lea_pointer(f, gpr(reg_CX), memory(c->zero));
    int r[4];
    for (unsigned i = 0; i < 4; i++) {
       r[i] = grab(c);
@@ -737,8 +790,9 @@ fetch_indirect(struct compiler *c, const struct tgsi_full_src_register *s)
          x86_add_imm(f, gpr(reg_AX), index);
       x86_mov(f, gpr(reg_DX), gpr(reg_AX));
       x86_shl_imm(f, gpr(reg_DX), 4);
-      x86_add(f, gpr(reg_DX), head(offsetof(struct head, base) + buffer * sizeof(char *)));
+      add_pointer(f, gpr(reg_DX), head(offsetof(struct head, base) + buffer * sizeof(char *)));
       x86_cmp(f, gpr(reg_AX), head(offsetof(struct head, vectors) + buffer * sizeof(unsigned)));
+      x64_rexw(f);
       x86_cmovcc(f, gpr(reg_DX), gpr(reg_CX), cc_AE); /* Zero behind the end */
       sse_movups(f, xmm(r[i]), x86_deref(gpr(reg_DX)));
    }
@@ -828,17 +882,23 @@ call(struct compiler *c, helper h, int a, int b)
    if (b >= 0)
       assign(c, c->args + 1, b);
    assign(c, c->args, a);
-   forget_all(c);
+   forget_lost(c, c->args, 2);
    c->pointers = false;
-   x86_lea(f, gpr(reg_AX), memory(c->args + 1));
-   x86_push(f, gpr(reg_AX));
-   x86_lea(f, gpr(reg_AX), memory(c->args));
-   x86_push(f, gpr(reg_AX));
-   x86_push(f, gpr(reg_AX)); /* The result replaces the first argument */
-   x86_mov_reg_imm(f, gpr(reg_AX), (int)(uintptr_t)h);
-   x86_call(f, gpr(reg_AX));
-   x86_add_imm(f, gpr(reg_SP), 12);
-   f->stack_offset -= 12;
+   lea_pointer(f, gpr(reg_AX), memory(c->args + 1));
+   if (X64) {
+      x64_mov64(f, x86_fn_arg(f, 3), gpr(reg_AX));
+      lea_pointer(f, x86_fn_arg(f, 2), memory(c->args));
+      x64_mov64(f, x86_fn_arg(f, 1), x86_fn_arg(f, 2)); /* The result replaces the first argument */
+      call_address(f, (uintptr_t)h);
+   } else {
+      x86_push(f, gpr(reg_AX));
+      x86_lea(f, gpr(reg_AX), memory(c->args));
+      x86_push(f, gpr(reg_AX));
+      x86_push(f, gpr(reg_AX));
+      call_address(f, (uintptr_t)h);
+      x86_add_imm(f, gpr(reg_SP), 12);
+      f->stack_offset -= 12;
+   }
    return copy(c, c->args);
 }
 
@@ -1484,6 +1544,8 @@ compile_special(struct compiler *c, const struct tgsi_full_instruction *inst)
          result(c, 2, call(c, h_ex2, load(c, a, 0), -1));
       break;
    case TGSI_OPCODE_LOG:
+      if (!(mask & 7))
+         break; /* Then the source counts as unused, and may not have been fetched. */
       r = load(c, a, 0);
       with_slot(c, sse_andps, r, c->abs);
       result(c, 2, call(c, h_lg2, r, -1));
@@ -1591,21 +1653,30 @@ compile_texture(struct compiler *c, const struct tgsi_full_instruction *inst)
                                                       inst->Texture.Texture, TGSI_TEXTURE_UNKNOWN);
    for (unsigned chan = 0; chan < 4; chan++)
       assign(c, c->coords + chan, used & (1 << chan) ? load(c, &inst->Src[0], chan) : copy(c, c->zero));
-   forget_all(c);
+   forget_lost(c, c->coords, 4);
+   forget_lost(c, c->result, 4);
    c->pointers = false;
    x86_mov_reg_imm(f, gpr(reg_AX), inst->Src[1].Register.Index | inst->Texture.Texture << 8 |
                                    inst->Instruction.Opcode << 16);
-   x86_push(f, gpr(reg_AX));
-   x86_lea(f, gpr(reg_AX), memory(c->coords));
-   x86_push(f, gpr(reg_AX));
-   x86_lea(f, gpr(reg_AX), memory(c->result));
-   x86_push(f, gpr(reg_AX));
-   x86_mov(f, gpr(reg_AX), head(offsetof(struct head, sampler)));
-   x86_push(f, gpr(reg_AX));
-   x86_mov_reg_imm(f, gpr(reg_AX), (int)(uintptr_t)read_texture);
-   x86_call(f, gpr(reg_AX));
-   x86_add_imm(f, gpr(reg_SP), 16);
-   f->stack_offset -= 16;
+   if (X64) {
+      x64_mov64(f, x86_fn_arg(f, 4), gpr(reg_AX));
+      lea_pointer(f, gpr(reg_AX), memory(c->coords));
+      x64_mov64(f, x86_fn_arg(f, 3), gpr(reg_AX));
+      lea_pointer(f, x86_fn_arg(f, 2), memory(c->result));
+      mov_pointer(f, x86_fn_arg(f, 1), head(offsetof(struct head, sampler)));
+      call_address(f, (uintptr_t)read_texture);
+   } else {
+      x86_push(f, gpr(reg_AX));
+      x86_lea(f, gpr(reg_AX), memory(c->coords));
+      x86_push(f, gpr(reg_AX));
+      x86_lea(f, gpr(reg_AX), memory(c->result));
+      x86_push(f, gpr(reg_AX));
+      x86_mov(f, gpr(reg_AX), head(offsetof(struct head, sampler)));
+      x86_push(f, gpr(reg_AX));
+      call_address(f, (uintptr_t)read_texture);
+      x86_add_imm(f, gpr(reg_SP), 16);
+      f->stack_offset -= 16;
+   }
 }
 
 static void
@@ -1689,20 +1760,20 @@ copy_inputs(struct compiler *c)
       n += c->copied[i] != 0;
    if (!n)
       return;
-   x86_mov(f, gpr(reg_AX), head(offsetof(struct head, in)));
-   x86_mov(f, gpr(reg_CX), head(offsetof(struct head, out)));
-   x86_mov(f, gpr(reg_DX), head(offsetof(struct head, in_stride)));
-   x86_mov(f, gpr(reg_BX), head(offsetof(struct head, out_stride)));
+   mov_pointer(f, gpr(reg_AX), head(offsetof(struct head, in)));
+   mov_pointer(f, gpr(reg_CX), head(offsetof(struct head, out)));
+   mov_pointer(f, gpr(reg_DX), head(offsetof(struct head, in_stride)));
+   mov_pointer(f, gpr(reg_BX), head(offsetof(struct head, out_stride)));
    for (unsigned v = 0; v < 4; v++) {
       if (v) {
-         x86_add(f, gpr(reg_AX), gpr(reg_DX));
-         x86_add(f, gpr(reg_CX), gpr(reg_BX));
+         add_pointer(f, gpr(reg_AX), gpr(reg_DX));
+         add_pointer(f, gpr(reg_CX), gpr(reg_BX));
       }
       /* All loads are before the stores. Input and output often have the same place in a page, and
        * then the processor takes a load for one of what was just stored.
        */
       for (unsigned first = 0, next; first < halves; first = next) {
-         unsigned char held[8];
+         unsigned char held[NUM_REGS];
          unsigned regs = 0;
          for (next = first; next < halves; next++) {
             unsigned r = 0;
@@ -1710,9 +1781,10 @@ copy_inputs(struct compiler *c)
                r++;
             if (!c->copied[next] || r < regs)
                continue;
-            if (regs == 8)
+            if (regs == NUM_REGS)
                break;
             held[regs++] = c->copied[next];
+            c->touched |= 1u << r;
             sse2_movsd(f, xmm(r), x86_make_disp(gpr(reg_AX), (c->copied[next] - 1) * 8));
          }
          for (unsigned i = first; i < next; i++) {
@@ -1840,8 +1912,8 @@ write_position(struct compiler *c)
    const int outside = x86_jcc_forward(f, cc_NE);
 
    /* Whatever happens to the registers here is forgotten where the ways meet. */
-   const struct cached before[8] = {c->reg[0], c->reg[1], c->reg[2], c->reg[3],
-                                    c->reg[4], c->reg[5], c->reg[6], c->reg[7]};
+   struct cached before[NUM_REGS];
+   memcpy(before, c->reg, sizeof(before));
    const int r = copy(c, c->one);
    with_slot(c, sse_divps, r, w);
    assign(c, c->args, r);
@@ -1863,13 +1935,17 @@ write_position(struct compiler *c)
    memcpy(c->reg, before, sizeof(before));
    for (unsigned i = 0; i < 4; i += 2)
       store_slots(c, pos[i], pos[i + 1], at + i * 4);
-   x86_push(f, gpr(reg_SI));
-   x86_mov_reg_imm(f, gpr(reg_AX), (int)(uintptr_t)call_outside);
-   x86_call(f, gpr(reg_AX));
-   x86_add_imm(f, gpr(reg_SP), 4);
-   f->stack_offset -= 4;
+   if (X64) {
+      x64_mov64(f, x86_fn_arg(f, 1), gpr(reg_SI));
+      call_address(f, (uintptr_t)call_outside);
+   } else {
+      x86_push(f, gpr(reg_SI));
+      call_address(f, (uintptr_t)call_outside);
+      x86_add_imm(f, gpr(reg_SP), 4);
+      f->stack_offset -= 4;
+   }
    x86_fixup_fwd_jump(f, done);
-   for (int i = 0; i < 8; i++)
+   for (int i = 0; i < NUM_REGS; i++)
       release(c, i);
 }
 
@@ -1925,7 +2001,7 @@ write_outputs(struct compiler *c)
    }
    if (c->options->clip)
       write_position(c);
-   for (int r = 0; r < 8; r++)
+   for (int r = 0; r < NUM_REGS; r++)
       release(c, r);
 }
 
@@ -2681,21 +2757,78 @@ scan(struct compiler *c)
    return !c->failed;
 }
 
+/* The frame has room for the first four arguments of a called function, and for the registers that
+ * belong to the caller.
+ */
+static void
+save_or_restore(struct compiler *c, bool save)
+{
+   unsigned offset = 32;
+   u_foreach_bit(r, c->touched & ~BITFIELD_MASK(NUM_LOST)) {
+      const struct x86_reg at = x86_make_disp(gpr(reg_SP), offset);
+      if (save)
+         sse_movaps(c->f, at, xmm(r));
+      else
+         sse_movaps(c->f, xmm(r), at);
+      offset += 16;
+   }
+}
+
+static unsigned
+frame_size(const struct compiler *c)
+{
+   return 32 + 16 * util_bitcount(c->touched & ~BITFIELD_MASK(NUM_LOST));
+}
+
+/* Returns where a call has to enter */
+static int
+enter(struct compiler *c)
+{
+   struct x86_function *f = c->f;
+   const int label = x86_get_label(f);
+   x86_push(f, gpr(reg_SI));
+   x86_push(f, gpr(reg_DI));
+   x86_push(f, gpr(reg_BX));
+   mov_pointer(f, gpr(reg_SI), x86_fn_arg(f, 1));
+   if (X64) { /* The three registers and the return address leave the stack aligned. */
+      x64_rexw(f);
+      x86_sub_imm(f, gpr(reg_SP), frame_size(c));
+      save_or_restore(c, true);
+   }
+   return label;
+}
+
+static void
+leave(struct compiler *c)
+{
+   struct x86_function *f = c->f;
+   if (X64) {
+      save_or_restore(c, false);
+      x64_rexw(f);
+      x86_add_imm(f, gpr(reg_SP), frame_size(c));
+      f->stack_offset = 3 * sizeof(void *);
+   }
+   x86_pop(f, gpr(reg_BX));
+   x86_pop(f, gpr(reg_DI));
+   x86_pop(f, gpr(reg_SI));
+   x86_ret(f);
+}
+
 static bool
 compile(struct compiler *c)
 {
    struct variant *vs = c->vs;
    struct x86_function *f = c->f = &vs->code;
    c->now = c->stamp = c->depth = c->loops = 0;
-   for (int r = 0; r < 8; r++)
+   c->touched = 0;
+   for (int r = 0; r < NUM_REGS; r++)
       c->reg[r] = (struct cached){.slot = -1};
    forget_gathers(c, -1);
 
    x86_init_func(f);
-   x86_push(f, gpr(reg_SI));
-   x86_push(f, gpr(reg_DI));
-   x86_push(f, gpr(reg_BX));
-   x86_mov(f, gpr(reg_SI), x86_fn_arg(f, 1));
+   int entry = 0;
+   if (!X64)
+      enter(c);
    const int top = x86_get_label(f);
    copy_inputs(c);
    c->pointers = false;
@@ -2719,22 +2852,25 @@ compile(struct compiler *c)
       return false;
 
    write_outputs(c);
-   x86_mov(f, gpr(reg_AX), head(offsetof(struct head, in)));
-   x86_add(f, gpr(reg_AX), head(offsetof(struct head, in_step)));
-   x86_mov(f, head(offsetof(struct head, in)), gpr(reg_AX));
-   x86_mov(f, gpr(reg_AX), head(offsetof(struct head, out)));
-   x86_add(f, gpr(reg_AX), head(offsetof(struct head, out_step)));
-   x86_mov(f, head(offsetof(struct head, out)), gpr(reg_AX));
+   mov_pointer(f, gpr(reg_AX), head(offsetof(struct head, in)));
+   add_pointer(f, gpr(reg_AX), head(offsetof(struct head, in_step)));
+   mov_pointer(f, head(offsetof(struct head, in)), gpr(reg_AX));
+   mov_pointer(f, gpr(reg_AX), head(offsetof(struct head, out)));
+   add_pointer(f, gpr(reg_AX), head(offsetof(struct head, out_step)));
+   mov_pointer(f, head(offsetof(struct head, out)), gpr(reg_AX));
    x86_mov(f, gpr(reg_AX), head(offsetof(struct head, groups)));
    x86_dec(f, gpr(reg_AX));
    x86_mov(f, head(offsetof(struct head, groups)), gpr(reg_AX));
    x86_jcc(f, cc_NE, top);
-   x86_pop(f, gpr(reg_BX));
-   x86_pop(f, gpr(reg_DI));
-   x86_pop(f, gpr(reg_SI));
-   x86_ret(f);
-   vs->run = (void (*)(void *))x86_get_func(f);
-   return vs->run != NULL && !c->failed;
+   leave(c);
+   if (X64) { /* Only now it is known which registers have to be saved. */
+      entry = enter(c);
+      x86_jmp(f, top);
+   }
+   if (!x86_get_func(f) || c->failed)
+      return false;
+   vs->run = (void (*)(void *))(uintptr_t)(f->store + entry);
+   return true;
 }
 
 static void
@@ -2996,11 +3132,11 @@ vs_sse_run(struct vs_sse *shader, const void *input, void *output,
    h->out = output;
    h->in_stride = input_stride;
    h->out_stride = output_stride;
-   h->in_step = input_stride * 4;
-   h->out_step = output_stride * 4;
+   h->in_step = h->in_stride * 4;
+   h->out_step = h->out_stride * 4;
    h->clip = clip;
    h->sampler = ids->sampler;
-   h->end = (char *)output + count * output_stride;
+   h->end = (char *)output + count * h->out_stride;
    for (unsigned i = 0; clip && i < 3; i++) {
       fill(vs, vs->viewport + i, fui(clip->scale[i]));
       fill(vs, vs->viewport + 3 + i, fui(clip->translate[i]));
