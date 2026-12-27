@@ -181,14 +181,18 @@ i915_update_derived(struct i915_context *i915)
    if (I915_DBG_ON(DBG_ATOMS))
       i915_dump_dirty(i915, __func__);
 
-   /* A buffer can be cleared before everything is bound. That needs only the
-    * framebuffer, so the rest waits for the first draw.
+   /* A buffer can be cleared before everything is bound, or after a shader has
+    * been deleted. That needs only the framebuffer, and the textures, which are
+    * emitted with everything else in a new batch. The rest waits for the first
+    * draw.
     */
    unsigned later = 0;
    if (!i915->fs || !i915->vs || !i915->blend || !i915->rasterizer ||
        !i915->depth_stencil) {
-      later = i915->dirty & ~I915_NEW_FRAMEBUFFER;
-      i915->dirty &= I915_NEW_FRAMEBUFFER;
+      const unsigned now =
+         I915_NEW_FRAMEBUFFER | I915_NEW_SAMPLER | I915_NEW_SAMPLER_VIEW;
+      later = i915->dirty & ~now;
+      i915->dirty &= now;
    }
 
    for (i = 0; atoms[i]; i++)

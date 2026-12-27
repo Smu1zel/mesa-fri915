@@ -408,13 +408,75 @@ emit_constants(struct i915_context *i915)
    }
 }
 
+/* The hardware hangs with more than 64 ALU instructions, so the longest
+ * shaders have no room for the additional mov below.
+ */
+static bool
+fixup_fits(const struct i915_fragment_shader *fs)
+{
+   return fs->num_alu < I915_MAX_ALU_INSN;
+}
+
 static void
 validate_program(struct i915_context *i915, unsigned *batch_space)
 {
    const struct i915_fragment_shader *fs = i915_current_fs(i915);
 
    /* we need more batch space if we want to emulate rgba framebuffers */
-   *batch_space = fs->program_len + (i915->current.fixup_swizzle ? 3 : 0);
+   *batch_space = fs->program_len +
+                  (i915->current.fixup_swizzle && fixup_fits(fs) ? 3 : 0);
+}
+
+/* The four channel selectors of a source, x in the highest of 16 bits */
+static uint32_t
+swizzle_source(uint32_t source, uint32_t fixup)
+{
+   uint32_t result = 0;
+   for (int shift = 12; shift >= 0; shift -= 4) {
+      const unsigned channel = (fixup >> (16 + shift)) & 3;
+      result |= ((source >> (12 - 4 * channel)) & 0xf) << shift;
+   }
+   return result;
+}
+
+/* Let an instruction that writes the color write the channels of the
+ * framebuffer instead.
+ */
+static void
+swizzle_color_write(uint32_t insn[3], uint32_t fixup)
+{
+   const uint32_t op = insn[0] & (0x1f << 24);
+   uint32_t mask = 0;
+
+   /* Texture reads cannot do that. Red and blue are exchanged then. */
+   if (((insn[0] >> A0_DEST_TYPE_SHIFT) & REG_TYPE_MASK) != REG_TYPE_OC ||
+       op > A0_SLT)
+      return;
+
+   for (int i = 0; i < 4; i++) {
+      const unsigned channel = (fixup >> (28 - 4 * i)) & 3;
+      if (insn[0] & (A0_DEST_CHANNEL_X << channel))
+         mask |= A0_DEST_CHANNEL_X << i;
+   }
+   insn[0] = (insn[0] & ~A0_DEST_CHANNEL_ALL) | mask;
+
+   switch (op) {
+   case A0_DP2ADD:
+   case A0_DP3:
+   case A0_DP4:
+   case A0_RCP:
+   case A0_RSQ:
+   case A0_EXP:
+   case A0_LOG:
+      return; /* The same result in all channels */
+   }
+
+   const uint32_t src0 = swizzle_source(insn[1] >> 16, fixup);
+   const uint32_t src1 =
+      swizzle_source((insn[1] & 0xff) << 8 | insn[2] >> 24, fixup);
+   const uint32_t src2 = swizzle_source(insn[2] & 0xffff, fixup);
+   insn[1] = src0 << 16 | (insn[1] & 0xff00) | src1 >> 8;
+   insn[2] = (src1 & 0xff) << 24 | (insn[2] & 0xff0000) | src2;
 }
 
 static void
@@ -427,8 +489,21 @@ emit_program(struct i915_context *i915)
 
    /* If we're doing a fixup swizzle, that's 3 more dwords to add. */
    uint32_t additional_size = 0;
-   if (i915->current.fixup_swizzle)
+   if (i915->current.fixup_swizzle) {
+      if (!fixup_fits(fs)) {
+         OUT_BATCH(fs->program[0]);
+         for (int i = 1; i < fs->program_len; i += 3) {
+            uint32_t insn[3];
+            memcpy(insn, &fs->program[i], sizeof(insn));
+            swizzle_color_write(insn, i915->current.fixup_swizzle);
+            OUT_BATCH(insn[0]);
+            OUT_BATCH(insn[1]);
+            OUT_BATCH(insn[2]);
+         }
+         return;
+      }
       additional_size = 3;
+   }
 
    /* output the program: 1 dword of header, then 3 dwords per decl/instruction */
    assert(fs->program_len % 3 == 1);

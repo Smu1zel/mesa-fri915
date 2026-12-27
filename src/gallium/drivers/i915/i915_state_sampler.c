@@ -399,7 +399,7 @@ update_samplers(struct i915_context *i915)
    for (unit = 0; unit < units; unit++) {
       /* determine unit enable/disable by looking for a bound texture */
       /* could also examine the fragment program? */
-      if (i915->fragment_sampler_views[unit]) {
+      if (i915->fragment_sampler_views[unit] && i915->fragment_sampler[unit]) {
          struct i915_texture *texture =
             i915_texture(i915->fragment_sampler_views[unit]->texture);
 
