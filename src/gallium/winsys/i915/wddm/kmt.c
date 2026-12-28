@@ -18,6 +18,7 @@ C_ASSERT(sizeof(struct i915_reloc) == sizeof(IGFX_EXEC_RELOC));
 C_ASSERT(I915_MAX_WORDS == IGFX_EXEC_MAX_WORDS && I915_MAX_RELOCS == IGFX_EXEC_MAX_RELOCS &&
          I915_MAX_BUFFERS == IGFX_EXEC_MAX_BUFFERS);
 
+#define STATUS_MISSING 0xc000000eu // No such display
 #define STATUS_REFUSED 0xc000000du // The kernel did not accept the stream
 #define STATUS_BUSY 0xc01e0102u    // STATUS_GRAPHICS_ALLOCATION_BUSY
 #define STATUS_REMOVED 0xc00002b6u // Windows has reset the GPU. The device and its memory are gone.
@@ -50,7 +51,9 @@ struct device {
    DWORD renewed;
    int guilty; // The last reset was because of this device.
    struct buffer buffers; // Head of the list. Protected by guard.
-   D3DDDI_VIDEO_PRESENT_SOURCE_ID source;
+   volatile D3DDDI_VIDEO_PRESENT_SOURCE_ID source; // Belongs to the monitor. Only for waiting.
+   volatile HMONITOR monitor;
+   LUID luid;
    D3DKMT_CREATECONTEXT ctx; // Holds the current command buffer
    CRITICAL_SECTION guard;   // Protects ctx
    volatile LONG reports;
@@ -594,13 +597,43 @@ static int present(void *ptr, i915_handle h, void *window, unsigned width, unsig
    return check(d, "Present", status);
 }
 
-static int vblank(void *ptr)
+// The GPU and the output of a monitor. A DC of the whole screen will not do, because Windows
+// refuses it as soon as there are two monitors.
+static NTSTATUS open_monitor(HMONITOR monitor, D3DKMT_OPENADAPTERFROMHDC *a)
+{
+   MONITORINFOEXA info = {0};
+   info.cbSize = sizeof(info);
+   const BOOL known = GetMonitorInfoA(monitor, (MONITORINFO *)&info);
+   a->hDc = known ? CreateDCA(info.szDevice, info.szDevice, NULL, NULL) : CreateDCA("DISPLAY", NULL, NULL, NULL);
+   if (!a->hDc) return (NTSTATUS)STATUS_MISSING;
+   const NTSTATUS status = D3DKMTOpenAdapterFromHdc(a);
+   DeleteDC(a->hDc);
+   return status;
+}
+
+// Each monitor has its own vertical blanks. One at another GPU leaves everything as it is.
+static void follow(struct device *d, HMONITOR monitor)
+{
+   D3DKMT_OPENADAPTERFROMHDC a = {0};
+   if (open_monitor(monitor, &a) < 0) return;
+   const D3DKMT_CLOSEADAPTER c = {a.hAdapter};
+   D3DKMTCloseAdapter(&c);
+   if (a.AdapterLuid.LowPart == d->luid.LowPart && a.AdapterLuid.HighPart == d->luid.HighPart)
+      d->source = a.VidPnSourceId;
+   d->monitor = monitor;
+}
+
+static int vblank(void *ptr, void *window)
 {
    struct device *d = ptr;
+   const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY);
+   if (monitor != d->monitor) follow(d, monitor);
    D3DKMT_WAITFORVERTICALBLANKEVENT w = {0};
    w.hAdapter = d->adapter;
    w.VidPnSourceId = d->source;
-   return D3DKMTWaitForVerticalBlankEvent(&w) == 0; // Fails while the display is off
+   if (D3DKMTWaitForVerticalBlankEvent(&w) == 0) return 1;
+   d->monitor = NULL; // The display is off, or the monitors have changed.
+   return 0;
 }
 
 __declspec(dllexport) int __cdecl fri915_open(struct i915_transport *io)
@@ -615,13 +648,11 @@ __declspec(dllexport) int __cdecl fri915_open(struct i915_transport *io)
    if (!d) return 0;
    InitializeCriticalSection(&d->guard);
    InitializeSRWLock(&d->gate);
-   a.hDc = CreateDCA("DISPLAY", NULL, NULL, NULL);
-   if (!a.hDc) goto fail;
-   status = D3DKMTOpenAdapterFromHdc(&a);
-   DeleteDC(a.hDc);
+   status = open_monitor(MonitorFromPoint((POINT){0, 0}, MONITOR_DEFAULTTOPRIMARY), &a);
    if (!check(d, "OpenAdapter", status)) goto fail;
    d->adapter = q.hAdapter = a.hAdapter;
    d->source = a.VidPnSourceId;
+   d->luid = a.AdapterLuid;
    io->luid[0] = a.AdapterLuid.LowPart;
    io->luid[1] = (uint32_t)a.AdapterLuid.HighPart;
    q.Type = KMTQAITYPE_UMDRIVERPRIVATE;

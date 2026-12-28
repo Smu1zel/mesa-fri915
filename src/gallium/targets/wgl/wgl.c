@@ -137,12 +137,12 @@ shared_close_i915(struct pipe_screen *screen, struct stw_shared_surface *surface
 }
 
 static bool
-vblank_i915(struct pipe_screen *screen)
+vblank_i915(struct pipe_screen *screen, HWND window)
 {
    if (!use_i915)
       return false;
    const struct i915_transport *io = i915_wddm_transport(i915_ws);
-   return io->vblank && io->vblank(io->device);
+   return io->vblank && io->vblank(io->device, window);
 }
 
 /* FRI915_ICD_STATS=<file> writes a line about the frame times every second. */

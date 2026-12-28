@@ -4,7 +4,7 @@
 
 // Plain C boundary between MinGW Gallium and the SDK-built D3DKMT bridge.
 // No cross-runtime allocation ownership. Every callback is thread safe.
-#define I915_TRANSPORT_VERSION 10u
+#define I915_TRANSPORT_VERSION 11u
 
 typedef uintptr_t i915_handle;
 
@@ -54,7 +54,7 @@ struct i915_transport {
    void (*close_shared)(void *, const struct i915_shared *);
    // Zero if the frame was not copied. The token is used up in any case.
    int (*compose)(void *, const struct i915_frame *, const struct i915_shared *);
-   int (*vblank)(void *); // Waits for the display. Zero if it is off.
+   int (*vblank)(void *, void *window); // Waits for the display that shows it. Zero if that is off.
    void (*close)(void *);
    // Optional. Marks the end of what has been submitted. Zero if Windows can't, then use wait.
    unsigned (*mark)(void *);

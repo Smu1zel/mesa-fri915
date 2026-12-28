@@ -725,7 +725,7 @@ wait_swap_interval(struct stw_framebuffer *fb, int interval)
           * add a whole frame.
           */
          const int64_t enough = min_swap_period - min_swap_period / interval / 2;
-         while (stw_dev->stw_winsys->wait_vblank(stw_dev->screen)) {
+         while (stw_dev->stw_winsys->wait_vblank(stw_dev->screen, fb->hWnd)) {
             cur_time = os_time_get_nano() / 1000;
             delta = cur_time - fb->prev_swap_time;
             if (delta < 0 || delta >= enough) {
