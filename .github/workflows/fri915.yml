@@ -1,0 +1,22 @@
+# Builds the driver packages of Fri915 with the Mesa of this branch. The steps are in
+# https://github.com/Smu1zel/Fri915/blob/master/.github/workflows/build.yml
+name: Fri915 packages
+
+on:
+  push:
+    branches: ['26.3']
+    paths: ['src/**', 'include/**', 'subprojects/**', 'bin/**', 'meson.build', 'meson.options', 'VERSION', '.github/workflows/fri915.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: Smu1zel/Fri915/.github/workflows/build.yml@master
+    with:
+      mesa-repository: ${{ github.repository }}
+      mesa-ref: ${{ github.sha }}
+    secrets:
+      TEST_CERTIFICATE: ${{ secrets.TEST_CERTIFICATE }}
+      TEST_CERTIFICATE_PASSWORD: ${{ secrets.TEST_CERTIFICATE_PASSWORD }}
