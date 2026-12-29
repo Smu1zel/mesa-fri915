@@ -166,6 +166,24 @@ static HRESULT failed(const char *what, HRESULT hr)
    return hr;
 }
 
+static OSVERSIONINFOW windows_version(void)
+{
+   /* GetVersionEx tells programs without a manifest that this is Windows 8. */
+   typedef LONG (WINAPI *get_version)(OSVERSIONINFOW *);
+   const get_version get =
+      (get_version)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+   OSVERSIONINFOW v = {.dwOSVersionInfoSize = sizeof(v)};
+   if (!get || get(&v) < 0) v = (OSVERSIONINFOW){0};
+   return v;
+}
+
+/* Its interface for drivers, WDDM 1.0, is a shorter version of the one used here. */
+static bool is_vista(void)
+{
+   const OSVERSIONINFOW v = windows_version();
+   return v.dwMajorVersion == 6 && v.dwMinorVersion == 0;
+}
+
 static void flush(struct device *d) { d->pipe->flush(d->pipe, NULL, 0); }
 
 /* ---- Parts of Nine that need a window system elsewhere ------------------ */
@@ -345,7 +363,8 @@ static bool read_caps(struct adapter *a)
    c->PS20Caps = (D3DPSHADERCAPS2_0){.NumTemps = 12, .NumInstructionSlots = 96};
    c->MaxVertexShader30InstructionSlots = c->MaxPixelShader30InstructionSlots = 0;
    c->VertexTextureFilterCaps = 0;
-   if (a->info.Features & IGFX_FEATURE_OVERLAY) c->Caps |= D3DCAPS_OVERLAY;
+   /* Windows 7 is the first with overlays in Direct3D 9. */
+   if ((a->info.Features & IGFX_FEATURE_OVERLAY) && !is_vista()) c->Caps |= D3DCAPS_OVERLAY;
    if (!a->soft) {
       const DWORD wide = D3DPTFILTERCAPS_MINFPYRAMIDALQUAD | D3DPTFILTERCAPS_MINFGAUSSIANQUAD |
                          D3DPTFILTERCAPS_MAGFPYRAMIDALQUAD | D3DPTFILTERCAPS_MAGFGAUSSIANQUAD;
@@ -2647,7 +2666,8 @@ static HRESULT APIENTRY create_device(HANDLE h, D3DDDIARG_CREATEDEVICE *arg)
    d->pipe = NineDevice9_GetPipe(d->nine);
 
    D3DDDI_DEVICEFUNCS *f = arg->pDeviceFuncs;
-   memset(f, 0, sizeof(*f));
+   /* The table of Windows Vista ends before the functions of Windows 7. */
+   memset(f, 0, is_vista() ? offsetof(D3DDDI_DEVICEFUNCS, pfnCreateVideoProcessor) : sizeof(*f));
    f->pfnSetRenderState = set_render_state;
    f->pfnUpdateWInfo = (void *)ignore2;
    f->pfnValidateDevice = validate_device;
@@ -2763,12 +2783,7 @@ static bool winui_needs_software(const void *caller)
                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, caller, &module) ||
        module != GetModuleHandleW(L"d3d10level9.dll"))
       return false;
-   /* GetVersionEx tells programs without a manifest that this is Windows 8. */
-   typedef LONG (WINAPI *get_version)(OSVERSIONINFOW *);
-   const get_version get =
-      (get_version)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
-   OSVERSIONINFOW v = {.dwOSVersionInfoSize = sizeof(v)};
-   return get && get(&v) >= 0 && v.dwBuildNumber >= 22000;
+   return windows_version().dwBuildNumber >= 22000;
 }
 
 HRESULT APIENTRY OpenAdapter(D3DDDIARG_OPENADAPTER *arg);
@@ -2810,7 +2825,7 @@ HRESULT APIENTRY OpenAdapter(D3DDDIARG_OPENADAPTER *arg)
    }
    read_formats(a);
    arg->hAdapter = a;
-   arg->DriverVersion = D3D_UMD_INTERFACE_VERSION;
+   arg->DriverVersion = is_vista() ? D3D_UMD_INTERFACE_VERSION_VISTA : D3D_UMD_INTERFACE_VERSION;
    arg->pAdapterFuncs->pfnGetCaps = get_caps;
    arg->pAdapterFuncs->pfnCreateDevice = create_device;
    arg->pAdapterFuncs->pfnCloseAdapter = close_adapter;

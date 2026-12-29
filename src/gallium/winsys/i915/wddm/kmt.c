@@ -514,6 +514,16 @@ static int wait(void *ptr)
    return check(d, "WaitForIdle", status);
 }
 
+// Windows Vista does not have these two, and would not load the DLL if it imported them. Without
+// marks the callers wait for the GPU by other means.
+typedef NTSTATUS (APIENTRY *create_object)(D3DKMT_CREATESYNCHRONIZATIONOBJECT2 *);
+typedef NTSTATUS (APIENTRY *signal_object)(const D3DKMT_SIGNALSYNCHRONIZATIONOBJECT2 *);
+
+static FARPROC gdi_function(const char *name)
+{
+   return GetProcAddress(GetModuleHandleW(L"gdi32.dll"), name);
+}
+
 static unsigned mark(void *ptr)
 {
    struct device *d = ptr;
@@ -523,6 +533,12 @@ static unsigned mark(void *ptr)
    AcquireSRWLockShared(&d->gate);
    EnterCriticalSection(&d->guard);
    if (d->no_marks) goto out;
+   const create_object create = (create_object)gdi_function("D3DKMTCreateSynchronizationObject2");
+   const signal_object signal = (signal_object)gdi_function("D3DKMTSignalSynchronizationObject2");
+   if (!create || !signal) {
+      d->no_marks = 1;
+      goto out;
+   }
    if (!++d->marked) d->marked = MARKS;
    m = &d->marks[d->marked % MARKS];
    if (!m->object) {
@@ -531,7 +547,7 @@ static unsigned mark(void *ptr)
       c.hDevice = d->device;
       c.Info.Type = D3DDDI_CPU_NOTIFICATION;
       c.Info.CPUNotification.Event = m->event;
-      const NTSTATUS status = m->event ? D3DKMTCreateSynchronizationObject2(&c) : (NTSTATUS)STATUS_REFUSED;
+      const NTSTATUS status = m->event ? create(&c) : (NTSTATUS)STATUS_REFUSED;
       if ((ULONG)status == STATUS_REMOVED) goto out;
       if (!check(d, "CreateSynchronizationObject", status)) {
          d->no_marks = 1;
@@ -546,7 +562,7 @@ static unsigned mark(void *ptr)
    s.hContext = d->ctx.hContext;
    s.ObjectCount = 1;
    s.ObjectHandleArray[0] = m->object;
-   if (check(d, "SignalSynchronizationObject", D3DKMTSignalSynchronizationObject2(&s)))
+   if (check(d, "SignalSynchronizationObject", signal(&s)))
       id = m->id;
    else
       SetEvent(m->event);

@@ -10,7 +10,7 @@ if (!(Test-Path build-i915/build.ninja)) {
 }
 $out = 'build-i915\wddm-x86'
 New-Item -ItemType Directory -Force $out | Out-Null
-$cl = "cl /nologo /W4 /WX /MT /O2 /LD /Isrc\common /Fo:$out\kmt.obj /Fe:$out\fri915-kmt.dll mesa\src\gallium\winsys\i915\wddm\kmt.c gdi32.lib user32.lib /link /SUBSYSTEM:WINDOWS,6.01"
+$cl = "cl /nologo /W4 /WX /MT /O2 /LD /Isrc\common /Fo:$out\kmt.obj /Fe:$out\fri915-kmt.dll mesa\src\gallium\winsys\i915\wddm\kmt.c gdi32.lib user32.lib /link /SUBSYSTEM:WINDOWS,6.00"
 & cmd.exe /d /c ('call "' + $VcVars + '" 10.0.19041.0 && ' + $cl)
 if ($LASTEXITCODE) { throw 'KMT bridge failed' }
 $env:Path = "$(Split-Path (Get-Command python.exe).Source);$Msys\mingw32\bin;$Msys\usr\bin;$env:Path"
