@@ -2745,6 +2745,32 @@ static HRESULT APIENTRY create_device(HANDLE h, D3DDDIARG_CREATEDEVICE *arg)
    return S_OK;
 }
 
+/* WinUI 3 has a compositor of its own in each program. Its shader library is empty below
+ * feature level 9_3, which this chip does not reach, so the compositor fails, tries again
+ * for every frame and draws in software. The rest of WinUI keeps the hardware and shares
+ * its text and icons as surfaces that no software device can open: they are missing in
+ * File Explorer, Notepad and Paint of Windows 11. Without a device from here, all of WinUI
+ * uses the software device of Direct3D 11 and works.
+ *
+ * Windows 10 and WinUI 2, which Windows itself composes, keep the hardware. So do
+ * Direct3D 9 programs, which have no software device to fall back to. */
+static bool winui_needs_software(const void *caller)
+{
+   HMODULE module = NULL;
+   if (!GetModuleHandleW(L"Microsoft.Internal.FrameworkUdk.dll") ||
+       !(GetModuleHandleW(L"Microsoft.UI.Xaml.dll") || GetModuleHandleW(L"dcompi.dll")) ||
+       !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, caller, &module) ||
+       module != GetModuleHandleW(L"d3d10level9.dll"))
+      return false;
+   /* GetVersionEx tells programs without a manifest that this is Windows 8. */
+   typedef LONG (WINAPI *get_version)(OSVERSIONINFOW *);
+   const get_version get =
+      (get_version)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+   OSVERSIONINFOW v = {.dwOSVersionInfoSize = sizeof(v)};
+   return get && get(&v) >= 0 && v.dwBuildNumber >= 22000;
+}
+
 HRESULT APIENTRY OpenAdapter(D3DDDIARG_OPENADAPTER *arg);
 
 HRESULT APIENTRY OpenAdapter(D3DDDIARG_OPENADAPTER *arg)
@@ -2754,6 +2780,10 @@ HRESULT APIENTRY OpenAdapter(D3DDDIARG_OPENADAPTER *arg)
    umd_trace = text[0] && !umd_shaders;
    umd_stats = GetEnvironmentVariableA("FRI915_UMD_STATS", text, sizeof(text)) != 0;
    TRACE("OpenAdapter interface %u version %x", arg->Interface, arg->Version);
+   if (winui_needs_software(__builtin_return_address(0))) {
+      TRACE("WinUI 3 has to draw in software");
+      return E_FAIL;
+   }
    struct adapter *a = calloc(1, sizeof(*a));
    if (!a) return E_OUTOFMEMORY;
    a->runtime = arg->hAdapter;
