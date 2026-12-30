@@ -49,7 +49,7 @@ endif
 crocus_vers = ['40', '45', '50', '60', '70', '75', '80']
 if host_machine.system() == 'windows'
   # Newer chips have drivers from Intel for the newer Windows.
-  crocus_vers = ['40', '45']
+  crocus_vers = ['40', '45', '50']
 endif
 
 crocus_per_hw_ver_libs = []

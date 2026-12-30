@@ -9,7 +9,7 @@
 typedef uintptr_t i915_handle;
 
 enum { I915_MAX_WORDS = 8192, I915_MAX_RELOCS = 512, I915_MAX_BUFFERS = 256 };
-// Commands together with the tables that they point to, for Gen 4
+// Commands together with the tables that they point to, for Gen 4 and 5
 enum {
    I915_MAX_STATE_WORDS = 32768, // Of both
    I915_MAX_STATE_PART = 16384,  // Of either
@@ -44,8 +44,8 @@ struct i915_transport {
    void *device;
    unsigned pci_id, aperture_mb;
    unsigned tiles; // Streams may name tiled surfaces
-   unsigned generation; // Of the chip, 3 or 4
-   unsigned swizzle[2]; // Gen 4: I915_BIT_6_SWIZZLE_* of X and Y tiles
+   unsigned generation; // Of the chip, 3 to 5
+   unsigned swizzle[2]; // Gen 4 and 5: I915_BIT_6_SWIZZLE_* of X and Y tiles
    uint32_t luid[2];
    // Stride describes the rows of a surface. Presentation relies on it.
    i915_handle (*alloc)(void *, unsigned bytes, unsigned stride);
@@ -74,7 +74,7 @@ struct i915_transport {
    // Optional. What was locked before the last reset stays there until the caller is done with all
    // of it and says so here.
    void (*settle)(void *);
-   // Gen 4: like submit. The words are the commands and then the tables.
+   // Gen 4 and 5: like submit. The words are the commands and then the tables.
    int (*submit_state)(void *, const uint32_t *words, unsigned commands, unsigned state_words,
                        const struct i915_reloc *relocs, unsigned nr_relocs,
                        const i915_handle *handles, const uint8_t *written, unsigned nr_handles);

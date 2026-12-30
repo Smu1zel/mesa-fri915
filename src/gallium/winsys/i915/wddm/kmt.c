@@ -718,7 +718,7 @@ __declspec(dllexport) int __cdecl fri915_open(struct i915_transport *io)
    q.PrivateDriverDataSize = sizeof(info);
    if (!check(d, "QueryAdapterInfo", D3DKMTQueryAdapterInfo(&q)) ||
        info.VendorId != 0x8086 ||
-       !(info.Generation == 3 || (info.Generation == 4 && info.Features & IGFX_FEATURE_STATE))) goto fail;
+       !(info.Generation == 3 || ((info.Generation == 4 || info.Generation == 5) && info.Features & IGFX_FEATURE_STATE))) goto fail;
    if (!new_device(d)) goto fail;
    io->device = d;
    io->pci_id = info.DeviceId;

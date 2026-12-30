@@ -19,7 +19,7 @@ static int crocus_fd(struct pipe_screen *screen)
 
 struct pipe_screen *fri915_screen_create(const struct i915_transport *io)
 {
-   if (io->generation == 4) {
+   if (io->generation >= 4) {
 #ifdef GALLIUM_CROCUS
       return crocus_wddm_create(io);
 #else

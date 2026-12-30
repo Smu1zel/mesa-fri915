@@ -327,7 +327,7 @@ wgl_screen_create(HDC hDC)
    if (!sw_only && (!name[0] || !strcmp(name, "i915") || !strcmp(name, "crocus"))) {
       struct pipe_screen *screen = create_i915();
       if (screen) {
-         created_driver_name = i915_io->generation == 4 ? "crocus" : "i915";
+         created_driver_name = i915_io->generation >= 4 ? "crocus" : "i915";
          use_i915 = true;
          return screen;
       }

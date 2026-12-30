@@ -24,7 +24,7 @@ struct umd_memory {
    /* Gen 3 */
    struct i915_winsys *ws;
    struct i915_winsys_buffer *buffer;
-   /* Gen 4. The textures share the allocation, and this one keeps it. */
+   /* Gen 4 and 5. The textures share the allocation, and this one keeps it. */
    const struct i915_transport *io;
    i915_handle handle;
    struct pipe_resource *keeper;
@@ -67,7 +67,7 @@ struct umd_memory *umd_memory_create(struct pipe_screen *screen, unsigned bytes,
    if (!m) return NULL;
    m->screen = screen;
    m->bytes = bytes;
-   if (fri915_screen_transport(screen)->generation == 4 ? create_gen4(m, pitch, rt, desc) :
+   if (fri915_screen_transport(screen)->generation >= 4 ? create_gen4(m, pitch, rt, desc) :
                                                           create_gen3(m, pitch, rt, desc)) return m;
    free(m);
    return NULL;

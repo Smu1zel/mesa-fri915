@@ -64,6 +64,9 @@
 /* Only these are built there. */
 #define genX_call(devinfo, func, ...)                   \
    switch ((devinfo)->verx10) {                         \
+   case 50:                                             \
+      gfx5_##func(__VA_ARGS__);                         \
+      break;                                            \
    case 45:                                             \
       gfx45_##func(__VA_ARGS__);                        \
       break;                                            \
@@ -581,7 +584,7 @@ crocus_screen_create(int fd, const struct pipe_screen_config *config)
       return NULL;
 
 #ifdef _WIN32
-   const int max_ver = 4;
+   const int max_ver = 5;
 #else
    const int max_ver = 8;
 #endif

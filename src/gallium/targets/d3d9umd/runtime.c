@@ -295,7 +295,7 @@ static int idle(void *ptr, i915_handle handle)
    struct umd_runtime *r = ptr;
    void *data;
    /* Crocus writes into a buffer after this question, so drawing that reads it counts as well. */
-   const HRESULT hr = try_lock(r, handle, r->generation == 4 ? I915_LOCK_WRITE : I915_LOCK_READ, false, &data);
+   const HRESULT hr = try_lock(r, handle, r->generation >= 4 ? I915_LOCK_WRITE : I915_LOCK_READ, false, &data);
    if (hr == E_INVALIDARG) return 1; /* Not ours to lock, see i915_texture_transfer_map */
    if (hr == STILL_DRAWING || !check(r, "Poll", hr)) return 0;
    return unlock(r, handle);

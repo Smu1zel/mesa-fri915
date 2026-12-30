@@ -157,7 +157,9 @@ crocus_set_device_reset_callback(struct pipe_context *ctx,
 #ifdef _WIN32
 /* Only these are built there. */
 #define genX_call(devinfo, func, ...)                   \
-   if ((devinfo)->verx10 == 45)                         \
+   if ((devinfo)->verx10 == 50)                         \
+      gfx5_##func(__VA_ARGS__);                         \
+   else if ((devinfo)->verx10 == 45)                    \
       gfx45_##func(__VA_ARGS__);                        \
    else                                                 \
       gfx4_##func(__VA_ARGS__)

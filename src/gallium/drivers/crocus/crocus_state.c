@@ -5899,7 +5899,8 @@ emit_vertex_buffer_state(struct crocus_batch *batch,
       vb.BufferAccessType = step_rate ? INSTANCEDATA : VERTEXDATA;
       vb.InstanceDataStepRate = step_rate;
 #if GFX_VER >= 5
-      vb.EndAddress = ro_bo(bo, end_offset - 1);
+      /* The Windows driver refuses addresses outside the buffer. */
+      vb.EndAddress = ro_bo(bo, MIN2(end_offset, bo->size) - 1);
 #endif
 #endif
    }

@@ -201,8 +201,8 @@ static bool is_vista(void)
 
 static void flush(struct device *d) { d->pipe->flush(d->pipe, NULL, 0); }
 
-/* Vertices have to be in memory of the GPU. */
-static bool gen4(const struct device *d) { return d->rt && d->adapter->info.Generation == 4; }
+/* Or Gen 5. Vertices have to be in memory of the GPU there. */
+static bool gen4(const struct device *d) { return d->rt && d->adapter->info.Generation >= 4; }
 
 /* ---- Parts of Nine that need a window system elsewhere ------------------ */
 
@@ -315,7 +315,7 @@ static struct pipe_screen *open_screen(const struct adapter *a, struct i915_tran
       return s;
    }
    struct pipe_screen *screen = fri915_screen_create(io);
-   if (screen && io->generation != 4) i915_screen(screen)->exact_binds = true;
+   if (screen && io->generation < 4) i915_screen(screen)->exact_binds = true;
    return screen;
 }
 
@@ -3014,7 +3014,7 @@ HRESULT APIENTRY OpenAdapter(D3DDDIARG_OPENADAPTER *arg)
          free(a);
          return hr;
       }
-      if (a->info.Generation == 4 && !(a->info.Features & IGFX_FEATURE_STATE)) {
+      if (a->info.Generation >= 4 && !(a->info.Features & IGFX_FEATURE_STATE)) {
          TRACE("The kernel driver has no 3D for this chip");
          free(a);
          return E_FAIL;
