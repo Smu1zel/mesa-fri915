@@ -1151,6 +1151,10 @@ i915_texture_create(struct pipe_screen *screen,
     */
    if ((template->bind & PIPE_BIND_SCANOUT) && template->width0 != 64)
       buf_usage = I915_NEW_SCANOUT;
+   else if (template->usage == PIPE_USAGE_DYNAMIC &&
+            !(template->bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL |
+                                PIPE_BIND_SHARED | PIPE_BIND_DISPLAY_TARGET)))
+      buf_usage = I915_NEW_DYNAMIC;
    else
       buf_usage = I915_NEW_TEXTURE;
 

@@ -8,7 +8,7 @@ static char *i915_drm_type_to_name(enum i915_winsys_buffer_type type)
 {
    char *name;
 
-   if (type == I915_NEW_TEXTURE) {
+   if (type == I915_NEW_TEXTURE || type == I915_NEW_DYNAMIC) {
       name = "gallium3d_texture";
    } else if (type == I915_NEW_VERTEX) {
       name = "gallium3d_vertex";

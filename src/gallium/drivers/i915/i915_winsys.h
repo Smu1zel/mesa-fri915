@@ -48,7 +48,8 @@ enum i915_winsys_buffer_usage {
 enum i915_winsys_buffer_type {
    I915_NEW_TEXTURE,
    I915_NEW_SCANOUT, /**< a texture used for scanning out from */
-   I915_NEW_VERTEX
+   I915_NEW_VERTEX,
+   I915_NEW_DYNAMIC, /**< a texture that only the CPU fills */
 };
 
 /* These need to be in sync with the definitions of libdrm-intel! */

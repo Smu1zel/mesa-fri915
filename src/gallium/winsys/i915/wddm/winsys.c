@@ -98,8 +98,9 @@ surface(struct i915_winsys *ws, unsigned *stride, unsigned height,
    }
    *tile = I915_TILE_NONE;
    *stride = (*stride + 63) & ~63u;
-   // Rows 2048 bytes apart fight for the same cache lines, see IgfxPitch.
-   if (*stride < 8192 && !(*stride & 2047)) *stride += 64;
+   // Rows 2048 bytes apart fight for the same cache lines when they are drawn to, see IgfxPitch.
+   // The CPU fills the dynamic ones, and GPU-Z does that without a look at the pitch.
+   if (type != I915_NEW_DYNAMIC && *stride < 8192 && !(*stride & 2047)) *stride += 64;
    if (height > UINT32_MAX / *stride) return NULL;
    return new_buffer(wddm(ws), height * *stride, *stride, false);
 }
