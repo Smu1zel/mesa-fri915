@@ -1041,7 +1041,9 @@ else
 endif
 
 with_driver_using_cl = [
-  with_gallium_iris, with_gallium_crocus, with_intel_vk, with_intel_hasvk,
+  with_gallium_iris, with_intel_vk, with_intel_hasvk,
+  # On Windows crocus does without the few OpenCL shaders of blorp.
+  with_gallium_crocus and host_machine.system() != 'windows',
   with_gallium_asahi, with_asahi_vk, with_tools.contains('asahi'),
   with_gallium_panfrost, with_panfrost_vk,
   with_gallium_rusticl,

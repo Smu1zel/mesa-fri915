@@ -220,6 +220,8 @@ crocus_emit_mi_flush(struct crocus_batch *batch)
                PIPE_CONTROL_VF_CACHE_INVALIDATE |
                PIPE_CONTROL_TEXTURE_CACHE_INVALIDATE |
                PIPE_CONTROL_CS_STALL;
+   } else if (devinfo->verx10 >= 45) {
+      flags |= PIPE_CONTROL_TEXTURE_CACHE_INVALIDATE;
    }
    crocus_emit_pipe_control_flush(batch, "mi flush", flags);
 }

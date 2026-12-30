@@ -248,6 +248,14 @@ crocus_fence_flush(struct pipe_context *ctx,
          if (crocus_fine_fence_signaled(batch->last_fence))
             continue;
 
+#ifdef _WIN32
+         /* Tells the winsys that somebody is going to wait for this one, before
+          * there is more work behind it.
+          */
+         if (!crocus_wait_syncobj(ctx->screen, batch->last_fence->syncobj, 0))
+            continue;
+#endif
+
          crocus_fine_fence_reference(screen, &fence->fine[b],
                                      batch->last_fence);
       }
@@ -397,6 +405,7 @@ struct sync_merge_data {
 #define SYNC_IOC_MAGIC '>'
 #define SYNC_IOC_MERGE _IOWR(SYNC_IOC_MAGIC, 3, struct sync_merge_data)
 #endif
+
 
 static int
 sync_merge_fd(int sync_fd, int new_fd)

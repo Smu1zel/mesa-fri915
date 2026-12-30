@@ -811,12 +811,11 @@ crocus_upload_urb_fence(struct crocus_batch *batch)
    }
 
    /* erratum: URB_FENCE must not cross a 64byte cacheline */
-   if ((crocus_batch_bytes_used(batch) & 15) > 12) {
-      int pad = 16 - (crocus_batch_bytes_used(batch) & 15);
-      do {
-         *(uint32_t *)batch->command.map_next = 0;
-         batch->command.map_next += sizeof(uint32_t);
-      } while (--pad);
+   crocus_require_command_space(batch, 64 + sizeof(urb_fence));
+   const unsigned line = crocus_batch_bytes_used(batch) & 63;
+   if (line > 64 - sizeof(urb_fence)) {
+      memset(batch->command.map_next, 0, 64 - line);
+      batch->command.map_next += 64 - line;
    }
 
    crocus_batch_emit(batch, urb_fence, sizeof(uint32_t) * 3);
@@ -2604,8 +2603,11 @@ crocus_upload_sampler_states(struct crocus_context *ice,
     */
    unsigned count = info ? BITSET_LAST_BIT(info->textures_used) : 0;
 
-   if (!count)
+   if (!count) {
+      /* The old one may lie outside of what this batch has. */
+      shs->sampler_offset = 0;
       return;
+   }
 
    /* Assemble the SAMPLER_STATEs into a contiguous table that lives
     * in the dynamic state memory zone, so we can point to it via the
@@ -3773,6 +3775,39 @@ struct crocus_vertex_element_state {
    unsigned count;
 };
 
+#if GFX_VER < 8
+/**
+ * Copies only the vertex elements that the vertex shader reads.
+ */
+static void
+pick_vertex_elements(struct crocus_vertex_element_state *to,
+                     const struct crocus_vertex_element_state *from,
+                     uint32_t elements)
+{
+   const unsigned length = GENX(VERTEX_ELEMENT_STATE_length);
+
+   *to = *from;
+   to->count = 0;
+   u_foreach_bit(i, elements) {
+      if (i >= from->count)
+         break;
+      uint32_t *dw = &to->vertex_elements[1 + to->count * length];
+      memcpy(dw, &from->vertex_elements[1 + i * length], length * sizeof(uint32_t));
+#if GFX_VER < 5
+      dw[1] = (dw[1] & ~0xffu) | to->count * 4; /* Destination Element Offset */
+#endif
+      to->count++;
+   }
+   if (!to->count) {
+      *to = *from;
+      return;
+   }
+   crocus_pack_command(GENX(3DSTATE_VERTEX_ELEMENTS), to->vertex_elements, ve) {
+      ve.DWordLength = 1 + length * to->count - 2;
+   }
+}
+#endif
+
 /**
  * The pipe->create_vertex_elements() driver hook.
  *
@@ -4725,9 +4760,12 @@ crocus_populate_vs_key(const struct crocus_context *ice,
 
 #if GFX_VERx10 < 75
    uint64_t inputs_read = info->inputs_read;
+   uint32_t elements = ice->shaders.uncompiled[MESA_SHADER_VERTEX]->vertex_elements;
    int ve_idx = 0;
    while (inputs_read) {
       int i = u_bit_scan64(&inputs_read);
+      if (elements)
+         ve_idx = u_bit_scan(&elements);
       key->gl_attrib_wa_flags[i] = ice->state.cso_vertex_elements->wa_flags[ve_idx];
       ve_idx++;
    }
@@ -5539,6 +5577,11 @@ crocus_update_surface_base_address(struct crocus_batch *batch)
       return;
 
    UNUSED uint32_t mocs = batch->screen->isl_dev.mocs.internal;
+
+#if defined(_WIN32) && GFX_VER <= 5
+   /* No hardware context keeps this from one batch to the next. */
+   crocus_init_render_context(batch);
+#endif
 
    flush_before_state_base_change(batch);
 
@@ -6701,7 +6744,10 @@ crocus_upload_dirty_render_state(struct crocus_context *ice,
          clip.ScreenSpaceViewportXMax = 1.0;
          clip.ScreenSpaceViewportYMin = -1.0;
          clip.ScreenSpaceViewportYMax = 1.0;
-         clip.ViewportXYClipTestEnable = true;
+         /* A point is gone as soon as its center is outside. The scissor
+          * rectangle keeps what is left of it inside the viewport.
+          */
+         clip.ViewportXYClipTestEnable = ice->state.reduced_prim_mode != MESA_PRIM_POINTS;
          clip.ViewportZClipTestEnable = (cso_state->depth_clip_near || cso_state->depth_clip_far);
 
 #if GFX_VER == 5 || GFX_VERx10 == 45
@@ -6712,6 +6758,12 @@ crocus_upload_dirty_render_state(struct crocus_context *ice,
           */
          clip.UserClipDistanceClipTestEnableBitmask = (cso_state->clip_plane_enable & 0x3f) | 0x40;
 #endif
+         /* A primitive whose vertices all have the same flag is gone, which is
+          * what cull distances are for. The program does not clip against
+          * these, so it passes the other ones on as they are.
+          */
+         clip.UserClipDistanceClipTestEnableBitmask |=
+            elk_vue_prog_data(ice->shaders.prog[MESA_SHADER_VERTEX]->prog_data)->cull_distance_mask;
 
          clip.APIMode = cso_state->clip_halfz ? APIMODE_D3D : APIMODE_OGL;
          clip.GuardbandClipTestEnable = true;
@@ -7084,8 +7136,9 @@ crocus_upload_dirty_render_state(struct crocus_context *ice,
             MIN2(GFX_VER == 5 ? 48 : 24, batch->ice->urb.nr_sf_entries) - 1;
 
          sf.SpritePointEnable = cso_state->point_quad_rasterization;
-         sf.DestinationOriginHorizontalBias = 0.5;
-         sf.DestinationOriginVerticalBias = 0.5;
+         /* Direct3D 9 has its pixel centers at whole numbers */
+         sf.DestinationOriginHorizontalBias = cso_state->half_pixel_center ? 0.5 : 0;
+         sf.DestinationOriginVerticalBias = cso_state->half_pixel_center ? 0.5 : 0;
 
 	 sf.LineEndCapAntialiasingRegionWidth =
             cso_state->line_smooth ? _10pixels : _05pixels;
@@ -7489,7 +7542,7 @@ crocus_upload_dirty_render_state(struct crocus_context *ice,
             info.depth_surf = &zres->surf;
             info.depth_address = crocus_command_reloc(batch,
                                                       (batch_ptr - batch->command.map) + isl_dev->ds.depth_offset,
-                                                      zres->bo, 0, RELOC_32BIT);
+                                                      zres->bo, 0, RELOC_32BIT | RELOC_WRITE);
 
             info.mocs = crocus_mocs(zres->bo, isl_dev);
             view.format = zres->surf.format;
@@ -7646,6 +7699,14 @@ crocus_upload_dirty_render_state(struct crocus_context *ice,
 
    if (dirty & CROCUS_DIRTY_VERTEX_ELEMENTS) {
       struct crocus_vertex_element_state *cso = ice->state.cso_vertex_elements;
+#if GFX_VER < 8
+      struct crocus_vertex_element_state picked;
+      if (ice->state.vs_vertex_elements &&
+          ice->state.vs_vertex_elements != BITFIELD_MASK(cso->count)) {
+         pick_vertex_elements(&picked, cso, ice->state.vs_vertex_elements);
+         cso = &picked;
+      }
+#endif
       const unsigned entries = MAX2(cso->count, 1);
       if (!(ice->state.vs_needs_sgvs_element ||
             ice->state.vs_uses_derived_draw_params ||
@@ -7821,7 +7882,8 @@ crocus_upload_render_state(struct crocus_context *ice,
 
       if (draw->has_user_indices) {
          unsigned start_offset = draw->index_size * sc->start;
-         u_upload_data_ref(ice->ctx.stream_uploader, 0,
+         /* The offset must not go below zero. */
+         u_upload_data_ref(ice->ctx.stream_uploader, start_offset,
                        sc->count * draw->index_size, 4,
                        (char *)draw->index.user + start_offset,
                        &offset, &ice->state.index_buffer.res);
@@ -8295,6 +8357,7 @@ crocus_destroy_state(struct crocus_context *ice)
 
    pipe_resource_reference(&ice->draw.draw_params.res, NULL);
    pipe_resource_reference(&ice->draw.derived_draw_params.res, NULL);
+   pipe_resource_reference((struct pipe_resource **)&ice->curbe.curbe_res, NULL);
 
    free(ice->state.genx);
 
@@ -9129,6 +9192,11 @@ crocus_batch_reset_dirty(struct crocus_batch *batch)
    batch->ice->state.dirty |= CROCUS_DIRTY_GEN4_CURBE;
    batch->ice->state.dirty |= CROCUS_DIRTY_CLIP;
    batch->ice->state.dirty |= CROCUS_DIRTY_WM;
+#ifdef _WIN32
+   /* Nothing is left of the last batch. */
+   batch->ice->state.dirty |= CROCUS_ALL_DIRTY_FOR_RENDER;
+   batch->ice->state.stage_dirty |= CROCUS_ALL_STAGE_DIRTY_FOR_RENDER;
+#endif
 #endif
 #if GFX_VER >= 7
    /* Streamout dirty */
@@ -9138,7 +9206,12 @@ crocus_batch_reset_dirty(struct crocus_batch *batch)
 #endif
 }
 
-#if GFX_VERx10 == 75
+#ifdef _WIN32
+#define ONE_VERSION 45 /* The others are not built there. */
+#else
+#define ONE_VERSION 75
+#endif
+#if GFX_VERx10 == ONE_VERSION
 struct pipe_rasterizer_state *crocus_get_rast_state(struct crocus_context *ice)
 {
    return &ice->state.cso_rast->cso;

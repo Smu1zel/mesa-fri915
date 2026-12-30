@@ -380,8 +380,11 @@ emit_reloc(struct crocus_batch *batch,
 {
    assert(target != NULL);
 
+#ifndef _WIN32
+   /* The Windows driver wants to know of all writes. */
    if (target == batch->ice->workaround_bo)
       reloc_flags &= ~RELOC_WRITE;
+#endif
 
    bool writable = reloc_flags & RELOC_WRITE;
 
@@ -419,6 +422,7 @@ emit_reloc(struct crocus_batch *batch,
          .delta = target_offset,
          .target_handle = find_exec_index(batch, target),
          .presumed_offset = entry->offset,
+         .write_domain = writable ? I915_GEM_DOMAIN_RENDER : 0,
       };
 
    /* Using the old buffer offset, write in what the right data would be, in
@@ -777,11 +781,14 @@ replace_hw_ctx(struct crocus_batch *batch)
    if (!new_ctx)
       return false;
 
-   crocus_destroy_hw_context(bufmgr, batch->hw_ctx_id);
+   uint32_t old_ctx = batch->hw_ctx_id;
    batch->hw_ctx_id = new_ctx;
 
    /* Notify the context that state must be re-initialized. */
    crocus_lost_context_state(batch);
+
+   /* On Windows this may unmap the memory from before the reset. */
+   crocus_destroy_hw_context(bufmgr, old_ctx);
 
    return true;
 }
@@ -827,6 +834,7 @@ static int
 submit_batch(struct crocus_batch *batch)
 {
 
+#ifndef _WIN32
    if (batch->use_shadow_copy) {
       void *bo_map = crocus_bo_map(batch->dbg, batch->command.bo, MAP_WRITE);
       memcpy(bo_map, batch->command.map, crocus_batch_bytes_used(batch));
@@ -834,6 +842,7 @@ submit_batch(struct crocus_batch *batch)
       bo_map = crocus_bo_map(batch->dbg, batch->state.bo, MAP_WRITE);
       memcpy(bo_map, batch->state.map, batch->state.used);
    }
+#endif
 
    crocus_bo_unmap(batch->command.bo);
    crocus_bo_unmap(batch->state.bo);
@@ -859,6 +868,11 @@ submit_batch(struct crocus_batch *batch)
       assert(entry->handle == batch->state.bo->gem_handle);
       entry->relocation_count = batch->state.relocs.reloc_count;
       entry->relocs_ptr = (uintptr_t)batch->state.relocs.relocs;
+#ifdef _WIN32
+      /* The kernel copies both, so the buffers themselves stay unused. */
+      entry->rsvd1 = batch->state.used;
+      entry->rsvd2 = (uintptr_t)batch->state.map;
+#endif
    }
 
    /* Set batchbuffer relocations */
@@ -866,6 +880,10 @@ submit_batch(struct crocus_batch *batch)
    assert(entry->handle == batch->command.bo->gem_handle);
    entry->relocation_count = batch->command.relocs.reloc_count;
    entry->relocs_ptr = (uintptr_t)batch->command.relocs.relocs;
+#ifdef _WIN32
+   entry->rsvd1 = batch->primary_batch_size;
+   entry->rsvd2 = (uintptr_t)batch->command.map;
+#endif
 
    struct drm_i915_gem_execbuffer2 execbuf = {
       .buffers_ptr = (uintptr_t)batch->validation_list,
@@ -1021,7 +1039,9 @@ _crocus_batch_flush(struct crocus_batch *batch, const char *file, int line)
       fprintf(stderr, "%scrocus: Failed to submit batchbuffer: %-80s%s\n",
               color ? "\e[1;41m" : "", strerror(-ret), color ? "\e[0m" : "");
 #endif
+#ifndef _WIN32 /* Better to lose some drawing than the program */
       abort();
+#endif
    }
 }
 

@@ -20,10 +20,7 @@ files_libcrocus = files(
   'crocus_formats.c',
   'crocus_genx_macros.h',
   'crocus_genx_protos.h',
-  'crocus_monitor.c',
-  'crocus_perf.c',
-  'crocus_perf.h',
-  'crocus_performance_query.c',
+
   'crocus_pipe.h',
   'crocus_pipe_control.c',
   'crocus_program.c',
@@ -36,8 +33,27 @@ files_libcrocus = files(
   'crocus_disk_cache.c',
 )
 
+if host_machine.system() == 'windows'
+  files_libcrocus += files('crocus_windows.c')
+  crocus_perf_libs = []
+else
+  files_libcrocus += files(
+    'crocus_monitor.c',
+    'crocus_perf.c',
+    'crocus_perf.h',
+    'crocus_performance_query.c',
+  )
+  crocus_perf_libs = [libintel_perf]
+endif
+
+crocus_vers = ['40', '45', '50', '60', '70', '75', '80']
+if host_machine.system() == 'windows'
+  # Newer chips have drivers from Intel for the newer Windows.
+  crocus_vers = ['40', '45']
+endif
+
 crocus_per_hw_ver_libs = []
-foreach v : ['40', '45', '50', '60', '70', '75', '80']
+foreach v : crocus_vers
   crocus_per_hw_ver_libs += static_library(
     'crocus_per_hw_ver@0@'.format(v),
     ['crocus_blorp.c', 'crocus_query.c', 'crocus_state.c', 'crocus_blt.c', gen_xml_pack],
@@ -71,11 +87,11 @@ libcrocus = static_library(
   ],
   link_with : [
     crocus_per_hw_ver_libs, libisl,
-    libintel_perf
+    crocus_perf_libs
   ],
 )
 
 driver_crocus = declare_dependency(
   compile_args : '-DGALLIUM_CROCUS',
-  link_with : [libcrocus, libcrocuswinsys],
+  link_with : [libcrocus, host_machine.system() == 'windows' ? [] : libcrocuswinsys],
 )

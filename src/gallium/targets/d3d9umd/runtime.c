@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* i915 command submission through the Direct3D runtime's callbacks. The runtime
+/* Command submission through the Direct3D runtime's callbacks. The runtime
  * makes sure that only one thread at a time uses a device, except for the
  * question whether a submission has finished. */
 #include <limits.h>
@@ -16,6 +16,8 @@
 _Static_assert(sizeof(struct i915_reloc) == sizeof(IGFX_EXEC_RELOC), "relocation layout");
 _Static_assert(I915_MAX_WORDS == IGFX_EXEC_MAX_WORDS && I915_MAX_RELOCS == IGFX_EXEC_MAX_RELOCS &&
                I915_MAX_BUFFERS == IGFX_EXEC_MAX_BUFFERS, "stream limits");
+_Static_assert(I915_MAX_STATE_WORDS == IGFX_EXEC_STATE_MAX_WORDS && I915_MAX_STATE_RELOCS == IGFX_EXEC_STATE_MAX_RELOCS &&
+               I915_MAX_STATE_BUFFERS == IGFX_EXEC_STATE_MAX_BUFFERS, "limits of streams with tables");
 
 #define STILL_DRAWING ((HRESULT)0x8876021cL)
 
@@ -38,6 +40,7 @@ struct umd_runtime {
    D3DDDICB_CREATECONTEXT ctx; /* Holds the current command buffer */
    D3DKMT_HANDLE fence[FENCES];
    unsigned submitted, completed;
+   unsigned generation;
    bool pictures;                /* The kernel driver knows IGFX_EXEC_PICTURE */
    IGFX_EXEC_PICTURE picture;    /* For the next submission, with handles. Pitch is zero if there is none. */
    CRITICAL_SECTION calling;
@@ -245,12 +248,13 @@ HRESULT umd_runtime_destroy(struct umd_runtime *r, HANDLE resource)
    return hr;
 }
 
-static HRESULT try_lock(struct umd_runtime *r, i915_handle handle, bool read, bool wait, void **data)
+static HRESULT try_lock(struct umd_runtime *r, i915_handle handle, int mode, bool wait, void **data)
 {
    D3DDDICB_LOCK l = {0};
    l.hAllocation = (D3DKMT_HANDLE)handle;
    l.Flags.LockEntire = 1;
-   l.Flags.ReadOnly = read;
+   l.Flags.ReadOnly = mode == I915_LOCK_READ;
+   l.Flags.IgnoreSync = mode == I915_LOCK_KEEP;
    l.Flags.DonotWait = !wait;
    umd_runtime_enter(r);
    const HRESULT hr = r->cb.pfnLockCb(r->device, &l);
@@ -279,7 +283,7 @@ static void *lock(void *ptr, i915_handle handle, int mode)
    void *data = NULL;
    HRESULT hr;
    const int64_t begin = umd_begin();
-   while ((hr = try_lock(r, handle, mode == I915_LOCK_READ, true, &data)) == STILL_DRAWING &&
+   while ((hr = try_lock(r, handle, mode, true, &data)) == STILL_DRAWING &&
           GetTickCount() - start < 5000)
       Sleep(1);
    umd_end(UMD_LOCK, begin);
@@ -290,7 +294,8 @@ static int idle(void *ptr, i915_handle handle)
 {
    struct umd_runtime *r = ptr;
    void *data;
-   const HRESULT hr = try_lock(r, handle, true, false, &data);
+   /* Crocus writes into a buffer after this question, so drawing that reads it counts as well. */
+   const HRESULT hr = try_lock(r, handle, r->generation == 4 ? I915_LOCK_WRITE : I915_LOCK_READ, false, &data);
    if (hr == E_INVALIDARG) return 1; /* Not ours to lock, see i915_texture_transfer_map */
    if (hr == STILL_DRAWING || !check(r, "Poll", hr)) return 0;
    return unlock(r, handle);
@@ -326,7 +331,9 @@ static bool render(struct umd_runtime *r, unsigned version, const uint32_t *word
    a.CommandLength = sizeof(head) + count * sizeof(*words) + nr_relocs * sizeof(*relocs) + bytes;
    a.NumAllocations = nr_handles + 1; /* The fence comes last */
    a.hContext = ctx->hContext;
-   if (!count || count > I915_MAX_WORDS || nr_relocs > I915_MAX_RELOCS ||
+   const bool tables = version == IGFX_EXEC_STATE_VERSION;
+   if (!count || count > (tables ? I915_MAX_STATE_WORDS : I915_MAX_WORDS) ||
+       nr_relocs > (tables ? I915_MAX_STATE_RELOCS : I915_MAX_RELOCS) ||
        a.CommandLength > ctx->CommandBufferSize || a.NumAllocations > ctx->AllocationListSize) {
       umd_log("Stream too large: %u words, %u relocations, %u buffers", count, nr_relocs, nr_handles);
       return false;
@@ -370,6 +377,17 @@ static int submit(void *ptr, const uint32_t *words, unsigned count,
                  &picture, copy ? sizeof(picture) : 0, handles, written, nr_handles);
 }
 
+static int submit_state(void *ptr, const uint32_t *words, unsigned commands, unsigned state_words,
+                        const struct i915_reloc *relocs, unsigned nr_relocs,
+                        const i915_handle *handles, const uint8_t *written, unsigned nr_handles)
+{
+   const IGFX_EXEC_TABLES tables = {commands};
+   return state_words ?
+      render(ptr, IGFX_EXEC_STATE_VERSION, words, commands + state_words, relocs, nr_relocs,
+             &tables, sizeof(tables), handles, written, nr_handles) :
+      render(ptr, IGFX_EXEC_VERSION, words, commands, relocs, nr_relocs, NULL, 0, handles, written, nr_handles);
+}
+
 bool umd_runtime_decode(struct umd_runtime *r, const uint32_t *words, unsigned count, const IGFX_EXEC_VIDEO *video,
                         const D3DKMT_HANDLE *handles, unsigned nr_handles)
 {
@@ -389,7 +407,7 @@ static bool passed(struct umd_runtime *r, unsigned sequence)
    if (r->submitted - sequence >= FENCES) sequence = r->submitted - FENCES + 1;
    /* On a lost device nothing would ever finish, so only a busy buffer counts. */
    void *data;
-   const HRESULT hr = try_lock(r, r->fence[sequence % FENCES], true, false, &data);
+   const HRESULT hr = try_lock(r, r->fence[sequence % FENCES], I915_LOCK_READ, false, &data);
    if (hr == STILL_DRAWING) return false;
    if (check(r, "Poll", hr)) unlock(r, r->fence[sequence % FENCES]);
    r->completed = sequence;
@@ -492,6 +510,7 @@ umd_runtime_open(HANDLE device, const D3DDDI_DEVICECALLBACKS *cb,
    r->device = device;
    r->cb = *cb;
    r->ctx.EngineAffinity = 1;
+   r->generation = info->Generation;
    r->pictures = (info->Features & IGFX_FEATURE_PICTURES) != 0;
    InitializeCriticalSection(&r->calling);
    if (!check(r, "CreateContext", r->cb.pfnCreateContextCb(device, &r->ctx))) {
@@ -506,9 +525,10 @@ umd_runtime_open(HANDLE device, const D3DDDI_DEVICECALLBACKS *cb,
       }
    *io = (struct i915_transport){
       .version = I915_TRANSPORT_VERSION, .device = r, .pci_id = info->DeviceId,
-      .aperture_mb = info->ApertureSize >> 20,
+      .aperture_mb = info->ApertureSize >> 20, .generation = info->Generation,
+      .swizzle = {info->Features >> IGFX_FEATURE_SWIZZLE_SHIFT & 15, info->Features >> (IGFX_FEATURE_SWIZZLE_SHIFT + 4) & 15},
       .tiles = (info->Features & IGFX_FEATURE_TILES) != 0, .alloc = alloc, .release = release,
-      .lock = lock, .unlock = unlock, .idle = idle, .submit = submit, .wait = wait,
+      .lock = lock, .unlock = unlock, .idle = idle, .submit = submit, .submit_state = submit_state, .wait = wait,
       .close = close_device,
    };
    return r;

@@ -43,8 +43,8 @@ cat(struct string *dest, const struct string src)
 static bool
 contains(const struct string haystack, const struct string needle)
 {
-   return haystack.str && memmem(haystack.str, haystack.len,
-                                 needle.str, needle.len) != NULL;
+   /* Both end with a zero, and Windows has no memmem. */
+   return haystack.str && strstr(haystack.str, needle.str) != NULL;
 }
 #define CONTAINS(haystack, needle) \
    contains(haystack, (struct string){needle, strlen(needle)})

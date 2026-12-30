@@ -241,9 +241,9 @@ add_color_format_variants(const struct stw_pf_color_info *color_formats,
    unsigned bind_flags = PIPE_BIND_RENDER_TARGET;
    unsigned num_added = 0;
    int force_samples = 0;
-   /* The i915 WDDM present path copies 32-bit BGRA surfaces only. */
+   /* The Fri915 WDDM present path copies 32-bit BGRA surfaces only. */
    const char *driver = stw_dev->stw_winsys->get_name ? stw_dev->stw_winsys->get_name() : NULL;
-   bool bgra_only = driver && !strcmp(driver, "i915");
+   bool bgra_only = driver && (!strcmp(driver, "i915") || !strcmp(driver, "crocus"));
 
    /* Since GLUT for Windows doesn't support MSAA we have an env var
     * to force all pixel formats to have a particular number of samples.

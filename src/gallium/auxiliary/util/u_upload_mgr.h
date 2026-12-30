@@ -81,6 +81,12 @@ void
 u_upload_disable_persistent(struct u_upload_mgr *upload);
 
 /**
+ * Take a new buffer next time, even if the mapping is persistent. For drivers whose
+ * buffers move when the GPU is reset.
+ */
+void u_upload_forget( struct u_upload_mgr *upload );
+
+/**
  * Destroy the upload manager.
  */
 void u_upload_destroy( struct u_upload_mgr *upload );

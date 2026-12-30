@@ -40,12 +40,15 @@ files_libintel_common = files(
   'intel_sample_positions.h',
   'intel_uuid.c',
   'intel_uuid.h',
-  'intel_measure.c',
   'intel_measure.h',
   'intel_pixel_hash.h',
   'intel_pagefault.c',
   'intel_pagefault.h',
 )
+
+if host_machine.system() != 'windows'
+  files_libintel_common += files('intel_measure.c')
+endif
 
 libintel_common_links = [libisl]
 

@@ -41,6 +41,11 @@
 #include <sys/syscall.h>
 #endif
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
 
 /* Define 256MB */
 #define S_256MB (256 * 1024 * 1024)
@@ -66,6 +71,16 @@ static void
 atexit_handler(void)
 {
    struct util_queue *iter;
+
+#ifdef _WIN32
+   /* In a DLL this runs after Windows has ended all other threads, in the middle of whatever they
+    * did. Waking one that waited for work would never return.
+    */
+   BOOLEAN (NTAPI *shutdown_in_progress)(void) =
+      (void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlDllShutdownInProgress");
+   if (shutdown_in_progress && shutdown_in_progress())
+      return;
+#endif
 
    mtx_lock(&exit_mutex);
    /* Wait for all queues to assert idle. */

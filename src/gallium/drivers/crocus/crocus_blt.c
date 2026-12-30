@@ -74,7 +74,7 @@ blt_set_alpha_to_one(struct crocus_batch *batch,
                                             cpp * 8, dst->surf.samples,
                                             dst->surf.row_pitch_B,
                                             dst->surf.array_pitch_el_rows,
-                                            chunk_x, chunk_y, 0, 0,
+                                            x + chunk_x, y + chunk_y, 0, 0,
                                             &offset_B,
                                             &tile_x, &tile_y,
                                             &z_offset_el, &array_offset);
@@ -86,7 +86,7 @@ blt_set_alpha_to_one(struct crocus_batch *batch,
             xyblt.RasterOperation = 0xF0;
             xyblt.DestinationPitch = pitch;
             xyblt._32bppByteMask = 2;
-            xyblt.DestinationBaseAddress = rw_bo(dst->bo, offset_B);
+            xyblt.DestinationBaseAddress = rw_bo(dst->bo, dst->offset + offset_B);
             xyblt.DestinationX1Coordinate = tile_x;
             xyblt.DestinationY1Coordinate = tile_y;
             xyblt.DestinationX2Coordinate = tile_x + chunk_w;
@@ -318,6 +318,9 @@ static bool crocus_emit_blt(struct crocus_batch *batch,
     */
    const uint32_t max_chunk_size = 16384;
 
+   /* What was drawn just now may still be in the render cache. */
+   crocus_emit_mi_flush(batch);
+
    for (uint32_t chunk_x = 0; chunk_x < src_width; chunk_x += max_chunk_size) {
       for (uint32_t chunk_y = 0; chunk_y < src_height; chunk_y += max_chunk_size) {
          const uint32_t chunk_w = MIN2(max_chunk_size, src_width - chunk_x);
@@ -353,8 +356,8 @@ static bool crocus_emit_blt(struct crocus_batch *batch,
          assert(array_offset == 0);
          if (!emit_copy_blt(batch, src, dst,
                             src_cpp, src->surf.row_pitch_B,
-                            src_offset,
-                            dst->surf.row_pitch_B, dst_offset,
+                            src->offset + src_offset,
+                            dst->surf.row_pitch_B, dst->offset + dst_offset,
                             src_tile_x, src_tile_y,
                             dst_tile_x, dst_tile_y,
                             chunk_w, chunk_h)) {
@@ -364,8 +367,10 @@ static bool crocus_emit_blt(struct crocus_batch *batch,
    }
 
    if (util_format_has_alpha1(src->base.b.format) &&
-       util_format_has_alpha(dst->base.b.format))
-      blt_set_alpha_to_one(batch, dst, 0, 0, src_width, src_height);
+       util_format_has_alpha(dst->base.b.format)) {
+      blt_set_alpha_to_one(batch, dst, dst_x, dst_y, src_width, src_height);
+      crocus_emit_mi_flush(batch);
+   }
    return true;
 }
 
@@ -397,13 +402,17 @@ static bool crocus_copy_region_blt(struct crocus_batch *batch,
 {
    if (dst->base.b.target == PIPE_BUFFER || src->base.b.target == PIPE_BUFFER)
       return false;
-   return crocus_emit_blt(batch,
-                          src,
-                          dst,
-                          dst_level,
-                          dstx, dsty, dstz,
-                          src_level,
-                          src_box);
+
+   /* All slices have the same layout, so either the first one fails or none. */
+   struct pipe_box box = *src_box;
+   box.depth = 1;
+   for (int slice = 0; slice < src_box->depth; slice++) {
+      box.z = src_box->z + slice;
+      if (!crocus_emit_blt(batch, src, dst, dst_level, dstx, dsty, dstz + slice,
+                           src_level, &box))
+         return false;
+   }
+   return true;
 }
 #endif
 

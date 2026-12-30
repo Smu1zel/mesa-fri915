@@ -143,7 +143,9 @@ else
   driver_tegra = declare_dependency()
 endif
 if with_gallium_crocus
-  subdir('winsys/crocus/drm')
+  if host_machine.system() != 'windows'
+    subdir('winsys/crocus/drm')
+  endif
   subdir('drivers/crocus')
 else
   driver_crocus = declare_dependency()

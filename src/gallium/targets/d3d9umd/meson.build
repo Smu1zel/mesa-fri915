@@ -18,7 +18,7 @@ umd_name = host_machine.cpu_family() == 'x86_64' ? 'igfxumd64' : 'igfxumd32'
 
 libigfxumd = shared_library(
   umd_name,
-  ['umd.c', 'runtime.c', 'video.c', 'overlay.c', i915wddm_affinity, umd_version],
+  ['umd.c', 'runtime.c', 'memory.c', 'video.c', 'overlay.c', i915wddm_affinity, umd_version],
   vs_module_defs : umd_name + '.def',
   include_directories : [
     inc_d3d9, inc_include, inc_src, inc_gallium, inc_gallium_aux,
@@ -33,7 +33,7 @@ libigfxumd = shared_library(
   ],
   link_with : [libnine_st, libi915wddm, libws_null, libgallium, libmesa],
   dependencies : [
-    idep_nir, idep_mesautil, driver_swrast, driver_i915, dep_thread,
+    idep_nir, idep_mesautil, driver_swrast, driver_i915, driver_crocus, dep_thread,
   ],
   name_prefix : '',
   install : true,

@@ -29,6 +29,9 @@
 #include <unistd.h>
 
 #include "util/libdrm.h"
+#ifdef _WIN32
+#include "drm-uapi/i915_drm.h"
+#endif
 
 #include "intel_device_info.h"
 #include "intel_hwconfig.h"
@@ -2077,6 +2080,14 @@ intel_get_device_info_from_fd(int fd, struct intel_device_info *devinfo, int min
 
       devinfo->is_virtio = true;
    } else {
+#ifdef _WIN32
+      /* The WDDM winsys knows the chip. Nothing needs the place on the bus. */
+      int pci_id;
+      if (!intel_gem_get_param(fd, I915_PARAM_CHIPSET_ID, &pci_id) ||
+          !intel_device_info_init_common(pci_id, false, devinfo))
+         return false;
+      devinfo->pci_device_id = pci_id;
+#else
       drmDevicePtr drmdev = NULL;
       if (drmGetDevice2(fd, DRM_DEVICE_GET_PCI_REVISION, &drmdev)) {
          mesa_loge("Failed to query drm device.");
@@ -2095,6 +2106,7 @@ intel_get_device_info_from_fd(int fd, struct intel_device_info *devinfo, int min
       devinfo->pci_device_id = drmdev->deviceinfo.pci->device_id;
       devinfo->pci_revision_id = drmdev->deviceinfo.pci->revision_id;
       drmFreeDevice(&drmdev);
+#endif
    }
 
    if ((min_ver > 0 && devinfo->ver < min_ver) || (max_ver > 0 && devinfo->ver > max_ver))

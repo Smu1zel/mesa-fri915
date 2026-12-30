@@ -202,9 +202,18 @@ uint32_t elk_swizzle_immediate(enum elk_reg_type type, uint32_t x, unsigned swz)
  * WM programs to implement shaders decomposed into "channel serial"
  * or "structure of array" form:
  */
-struct elk_reg {
+/* Bitfields of different types share no word in the layout of Windows. Without
+ * this "bits" would miss negate and abs, and x - y would equal x + y.
+ */
+#if defined(_WIN32) && defined(__GNUC__)
+#define ELK_REG_LAYOUT __attribute__((gcc_struct))
+#else
+#define ELK_REG_LAYOUT
+#endif
+
+struct ELK_REG_LAYOUT elk_reg {
    union {
-      struct {
+      struct ELK_REG_LAYOUT {
          enum elk_reg_type type:4;
          enum elk_reg_file file:3;      /* :2 hardware format */
          unsigned negate:1;             /* source only */
@@ -236,6 +245,8 @@ struct elk_reg {
       unsigned ud;
    };
 };
+
+static_assert(sizeof(struct elk_reg) == 16, "bits has to cover the bitfields");
 
 static inline unsigned
 phys_nr(const struct intel_device_info *devinfo, const struct elk_reg reg)

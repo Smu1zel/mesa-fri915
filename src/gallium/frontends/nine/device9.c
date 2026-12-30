@@ -238,7 +238,8 @@ NineDevice9_ctor( struct NineDevice9 *This,
 
     This->pure = !!(This->params.BehaviorFlags & D3DCREATE_PUREDEVICE);
 
-    This->context.pipe = This->screen->context_create(This->screen, NULL, PIPE_CONTEXT_PREFER_THREADED);
+    /* Not threaded: that needs constants in buffers, and Nine passes its own memory. */
+    This->context.pipe = This->screen->context_create(This->screen, NULL, 0);
     This->pipe_secondary = This->screen->context_create(This->screen, NULL, 0);
     if (!This->context.pipe || !This->pipe_secondary) { return E_OUTOFMEMORY; } /* guess */
     This->pipe_sw = This->screen_sw->context_create(This->screen_sw, NULL, PIPE_CONTEXT_PREFER_THREADED);

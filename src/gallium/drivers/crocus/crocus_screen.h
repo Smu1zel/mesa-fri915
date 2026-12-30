@@ -192,6 +192,9 @@ struct crocus_screen {
 
    /** Precompile shaders at link time?  (Can be disabled for debugging.) */
    bool precompile;
+#ifdef _WIN32
+   bool cpu_tiles; /* The processor can read and write them */
+#endif
 
    /** driconf options and application workarounds */
    struct {

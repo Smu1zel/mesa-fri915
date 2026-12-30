@@ -295,6 +295,20 @@ crocus_init_program_cache(struct crocus_context *ice)
                     MAP_READ | MAP_WRITE | MAP_ASYNC | MAP_PERSISTENT);
 }
 
+#ifdef _WIN32
+/* After a reset of the GPU. The old mapping still has all programs. */
+void
+crocus_move_program_cache(struct crocus_context *ice)
+{
+   void *map = crocus_bo_map(NULL, ice->shaders.cache_bo,
+                             MAP_READ | MAP_WRITE | MAP_ASYNC | MAP_PERSISTENT);
+   if (map && map != ice->shaders.cache_bo_map) {
+      memcpy(map, ice->shaders.cache_bo_map, ice->shaders.cache_next_offset);
+      ice->shaders.cache_bo_map = map;
+   }
+}
+#endif
+
 void
 crocus_destroy_program_cache(struct crocus_context *ice)
 {

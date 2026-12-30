@@ -17,6 +17,10 @@
 C_ASSERT(sizeof(struct i915_reloc) == sizeof(IGFX_EXEC_RELOC));
 C_ASSERT(I915_MAX_WORDS == IGFX_EXEC_MAX_WORDS && I915_MAX_RELOCS == IGFX_EXEC_MAX_RELOCS &&
          I915_MAX_BUFFERS == IGFX_EXEC_MAX_BUFFERS);
+C_ASSERT(I915_MAX_STATE_WORDS == IGFX_EXEC_STATE_MAX_WORDS && I915_BUFFER_STATE == IGFX_EXEC_STATE &&
+         I915_MAX_STATE_PART == IGFX_EXEC_STATE_MAX_PART &&
+         I915_MAX_STATE_RELOCS == IGFX_EXEC_STATE_MAX_RELOCS &&
+         I915_MAX_STATE_BUFFERS == IGFX_EXEC_STATE_MAX_BUFFERS);
 
 #define STATUS_MISSING 0xc000000eu // No such display
 #define STATUS_REFUSED 0xc000000du // The kernel did not accept the stream
@@ -49,6 +53,7 @@ struct device {
    SRWLOCK gate; // Exclusive while the device is replaced
    volatile unsigned generation;
    DWORD renewed;
+   D3DKMT_HANDLE old[4]; // Lost to resets, but with memory that somebody may still write to
    int guilty; // The last reset was because of this device.
    struct buffer buffers; // Head of the list. Protected by guard.
    volatile D3DDDI_VIDEO_PRESENT_SOURCE_ID source; // Belongs to the monitor. Only for waiting.
@@ -97,9 +102,26 @@ static void forget(struct device *d, struct buffer *b)
    free(b);
 }
 
+// Without this Windows may not get to the end of the program: the memory is locked, and the GPU
+// was reset while it had work for it.
+static void settle(void *ptr)
+{
+   struct device *d = ptr;
+   AcquireSRWLockExclusive(&d->gate);
+   for (unsigned i = 0; i < ARRAYSIZE(d->old); i++) {
+      if (!d->old[i]) continue;
+      D3DKMT_DESTROYDEVICE dev = {d->old[i]};
+      D3DKMTDestroyDevice(&dev);
+      d->old[i] = 0;
+   }
+   for (struct buffer *b = d->buffers.next; b; b = b->next) b->stale = 0;
+   ReleaseSRWLockExclusive(&d->gate);
+}
+
 static void close_device(void *ptr)
 {
    struct device *d = ptr;
+   settle(d);
    for (unsigned i = 0; i < MARKS; i++) {
       if (d->marks[i].object) {
          D3DKMT_DESTROYSYNCHRONIZATIONOBJECT o = {d->marks[i].object};
@@ -189,8 +211,11 @@ static int renew(struct device *d, NTSTATUS status, unsigned generation)
             d->marks[i].object = 0; // Went with the old device
             if (d->marks[i].event) SetEvent(d->marks[i].event);
          }
-         // Somebody may still write to a locked buffer. Its memory stays until the program ends.
+         // Somebody may still write to a locked buffer. Its memory stays until settle.
+         unsigned keep = 0;
+         while (locked && keep < ARRAYSIZE(d->old) && d->old[keep]) keep++;
          if (!locked) D3DKMTDestroyDevice(&old);
+         else if (keep < ARRAYSIZE(d->old)) d->old[keep] = old.hDevice;
          d->generation++;
          again = 1;
       } else {
@@ -260,6 +285,7 @@ static void *lock(void *ptr, i915_handle h, int mode)
    const int64_t begin = stats.active ? fri915_now() : 0;
    l.Flags.LockEntire = 1;
    l.Flags.ReadOnly = mode == I915_LOCK_READ;
+   l.Flags.IgnoreSync = mode == I915_LOCK_KEEP;
    do {
       AcquireSRWLockShared(&d->gate);
       generation = d->generation;
@@ -325,20 +351,24 @@ static i915_handle alloc(void *ptr, unsigned bytes, unsigned stride)
    return (i915_handle)b;
 }
 
-static int render(struct device *d, const uint32_t *words, unsigned count,
+// Zero tables is a stream of commands only.
+static int render(struct device *d, const uint32_t *words, unsigned commands, unsigned tables,
                   const struct i915_reloc *relocs, unsigned nr_relocs,
                   const i915_handle *handles, const uint8_t *written, unsigned nr_handles,
                   const uint64_t *token)
 {
+   const unsigned count = commands + tables;
+   const IGFX_EXEC_TABLES tail = {commands};
    D3DKMT_CREATECONTEXT *ctx = &d->ctx;
-   IGFX_EXEC_COMMAND head = {IGFX_RENDER_MAGIC, IGFX_EXEC_VERSION};
+   IGFX_EXEC_COMMAND head = {IGFX_RENDER_MAGIC, tables ? IGFX_EXEC_STATE_VERSION : IGFX_EXEC_VERSION};
    D3DKMT_RENDER r = {0};
    NTSTATUS status = (NTSTATUS)STATUS_REFUSED;
    const int64_t begin = stats.active ? fri915_now() : 0;
    unsigned i, generation;
    head.WordCount = count;
    head.RelocCount = nr_relocs;
-   r.CommandLength = sizeof(head) + count * sizeof(*words) + nr_relocs * sizeof(*relocs);
+   r.CommandLength = sizeof(head) + count * sizeof(*words) + nr_relocs * sizeof(*relocs) +
+                     (tables ? sizeof(tail) : 0);
    // The kernel wants at least one entry, even for a stream without buffers.
    r.AllocationCount = nr_handles ? nr_handles : 1;
    if (token) {
@@ -350,7 +380,8 @@ again:
    generation = d->generation;
    EnterCriticalSection(&d->guard);
    if (!ctx->hContext) status = (NTSTATUS)STATUS_REMOVED;
-   else if (count && count <= I915_MAX_WORDS && nr_relocs <= I915_MAX_RELOCS &&
+   else if (count && count <= (unsigned)(tables ? I915_MAX_STATE_WORDS : I915_MAX_WORDS) &&
+       nr_relocs <= (unsigned)(tables ? I915_MAX_STATE_RELOCS : I915_MAX_RELOCS) &&
        r.CommandLength <= ctx->CommandBufferSize && r.AllocationCount <= ctx->AllocationListSize) {
       BYTE *out = ctx->pCommandBuffer;
       memcpy(out, &head, sizeof(head));
@@ -358,6 +389,7 @@ again:
       memcpy(out, words, count * sizeof(*words));
       out += count * sizeof(*words);
       memcpy(out, relocs, nr_relocs * sizeof(*relocs));
+      if (tables) memcpy(out + nr_relocs * sizeof(*relocs), &tail, sizeof(tail));
       memset(ctx->pAllocationList, 0, r.AllocationCount * sizeof(*ctx->pAllocationList));
       for (i = 0; i < nr_handles; ++i) {
          ctx->pAllocationList[i].hAllocation = from(handles[i])->handle;
@@ -376,6 +408,9 @@ again:
    ReleaseSRWLockShared(&d->gate);
    if (renew(d, status, generation)) {
       if (d->guilty) return 0; // This may be more of the same work.
+      // The programs for the GPU are in one of the empty buffers. It would hang again at once, and
+      // that is when Windows stops the PC.
+      if (tables) return 0;
       // A shared surface is gone for good, and so is the token of its compositor.
       for (i = 0; i < nr_handles; ++i)
          if (!from(handles[i])->handle) return 0;
@@ -392,7 +427,14 @@ static int submit(void *ptr, const uint32_t *words, unsigned count,
                   const struct i915_reloc *relocs, unsigned nr_relocs,
                   const i915_handle *handles, const uint8_t *written, unsigned nr_handles)
 {
-   return render(ptr, words, count, relocs, nr_relocs, handles, written, nr_handles, NULL);
+   return render(ptr, words, count, 0, relocs, nr_relocs, handles, written, nr_handles, NULL);
+}
+
+static int submit_state(void *ptr, const uint32_t *words, unsigned commands, unsigned state_words,
+                        const struct i915_reloc *relocs, unsigned nr_relocs,
+                        const i915_handle *handles, const uint8_t *written, unsigned nr_handles)
+{
+   return render(ptr, words, commands, state_words, relocs, nr_relocs, handles, written, nr_handles, NULL);
 }
 
 static void close_shared(void *ptr, const struct i915_shared *s)
@@ -492,9 +534,9 @@ static int compose(void *ptr, const struct i915_frame *f, const struct i915_shar
          0x54f00006, 0x03cc0000 | s->pitch, (uint32_t)f->y << 16 | f->x,
          (uint32_t)bottom << 16 | right, 0, 0, f->pitch, 0,
       };
-      if (render(d, copy, 8, relocs, 2, handles, written, 2, &f->token)) return 1;
+      if (render(d, copy, 8, 0, relocs, 2, handles, written, 2, &f->token)) return 1;
    }
-   render(d, nothing, 2, NULL, 0, NULL, NULL, 0, &f->token);
+   render(d, nothing, 2, 0, NULL, 0, NULL, NULL, 0, &f->token);
    return 0;
 }
 
@@ -675,22 +717,28 @@ __declspec(dllexport) int __cdecl fri915_open(struct i915_transport *io)
    q.pPrivateDriverData = &info;
    q.PrivateDriverDataSize = sizeof(info);
    if (!check(d, "QueryAdapterInfo", D3DKMTQueryAdapterInfo(&q)) ||
-       info.VendorId != 0x8086 || info.Generation != 3) goto fail;
+       info.VendorId != 0x8086 ||
+       !(info.Generation == 3 || (info.Generation == 4 && info.Features & IGFX_FEATURE_STATE))) goto fail;
    if (!new_device(d)) goto fail;
    io->device = d;
    io->pci_id = info.DeviceId;
    io->aperture_mb = info.ApertureSize >> 20;
    io->tiles = (info.Features & IGFX_FEATURE_TILES) != 0;
+   io->generation = info.Generation;
+   io->swizzle[0] = info.Features >> IGFX_FEATURE_SWIZZLE_SHIFT & 15;
+   io->swizzle[1] = info.Features >> (IGFX_FEATURE_SWIZZLE_SHIFT + 4) & 15;
    io->alloc = alloc;
    io->release = release;
    io->lock = lock;
    io->unlock = unlock;
    io->idle = idle;
    io->submit = submit;
+   io->submit_state = submit_state;
    io->wait = wait;
    io->mark = mark;
    io->reached = reached;
    io->resets = &d->generation;
+   io->settle = settle;
    io->present = present;
    io->open_shared = open_shared;
    io->close_shared = close_shared;

@@ -31,6 +31,9 @@
 enum intel_kmd_type
 intel_get_kmd_type(int fd)
 {
+#ifdef _WIN32
+   return INTEL_KMD_TYPE_I915; /* That is what the WDDM winsys acts as */
+#endif
    enum intel_kmd_type type = INTEL_KMD_TYPE_INVALID;
    drmVersionPtr version = drmGetVersion(fd);
 

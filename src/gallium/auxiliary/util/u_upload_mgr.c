@@ -182,6 +182,13 @@ u_upload_release_buffer(struct u_upload_mgr *upload)
 
 
 void
+u_upload_forget(struct u_upload_mgr *upload)
+{
+   u_upload_release_buffer(upload);
+}
+
+
+void
 u_upload_destroy(struct u_upload_mgr *upload)
 {
    u_upload_release_buffer(upload);

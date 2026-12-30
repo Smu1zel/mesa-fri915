@@ -1298,10 +1298,17 @@ crocus_update_compiled_vs(struct crocus_context *ice)
    if (!shader)
       shader = crocus_compile_vs(ice, ish, &key);
 
+   if (ice->state.vs_vertex_elements != ish->vertex_elements) {
+      ice->state.vs_vertex_elements = ish->vertex_elements;
+      ice->state.dirty |= CROCUS_DIRTY_VERTEX_ELEMENTS;
+   }
+
    if (old != shader) {
       ice->shaders.prog[CROCUS_CACHE_VS] = shader;
       if (devinfo->ver == 8)
          ice->state.dirty |= CROCUS_DIRTY_GEN8_VF_SGVS;
+      if (devinfo->ver < 6)
+         ice->state.dirty |= CROCUS_DIRTY_CLIP; /* Cull distances */
       ice->state.stage_dirty |= CROCUS_STAGE_DIRTY_VS |
                                 CROCUS_STAGE_DIRTY_BINDINGS_VS |
                                 CROCUS_STAGE_DIRTY_CONSTANTS_VS;
@@ -2662,6 +2669,27 @@ crocus_get_scratch_space(struct crocus_context *ice,
  *
  * Actual shader compilation to assembly happens later, at first use.
  */
+/**
+ * There is one vertex element for each driver_location, but the compiler
+ * numbers the inputs that are left without gaps.  Returns the elements that
+ * belong to them, or zero if that is not known.
+ */
+static uint32_t
+used_vertex_elements(const nir_shader *nir, const uint8_t *element_of)
+{
+   uint32_t used = 0;
+   int last = -1;
+
+   u_foreach_bit64(location, nir->info.inputs_read) {
+      const int element = element_of[location];
+      if (element >= 32 || element <= last)
+         return 0;
+      used |= BITFIELD_BIT(element);
+      last = element;
+   }
+   return used;
+}
+
 static void *
 crocus_create_uncompiled_shader(struct pipe_context *ctx,
                                 nir_shader *nir,
@@ -2679,8 +2707,21 @@ crocus_create_uncompiled_shader(struct pipe_context *ctx,
    else
      ish->needs_edge_flag = false;
 
+   uint8_t element_of[64];
+   memset(element_of, 0xff, sizeof(element_of));
+   if (nir->info.stage == MESA_SHADER_VERTEX && devinfo->ver < 8 && !ish->needs_edge_flag) {
+      nir_foreach_shader_in_variable(var, nir) {
+         const unsigned slots = glsl_count_vec4_slots(var->type, true, true);
+         for (unsigned i = 0; i < slots && var->data.location + i < 64; i++)
+            element_of[var->data.location + i] = MIN2(var->data.driver_location + i, 0xff);
+      }
+   }
+
    struct elk_nir_compiler_opts opts = {};
    elk_preprocess_nir(screen->compiler, nir, &opts);
+
+   if (nir->info.stage == MESA_SHADER_VERTEX)
+      ish->vertex_elements = used_vertex_elements(nir, element_of);
 
    NIR_PASS(_, nir, elk_nir_lower_storage_image,
               &(struct elk_nir_lower_storage_image_opts) {

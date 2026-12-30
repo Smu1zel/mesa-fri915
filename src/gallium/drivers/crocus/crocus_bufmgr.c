@@ -398,7 +398,7 @@ bo_alloc_internal(struct crocus_bufmgr *bufmgr,
                   uint32_t stride)
 {
    struct crocus_bo *bo;
-   unsigned int page_size = getpagesize();
+   const unsigned int page_size = PAGE_SIZE;
    struct bo_cache_bucket *bucket = bucket_for_size(bufmgr, size);
 
    /* Round the size up to the bucket size, or if we don't have caching
@@ -656,7 +656,14 @@ bo_free(struct crocus_bo *bo)
       munmap(bo->map_gtt, bo->size);
    }
 
+#ifdef _WIN32
+   /* Windows waits for the GPU itself, and gives the number of a surface
+    * that its owner destroyed to a new one.
+    */
+   if (bo->idle || bo->external) {
+#else
    if (bo->idle) {
+#endif
       bo_close(bo);
    } else {
       /* Defer closing the GEM BO and returning the VMA for reuse until the
@@ -928,6 +935,15 @@ crocus_bo_map_wc(struct util_debug_callback *dbg,
          munmap(map, bo->size);
       }
    }
+#ifdef _WIN32
+   else {
+      /* Another place since a reset of the GPU */
+      void *map = crocus_bo_gem_mmap(dbg, bo, true);
+      if (!map)
+         return NULL;
+      bo->map_wc = map;
+   }
+#endif
    assert(bo->map_wc);
 
    DBG("crocus_bo_map_wc: %d (%s) -> %p\n", bo->gem_handle, bo->name, bo->map_wc);
@@ -1023,6 +1039,10 @@ crocus_bo_map_gtt(struct util_debug_callback *dbg,
 static bool
 can_map_cpu(struct crocus_bo *bo, unsigned flags)
 {
+#ifdef _WIN32
+   return false; /* There is only one mapping of a buffer, and it is this kind. */
+#endif
+
    if (bo->scanout)
       return false;
 
@@ -1177,7 +1197,9 @@ crocus_bufmgr_destroy(struct crocus_bufmgr *bufmgr)
 
    intel_virtio_unref_fd(bufmgr->fd);
 
+#ifndef _WIN32
    close(bufmgr->fd);
+#endif
 
    free(bufmgr);
 }
@@ -1398,6 +1420,9 @@ crocus_bo_export_dmabuf(struct crocus_bo *bo, int *prime_fd)
 
    crocus_bo_make_external(bo);
 
+#ifdef _WIN32
+   return -ENODEV;
+#else
    struct drm_prime_handle prime_arg = {
       .handle = bo->gem_handle,
       .flags = DRM_CLOEXEC | DRM_RDWR,
@@ -1409,6 +1434,7 @@ crocus_bo_export_dmabuf(struct crocus_bo *bo, int *prime_fd)
    *prime_fd = prime_arg.fd;
 
    return 0;
+#endif
 }
 
 uint32_t
@@ -1646,7 +1672,11 @@ crocus_bufmgr_create(struct intel_device_info *devinfo, int fd, bool bo_reuse)
     * Don't do this! Ensure that each library/bufmgr has its own device
     * fd so that its namespace does not clash with another.
     */
+#ifdef _WIN32
+   bufmgr->fd = fd; /* The screen closes it later. */
+#else
    bufmgr->fd = os_dupfd_cloexec(fd);
+#endif
 
    intel_virtio_ref_fd(bufmgr->fd);
 
@@ -1698,12 +1728,15 @@ crocus_bufmgr_unref(struct crocus_bufmgr *bufmgr)
 struct crocus_bufmgr *
 crocus_bufmgr_get_for_fd(struct intel_device_info *devinfo, int fd, bool bo_reuse)
 {
+   struct crocus_bufmgr *bufmgr = NULL;
+
+#ifdef _WIN32
+   simple_mtx_lock(&global_bufmgr_list_mutex);
+#else
    struct stat st;
 
    if (fstat(fd, &st))
       return NULL;
-
-   struct crocus_bufmgr *bufmgr = NULL;
 
    simple_mtx_lock(&global_bufmgr_list_mutex);
    list_for_each_entry(struct crocus_bufmgr, iter_bufmgr, &global_bufmgr_list, link) {
@@ -1717,12 +1750,15 @@ crocus_bufmgr_get_for_fd(struct intel_device_info *devinfo, int fd, bool bo_reus
          goto unlock;
       }
    }
+#endif
 
    bufmgr = crocus_bufmgr_create(devinfo, fd, bo_reuse);
    if (bufmgr)
       list_addtail(&bufmgr->link, &global_bufmgr_list);
 
+#ifndef _WIN32
  unlock:
+#endif
    simple_mtx_unlock(&global_bufmgr_list_mutex);
 
    return bufmgr;

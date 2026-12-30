@@ -60,6 +60,20 @@
 #include "intel/common/intel_uuid.h"
 #include "crocus_monitor.h"
 
+#ifdef _WIN32
+/* Only these are built there. */
+#define genX_call(devinfo, func, ...)                   \
+   switch ((devinfo)->verx10) {                         \
+   case 45:                                             \
+      gfx45_##func(__VA_ARGS__);                        \
+      break;                                            \
+   case 40:                                             \
+      gfx4_##func(__VA_ARGS__);                         \
+      break;                                            \
+   default:                                             \
+      UNREACHABLE("Unknown hardware generation");       \
+   }
+#else
 #define genX_call(devinfo, func, ...)                   \
    switch ((devinfo)->verx10) {                         \
    case 80:                                             \
@@ -86,6 +100,7 @@
    default:                                             \
       UNREACHABLE("Unknown hardware generation");       \
    }
+#endif
 
 static const char *
 crocus_get_vendor(struct pipe_screen *pscreen)
@@ -265,6 +280,10 @@ crocus_init_screen_caps(struct crocus_screen *screen)
    caps->vs_layer_viewport = true;
    caps->tes_layer_viewport = true;
    caps->uma = true;
+#ifdef _WIN32
+   /* A reset of the GPU gives every buffer other memory, and nobody would tell who has it mapped. */
+   caps->buffer_map_persistent_coherent = false;
+#endif
    caps->clip_halfz = true;
    caps->tgsi_texcoord = true;
    caps->device_reset_status_query = true;
@@ -275,7 +294,7 @@ crocus_init_screen_caps(struct crocus_screen *screen)
    caps->polygon_offset_clamp = true;
    caps->multisample_z_resolve = true;
    caps->shader_group_vote = true;
-   caps->vs_window_space_position = true;
+   caps->vs_window_space_position = devinfo->ver >= 6; /* SF.ViewportTransformEnable */
    caps->texture_gather_sm5 = true;
    caps->shader_array_components = true;
    caps->glsl_tess_levels_as_inputs = true;
@@ -470,7 +489,11 @@ crocus_screen_destroy(struct crocus_screen *screen)
    crocus_bufmgr_unref(screen->bufmgr);
    disk_cache_destroy(screen->disk_cache);
    intel_virtio_unref_fd(screen->winsys_fd);
+#ifdef _WIN32
+   i915_wddm_close(screen->winsys_fd);
+#else
    close(screen->winsys_fd);
+#endif
    ralloc_free(screen);
 }
 
@@ -557,7 +580,12 @@ crocus_screen_create(int fd, const struct pipe_screen_config *config)
    if (intel_virtio_init_fd(fd) < 0)
       return NULL;
 
-   if (!intel_get_device_info_from_fd(fd, &screen->devinfo, 4, 8))
+#ifdef _WIN32
+   const int max_ver = 4;
+#else
+   const int max_ver = 8;
+#endif
+   if (!intel_get_device_info_from_fd(fd, &screen->devinfo, 4, max_ver))
       return NULL;
    screen->pci_id = screen->devinfo.pci_device_id;
 
@@ -615,6 +643,11 @@ crocus_screen_create(int fd, const struct pipe_screen_config *config)
 
    screen->precompile = debug_get_bool_option("shader_precompile", true);
 
+#ifdef _WIN32
+   const int swizzle = i915_wddm_swizzle(fd);
+   screen->devinfo.has_bit6_swizzle = swizzle == 1;
+   screen->cpu_tiles = swizzle >= 0;
+#endif
    isl_device_init(&screen->isl_dev, &screen->devinfo);
 
    screen->compiler = elk_compiler_create(screen, &screen->devinfo);

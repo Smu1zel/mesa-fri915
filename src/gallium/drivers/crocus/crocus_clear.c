@@ -759,7 +759,10 @@ crocus_clear_render_target(struct pipe_context *ctx,
                            bool render_condition_enabled)
 {
    struct crocus_context *ice = (void *) ctx;
-   struct crocus_surface *isurf = (void *) psurf;
+   struct crocus_screen *screen = (void *) ctx->screen;
+   /* The caller's surface is a plain one, without a view. */
+   const enum isl_format format =
+      crocus_format_for_usage(&screen->devinfo, psurf->format, ISL_SURF_USAGE_RENDER_TARGET_BIT).fmt;
    struct pipe_box box = {
       .x = dst_x,
       .y = dst_y,
@@ -773,8 +776,7 @@ crocus_clear_render_target(struct pipe_context *ctx,
    union isl_color_value *color = (void *) p_color;
 
    clear_color(ice, psurf->texture, psurf->level, &box,
-               render_condition_enabled,
-               isurf->view.format, isurf->view.swizzle, *color);
+               render_condition_enabled, format, ISL_SWIZZLE_IDENTITY, *color);
 }
 
 /**
@@ -792,9 +794,19 @@ crocus_clear_depth_stencil(struct pipe_context *ctx,
                            unsigned width, unsigned height,
                            bool render_condition_enabled)
 {
-   return;
-#if 0
    struct crocus_context *ice = (void *) ctx;
+   struct crocus_screen *screen = (void *) ctx->screen;
+
+   assert(util_format_is_depth_or_stencil(psurf->texture->format));
+
+   if (screen->devinfo.ver < 6) {
+      crocus_blitter_begin(ice, CROCUS_SAVE_FRAMEBUFFER | CROCUS_SAVE_FRAGMENT_STATE,
+                           render_condition_enabled);
+      util_blitter_clear_depth_stencil(ice->blitter, psurf, flags, depth, stencil,
+                                       dst_x, dst_y, width, height);
+      return;
+   }
+
    struct pipe_box box = {
       .x = dst_x,
       .y = dst_y,
@@ -803,20 +815,10 @@ crocus_clear_depth_stencil(struct pipe_context *ctx,
       .height = height,
       .depth = psurf->last_layer - psurf->first_layer + 1
    };
-   uint32_t blit_flags = 0;
-
-   assert(util_format_is_depth_or_stencil(psurf->texture->format));
-
-   crocus_blitter_begin(ice, CROCUS_SAVE_FRAGMENT_STATE);
-   util_blitter_clear(ice->blitter, width, height,
-                      1, flags, NULL, depth, stencil, render_condition_enabled);
-#if 0
    clear_depth_stencil(ice, psurf->texture, psurf->level, &box,
                        render_condition_enabled,
                        flags & PIPE_CLEAR_DEPTH, flags & PIPE_CLEAR_STENCIL,
                        depth, stencil);
-#endif
-#endif
 }
 
 void

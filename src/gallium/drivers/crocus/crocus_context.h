@@ -321,6 +321,9 @@ struct crocus_uncompiled_shader {
 
    bool needs_edge_flag;
 
+   /** The vertex elements that a vertex shader reads, or zero for all of them */
+   uint32_t vertex_elements;
+
    /** Constant data scraped from the shader by nir_opt_large_constants */
    struct pipe_resource *const_data;
 
@@ -641,6 +644,9 @@ struct crocus_context {
       /** Do vertex shader uses edge flag ? */
       bool vs_needs_edge_flag;
 
+      /** crocus_uncompiled_shader::vertex_elements of the current one */
+      uint32_t vs_vertex_elements;
+
       struct pipe_stream_output_target *so_target[PIPE_MAX_SO_BUFFERS];
       bool streamout_active;
       int so_targets;
@@ -907,6 +913,7 @@ crocus_disk_cache_retrieve(struct crocus_context *ice,
 
 void crocus_init_program_cache(struct crocus_context *ice);
 void crocus_destroy_program_cache(struct crocus_context *ice);
+void crocus_move_program_cache(struct crocus_context *ice); /* Windows only */
 void crocus_print_program_cache(struct crocus_context *ice);
 struct crocus_compiled_shader *crocus_find_cached_shader(struct crocus_context *ice,
                                                          enum crocus_program_cache_id,

@@ -18,6 +18,7 @@
 #include <d3d9caps.h>
 #include <initguid.h>
 #include "ddi.h"
+#include "memory.h"
 #include "video.h"
 
 #include "pipe/p_context.h"
@@ -28,7 +29,7 @@
 #include "util/u_math.h"
 #include "util/u_sampler.h"
 #include "util/u_simple_shaders.h"
-#include "frontend/winsys_handle.h"
+#include "util/u_upload_mgr.h"
 
 #include "i915/i915_resource.h"
 #include "i915/i915_screen.h"
@@ -76,8 +77,7 @@ static const struct format {
 struct umd_yuv {
    const struct format *f;
    struct pipe_screen *screen;
-   struct i915_winsys *ws;
-   struct i915_winsys_buffer *buffer;
+   struct umd_memory *memory;
    unsigned width, height, rows, pitch;
    struct pipe_resource *views[3][3]; /* By FRAME, TOP or BOTTOM. Made when needed. */
 };
@@ -118,24 +118,6 @@ static unsigned distance(const struct format *f, unsigned pitch, unsigned height
    return sum;
 }
 
-/* The display reads it by itself, so the kernel driver has to know it as a surface. */
-static struct i915_winsys_buffer *overlay_buffer(struct umd_runtime *rt, const struct umd_yuv *s, unsigned bytes)
-{
-   const struct umd_surface desc = {
-      .width = s->width, .height = s->height, .pitch = s->pitch, .bpp = s->f->bytes * 8, .format = s->f->format,
-      .bytes = bytes, .overlay = true,
-   };
-   struct winsys_handle h = {.type = WINSYS_HANDLE_TYPE_SHARED, .stride = s->pitch};
-   enum i915_winsys_buffer_tile tile;
-   unsigned stride;
-   const D3DKMT_HANDLE handle = umd_runtime_create(rt, &desc);
-   if (!handle) return NULL;
-   h.handle = (HANDLE)(uintptr_t)handle;
-   struct i915_winsys_buffer *b = s->ws->buffer_from_handle(s->ws, &h, DIV_ROUND_UP(bytes, s->pitch), &tile, &stride);
-   if (!b) umd_runtime_release(rt, handle);
-   return b;
-}
-
 struct umd_yuv *umd_yuv_create(struct umd_runtime *rt, struct pipe_screen *screen, D3DDDIFORMAT format, unsigned width,
                                unsigned height, bool overlay)
 {
@@ -145,7 +127,6 @@ struct umd_yuv *umd_yuv_create(struct umd_runtime *rt, struct pipe_screen *scree
    if (!s) return NULL;
    s->f = f;
    s->screen = screen;
-   s->ws = i915_screen(screen)->iws;
    s->width = width;
    s->height = height;
    /* Whole macroblocks, and an even number of rows of them for pictures of two fields */
@@ -161,13 +142,18 @@ struct umd_yuv *umd_yuv_create(struct umd_runtime *rt, struct pipe_screen *scree
       const struct plane p = plane_at(f, i, s->pitch, s->height);
       bytes = MAX2(bytes, p.offset + p.pitch * (i ? s->rows / 2 : s->rows));
    }
-   s->buffer = overlay ? overlay_buffer(rt, s, bytes) : s->ws->buffer_create(s->ws, bytes, I915_NEW_TEXTURE);
-   if (s->buffer) return s;
+   /* The display reads an overlay by itself, so the kernel driver has to know it as a surface. */
+   const struct umd_surface desc = {
+      .width = width, .height = height, .pitch = s->pitch, .bpp = f->bytes * 8, .format = format,
+      .bytes = bytes, .overlay = true,
+   };
+   s->memory = umd_memory_create(screen, bytes, s->pitch, rt, overlay ? &desc : NULL);
+   if (s->memory) return s;
    free(s);
    return NULL;
 }
 
-struct i915_winsys_buffer *umd_yuv_buffer(const struct umd_yuv *s) { return s->buffer; }
+struct umd_memory *umd_yuv_memory(const struct umd_yuv *s) { return s->memory; }
 
 void umd_yuv_describe(const struct umd_yuv *s, IGFX_OVERLAY *o)
 {
@@ -186,18 +172,18 @@ void umd_yuv_destroy(struct umd_yuv *s)
 {
    if (!s) return;
    for (unsigned i = 0; i < 9; i++) pipe_resource_reference(&s->views[i / 3][i % 3], NULL);
-   s->ws->buffer_destroy(s->ws, s->buffer);
+   umd_memory_destroy(s->memory);
    free(s);
 }
 
 uint8_t *umd_yuv_map(struct umd_yuv *s, bool write, unsigned *pitch)
 {
    *pitch = s->pitch;
-   return s->ws->buffer_map(s->ws, s->buffer, write);
+   return umd_memory_map(s->memory, write);
 }
 
-void umd_yuv_unmap(struct umd_yuv *s) { s->ws->buffer_unmap(s->ws, s->buffer); }
-bool umd_yuv_busy(struct umd_yuv *s) { return s->ws->buffer_is_busy(s->ws, s->buffer); }
+void umd_yuv_unmap(struct umd_yuv *s) { umd_memory_unmap(s->memory); }
+bool umd_yuv_busy(struct umd_yuv *s) { return umd_memory_busy(s->memory); }
 
 static struct pipe_resource *view_of(struct umd_yuv *s, unsigned part, unsigned i)
 {
@@ -212,8 +198,8 @@ static struct pipe_resource *view_of(struct umd_yuv *s, unsigned part, unsigned 
       .depth0 = 1, .array_size = 1, .usage = PIPE_USAGE_DEFAULT, .bind = PIPE_BIND_SAMPLER_VIEW,
    };
    /* A field has every other row. */
-   *v = i915_texture_view(s->screen, &t, s->buffer, p.offset + (part == BOTTOM ? p.pitch : 0),
-                          part == FRAME ? p.pitch : 2 * p.pitch);
+   *v = umd_memory_texture(s->memory, &t, p.offset + (part == BOTTOM ? p.pitch : 0),
+                           part == FRAME ? p.pitch : 2 * p.pitch);
    return *v;
 }
 
@@ -362,7 +348,7 @@ static struct umd_yuv *reference(const struct umd_decoder *d, unsigned index)
 /* Windows wants every allocation only once. */
 static IGFX_EXEC_PLANES planes(struct umd_decoder *d, const struct umd_yuv *s)
 {
-   const D3DKMT_HANDLE handle = i915_wddm_handle(s->buffer);
+   const D3DKMT_HANDLE handle = umd_memory_handle(s->memory);
    unsigned slot = 0;
    while (slot < d->nr_handles && d->handles[slot] != handle) slot++;
    if (slot == d->nr_handles) d->handles[d->nr_handles++] = handle;
@@ -958,7 +944,12 @@ static void run(struct umd_blender *b, const struct job *j)
    pipe->bind_sampler_states(pipe, MESA_SHADER_FRAGMENT, 0, j->nr, samplers);
    pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT, 0, j->nr, 0, sv);
 
-   const struct pipe_vertex_buffer vb = {.is_user_buffer = true, .buffer.user = j->v};
+   struct pipe_vertex_buffer vb = {.is_user_buffer = true, .buffer.user = j->v};
+   struct pipe_resource *corners = NULL;
+   if (!pipe->screen->caps.user_vertex_buffers) {
+      vb.is_user_buffer = false;
+      u_upload_data(pipe->stream_uploader, 0, sizeof(j->v), 16, j->v, &vb.buffer_offset, &vb.buffer.resource, &corners);
+   }
    pipe->set_vertex_buffers(pipe, 1, &vb);
    const struct pipe_draw_info info = {
       .mode = MESA_PRIM_TRIANGLE_STRIP, .instance_count = 1, .index_bounds_valid = true, .max_index = 3,
@@ -967,6 +958,7 @@ static void run(struct umd_blender *b, const struct job *j)
    pipe->draw_vbo(pipe, &info, 0, NULL, &all, 1);
 
    pipe->set_vertex_buffers(pipe, 0, NULL);
+   pipe_resource_reference(&corners, NULL);
    pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT, 0, 0, j->nr, NULL);
    for (unsigned i = 0; i < j->nr; i++) pipe_sampler_view_reference(&sv[i], NULL);
 }

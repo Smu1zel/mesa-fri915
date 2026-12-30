@@ -313,10 +313,23 @@ stream_overflowed(struct crocus_query_so_overflow *so, int s)
           (so->stream[s].num_prims[1] - so->stream[s].num_prims[0]);
 }
 
+/* On Windows the buffer has another place since a reset of the GPU. */
+static void
+find_snapshots(struct crocus_query *q)
+{
+#ifdef _WIN32
+   uint8_t *now = crocus_bo_map(NULL, crocus_resource_bo(q->query_state_ref.res),
+                                MAP_READ | MAP_ASYNC | MAP_PERSISTENT);
+   if (now)
+      q->map = (struct crocus_query_snapshots *)(now + q->query_state_ref.offset);
+#endif
+}
+
 static void
 calculate_result_on_cpu(const struct intel_device_info *devinfo,
                         struct crocus_query *q)
 {
+   find_snapshots(q);
    switch (q->type) {
    case PIPE_QUERY_OCCLUSION_PREDICATE:
    case PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE:
@@ -642,7 +655,10 @@ crocus_check_query_no_flush(struct crocus_context *ice, struct crocus_query *q)
    struct crocus_screen *screen = (void *) ice->ctx.screen;
    const struct intel_device_info *devinfo = &screen->devinfo;
 
-   if (!q->ready && READ_ONCE(q->map->snapshots_landed)) {
+   if (q->ready)
+      return;
+   find_snapshots(q);
+   if (READ_ONCE(q->map->snapshots_landed)) {
       calculate_result_on_cpu(devinfo, q);
    }
 }

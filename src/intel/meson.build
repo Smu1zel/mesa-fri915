@@ -2,6 +2,10 @@
 # SPDX-License-Identifier: MIT
 
 inc_intel = include_directories('.')
+if host_machine.system() == 'windows'
+  # Stand-ins for the Linux headers. The WDDM winsys answers the calls.
+  inc_intel = include_directories('.', '../gallium/winsys/i915/wddm/linux')
+endif
 inc_intel_compiler = include_directories('compiler')
 
 with_intel_elk = get_option('intel-elk')

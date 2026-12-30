@@ -34,16 +34,19 @@
 #include "util/u_memory.h"
 #include "util/u_pack_color.h"
 #include "util/u_surface.h"
+#include "util/u_upload_mgr.h"
 
 #include "i915/i915_public.h"
 #include "i915/i915_resource.h"
 #include "i915/i915_screen.h"
 #include "i915/i915_winsys.h"
+#include "i915/wddm/driver.h"
 #include "null/null_sw_winsys.h"
 #include "softpipe/sp_public.h"
 
 #include "ddi.h"
 #include "runtime.h"
+#include "memory.h"
 #include "video.h"
 #include "overlay.h"
 
@@ -56,6 +59,9 @@ softpipe_user_buffer_create(struct pipe_screen *screen, void *ptr,
                             unsigned bytes, unsigned bind_flags);
 
 enum { STREAMS = 16, TEXTURES = 16, COPIES = 16 };
+
+/* Bytes of a buffer. Empty if the end is zero. */
+struct range { unsigned begin, end; };
 
 /* Also from d3dhal.h */
 #define D3DPMISCCAPS_FOGINFVF 0x2000
@@ -108,9 +114,11 @@ struct device {
    bool flips; /* Direct3D 8 and 9. DirectDraw may also draw into the visible surface. */
    unsigned back_buffers; /* In fullscreen. The front one comes from OpenResource. */
    /* Vertices and indices in the application's own memory */
-   struct { const void *data; unsigned stride; } um[STREAMS];
+   struct { const void *data, *owner; unsigned stride; } um[STREAMS];
    const void *um_index;
    unsigned um_index_size;
+   /* Gen 4: what Nine sees instead of that memory */
+   struct NineUnknown *um_buffer[STREAMS], *um_indices;
    struct umd_blender *blender; /* For video, made when needed */
    bool keys, keys_changed; /* Color keys of textures are on, their state is out of date */
    struct decoder *decoders;
@@ -144,6 +152,13 @@ struct resource {
    volatile LONG taken[COPIES];
    unsigned current;
    struct pipe_transfer *persistent;
+   /* The GPU of Gen 4 reads vertices by itself, and later. There the program only sees the copies,
+    * and what it wrote goes to a buffer of the GPU before the next draw. "locked" is what it may
+    * be writing right now. */
+   SRWLOCK gate; /* For all of this */
+   struct range written[COPIES], locked;
+   unsigned holds, shown_copy;
+   bool fresh; /* The GPU needs nothing of what it has */
    struct umd_yuv **yuv; /* One per subresource */
    D3DDDI_OVERLAYCOLORCONTROLS colors; /* As an overlay */
    struct lock {
@@ -185,6 +200,9 @@ static bool is_vista(void)
 }
 
 static void flush(struct device *d) { d->pipe->flush(d->pipe, NULL, 0); }
+
+/* Vertices have to be in memory of the GPU. */
+static bool gen4(const struct device *d) { return d->rt && d->adapter->info.Generation == 4; }
 
 /* ---- Parts of Nine that need a window system elsewhere ------------------ */
 
@@ -259,14 +277,18 @@ static struct { void **table; } d3d9_object = {d3d9_table};
 
 /* ---- Adapter ------------------------------------------------------------ */
 
-static i915_handle none_alloc(void *p, unsigned bytes, unsigned stride) { return 0; }
-static void none_release(void *p, i915_handle handle) {}
-static void *none_lock(void *p, i915_handle handle, int mode) { return NULL; }
+/* A screen that only answers questions still wants some memory. */
+static i915_handle none_alloc(void *p, unsigned bytes, unsigned stride) { return (i915_handle)calloc(1, bytes); }
+static void none_release(void *p, i915_handle handle) { free((void *)handle); }
+static void *none_lock(void *p, i915_handle handle, int mode) { return (void *)handle; }
 static int none_unlock(void *p, i915_handle handle) { return 1; }
 static int none_idle(void *p, i915_handle handle) { return 1; }
 static int none_submit(void *p, const uint32_t *words, unsigned count,
                        const struct i915_reloc *relocs, unsigned nr_relocs,
                        const i915_handle *handles, const uint8_t *written, unsigned nr) { return 0; }
+static int none_submit_state(void *p, const uint32_t *words, unsigned commands, unsigned state_words,
+                             const struct i915_reloc *relocs, unsigned nr_relocs,
+                             const i915_handle *handles, const uint8_t *written, unsigned nr) { return 0; }
 static int none_wait(void *p) { return 1; }
 static void none_close(void *p) {}
 
@@ -292,14 +314,8 @@ static struct pipe_screen *open_screen(const struct adapter *a, struct i915_tran
       }
       return s;
    }
-   struct i915_winsys *ws = i915_wddm_create(io);
-   if (!ws) {
-      io->close(io->device);
-      return NULL;
-   }
-   struct pipe_screen *screen = i915_screen_create(ws);
-   if (screen) i915_screen(screen)->exact_binds = true;
-   else ws->destroy(ws);
+   struct pipe_screen *screen = fri915_screen_create(io);
+   if (screen && io->generation != 4) i915_screen(screen)->exact_binds = true;
    return screen;
 }
 
@@ -365,7 +381,7 @@ static bool read_caps(struct adapter *a)
    c->VertexTextureFilterCaps = 0;
    /* Windows 7 is the first with overlays in Direct3D 9. */
    if ((a->info.Features & IGFX_FEATURE_OVERLAY) && !is_vista()) c->Caps |= D3DCAPS_OVERLAY;
-   if (!a->soft) {
+   if (!a->soft && a->info.Generation == 3) {
       const DWORD wide = D3DPTFILTERCAPS_MINFPYRAMIDALQUAD | D3DPTFILTERCAPS_MINFGAUSSIANQUAD |
                          D3DPTFILTERCAPS_MAGFPYRAMIDALQUAD | D3DPTFILTERCAPS_MAGFGAUSSIANQUAD;
       c->TextureFilterCaps |= wide;
@@ -697,8 +713,12 @@ static void free_resource(struct device *d, struct resource *r)
       free(r->locks);
    }
    if (r->persistent) d->pipe->buffer_unmap(d->pipe, r->persistent);
-   if (r->copies[0]) i915_buffer(NineResource9(r->nine[0])->resource)->data = r->copies[0];
+   if (gen4(d)) align_free(r->copies[0]);
+   else if (r->copies[0]) i915_buffer(NineResource9(r->nine[0])->resource)->data = r->copies[0];
    for (unsigned i = 1; i < COPIES; i++) align_free(r->copies[i]);
+   for (unsigned i = 0; i < STREAMS; i++)
+      if (r->kind == VERTICES && d->um[i].owner == r) d->um[i].data = d->um[i].owner = NULL;
+   if (r->kind == INDICES && d->um_index == r->data) d->um_index = NULL;
    for (unsigned i = 0; i < r->nr_nine; i++)
       if (r->nine[i]) NineUnknown_Release(r->nine[i]);
    if (r->shown) NineUnknown_Release(r->shown);
@@ -721,6 +741,72 @@ wrap_memory(struct device *d, const void *data, unsigned bytes, unsigned bind)
    return d->adapter->soft ?
       softpipe_user_buffer_create(d->screen, (void *)data, bytes, bind) :
       i915_user_buffer_create(d->screen, (void *)data, bytes, bind);
+}
+
+static void add_range(struct range *to, struct range r)
+{
+   if (!r.end) return;
+   *to = to->end ? (struct range){MIN2(to->begin, r.begin), MAX2(to->end, r.end)} : r;
+}
+
+static struct range locked_range(const struct resource *r, bool valid, D3DDDIRANGE range)
+{
+   const unsigned bytes = r->info[0].Width * MAX2(r->info[0].Height, 1);
+   if (!valid) return (struct range){0, bytes};
+   const unsigned begin = MIN2(range.Offset, bytes);
+   return range.Size ? (struct range){begin, begin + MIN2(range.Size, bytes - begin)} : (struct range){begin, bytes};
+}
+
+/* Gives a buffer of Gen 4 what the program has written since the last draw. The runtime also draws
+ * from buffers that it has still locked, then only the part that the draw uses is sure to be there. */
+static void show_buffer(struct device *d, struct NineBuffer9 *b, struct range used)
+{
+   struct resource *r = b ? b->managed.data : NULL; /* Nine does not use it for this pool. */
+   if (!r) return;
+   AcquireSRWLockExclusive(&r->gate);
+   struct range w = r->written[r->current];
+   const bool fresh = r->fresh;
+   if (r->holds && r->shown_copy == r->current) {
+      const struct range both = {MAX2(used.begin, r->locked.begin), MIN2(used.end, r->locked.end)};
+      if (both.begin < both.end) add_range(&w, both);
+   }
+   r->written[r->current] = (struct range){0, 0};
+   if (w.end) r->fresh = false;
+   ReleaseSRWLockExclusive(&r->gate);
+   if (!w.end) return;
+   struct pipe_transfer *t;
+   struct pipe_box box;
+   u_box_1d(w.begin, w.end - w.begin, &box);
+   const int64_t begin = umd_begin();
+   const bool all = fresh || (!w.begin && w.end == b->size);
+   void *to = d->pipe->buffer_map(d->pipe, b->base.resource, 0, PIPE_MAP_WRITE |
+                                  (all ? PIPE_MAP_DISCARD_WHOLE_RESOURCE : PIPE_MAP_DISCARD_RANGE), &box, &t);
+   if (to) {
+      memcpy(to, r->data + w.begin, w.end - w.begin);
+      d->pipe->buffer_unmap(d->pipe, t);
+   } else {
+      failed("Vertex upload", E_OUTOFMEMORY);
+   }
+   umd_end(UMD_UPLOAD, begin);
+}
+
+static struct range used_bytes(unsigned offset, int64_t first, unsigned count, unsigned stride)
+{
+   const int64_t begin = offset + first * stride, end = begin + (int64_t)count * stride;
+   if (!stride || begin < 0) return (struct range){0, ~0u};
+   return (struct range){MIN2(begin, UINT32_MAX), MIN2(end, UINT32_MAX)};
+}
+
+static void show_buffers(struct device *d, int64_t first, unsigned vertices, unsigned start, unsigned indices)
+{
+   if (!gen4(d)) return;
+   const struct nine_state *n = &d->nine->state;
+   for (unsigned i = 0; i < STREAMS; i++)
+      if (n->stream[i])
+         show_buffer(d, &n->stream[i]->base, n->stream_freq[i] & D3DSTREAMSOURCE_INSTANCEDATA ? (struct range){0, ~0u} :
+                                             used_bytes(n->vtxbuf[i].buffer_offset, first, vertices, n->vtxstride[i]));
+   if (indices && n->idxbuf)
+      show_buffer(d, &n->idxbuf->base, used_bytes(0, start, indices, n->idxbuf->index_size));
 }
 
 /* A Nine buffer, optionally in memory that belongs to somebody else. Drawing
@@ -763,11 +849,25 @@ static HRESULT create_buffer(struct device *d, struct resource *r)
    HRESULT hr;
    r->kind = r->flags.IndexBuffer ? INDICES : VERTICES;
    if (!bytes) return E_INVALIDARG;
+   InitializeSRWLock(&r->gate);
+   if (gen4(d) && s->pSysMem) { /* The program may write to it at any time, see set_stream. */
+      r->nr_nine = 0;
+      r->data = (uint8_t *)s->pSysMem;
+      return S_OK;
+   }
    r->nine[0] = new_buffer(d, r->flags.IndexBuffer, r->format == D3DFMT_INDEX32 ? 4 : 2,
                            bytes, s->pSysMem, &hr);
    if (!r->nine[0]) return hr;
    if (s->pSysMem) {
       r->data = (uint8_t *)s->pSysMem;
+      return S_OK;
+   }
+   if (gen4(d)) {
+      r->copies[0] = r->data = r->front = align_malloc(bytes, 64);
+      if (!r->data) return E_OUTOFMEMORY;
+      r->taken[0] = 1;
+      r->fresh = true;
+      ((struct NineBuffer9 *)r->nine[0])->managed.data = r;
       return S_OK;
    }
    struct pipe_box box;
@@ -793,10 +893,7 @@ import(struct device *d, const struct resource *r, D3DKMT_HANDLE handle,
       .depth0 = 1, .array_size = 1, .usage = PIPE_USAGE_DEFAULT,
       .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
    };
-   struct winsys_handle h = {
-      .type = WINSYS_HANDLE_TYPE_SHARED, .handle = (HANDLE)(uintptr_t)handle, .stride = pitch,
-   };
-   return d->screen->resource_from_handle(d->screen, &t, &h, 0);
+   return fri915_screen_import(d->screen, &t, handle, (uint64_t)pitch * height, 0, pitch);
 }
 
 static DWORD nine_usage(const struct resource *r)
@@ -819,9 +916,10 @@ static HRESULT wrap_texture(struct device *d, const struct resource *r, struct N
 }
 
 /* Windows and the CPU can't read the pixels of a tiled one */
-static bool unfenced(struct NineUnknown *n)
+static bool tiled(struct device *d, struct pipe_resource *res)
 {
-   return n && i915_texture(NineResource9(n)->resource)->unfenced;
+   struct fri915_surface s;
+   return !d->adapter->soft && (gen4(d) ? !fri915_screen_surface(d->screen, res, &s) || !s.linear : i915_texture(res)->unfenced);
 }
 
 /* Linear, and with an exact description, because Windows may present or share it */
@@ -1095,11 +1193,32 @@ static unsigned offset_of(enum pipe_format f, int x, int y, int z, unsigned pitc
 
 /* Slices of volumes are not adjacent in i915 memory. For compressed surfaces the runtime
  * works out the pitch itself and ignores ours, so their rows have to be packed. */
-static bool needs_copy(const struct resource *r, unsigned sub, struct pipe_resource *res)
+static bool needs_copy(struct device *d, const struct resource *r, unsigned sub, struct pipe_resource *res)
 {
    return r->kind == VOLUME ||
           (util_format_is_compressed(r->pf) &&
-           i915_texture(res)->stride != util_format_get_stride(r->pf, r->info[sub].Width));
+           (gen4(d) || i915_texture(res)->stride != util_format_get_stride(r->pf, r->info[sub].Width)));
+}
+
+static bool busy(struct device *d, struct pipe_resource *res)
+{
+   if (!gen4(d)) {
+      struct i915_winsys *ws = i915_screen(d->screen)->iws;
+      return ws->buffer_is_busy(ws, i915_texture(res)->buffer);
+   }
+   const struct i915_transport *io = fri915_screen_transport(d->screen);
+   struct fri915_surface s;
+   return fri915_screen_surface(d->screen, res, &s) && !io->idle(io->device, s.handle);
+}
+
+/* What the program wrote between the two is ready for the GPU now. */
+static void buffer_unlocked(struct device *d, struct resource *r)
+{
+   if (!gen4(d) || !r->copies[0]) return;
+   AcquireSRWLockExclusive(&r->gate);
+   add_range(&r->written[r->shown_copy], r->locked);
+   if (r->holds && !--r->holds) r->locked = (struct range){0, 0};
+   ReleaseSRWLockExclusive(&r->gate);
 }
 
 static HRESULT APIENTRY lock_resource(HANDLE h, D3DDDIARG_LOCK *arg)
@@ -1111,6 +1230,17 @@ static HRESULT APIENTRY lock_resource(HANDLE h, D3DDDIARG_LOCK *arg)
    TRACE("Lock %p.%u kind %d flags %x", r, sub, r->kind, arg->Flags.Value);
    if (r->data) {
       r->front = r->data;
+      if (gen4(d) && r->copies[0] && !arg->Flags.ReadOnly) {
+         AcquireSRWLockExclusive(&r->gate);
+         r->shown_copy = r->current;
+         if (arg->Flags.Discard) {
+            r->fresh = true;
+            r->written[r->current] = (struct range){0, 0};
+         }
+         add_range(&r->locked, locked_range(r, arg->Flags.RangeValid, arg->Range));
+         r->holds++;
+         ReleaseSRWLockExclusive(&r->gate);
+      }
       arg->pSurfData = r->data + (arg->Flags.RangeValid ? arg->Range.Offset : 0);
       return S_OK;
    }
@@ -1144,14 +1274,13 @@ static HRESULT APIENTRY lock_resource(HANDLE h, D3DDDIARG_LOCK *arg)
    if (!res || l->transfer || l->copy) return E_INVALIDARG;
    /* New contents never wait. */
    if (arg->Flags.DoNotWait && !arg->Flags.Discard && d->rt) {
-      struct i915_winsys *ws = i915_screen(d->screen)->iws;
       flush(d);
-      if (ws->buffer_is_busy(ws, i915_texture(res)->buffer)) return D3DERR_WASSTILLDRAWING;
+      if (busy(d, res)) return D3DERR_WASSTILLDRAWING;
    }
    l->write = !arg->Flags.ReadOnly;
    box.z += layer;
    l->box = box;
-   if (needs_copy(r, sub, res)) {
+   if (needs_copy(d, r, sub, res)) {
       const D3DDDI_SURFACEINFO *s = &r->info[sub];
       const bool packed = util_format_is_compressed(r->pf);
       l->pitch = util_format_get_stride(r->pf, packed ? s->Width : box.width);
@@ -1198,6 +1327,7 @@ static HRESULT APIENTRY unlock_resource(HANDLE h, const D3DDDIARG_UNLOCK *arg)
    struct device *d = h;
    struct resource *r = arg->hResource;
    TRACE("Unlock %p.%u", r, arg->SubResourceIndex);
+   buffer_unlocked(d, r);
    if (r->kind == YUV && arg->SubResourceIndex < r->nr_info && !arg->Flags.NotifyOnly)
       umd_yuv_unmap(r->yuv[arg->SubResourceIndex]);
    if (!video(r) || arg->SubResourceIndex >= r->nr_info) return S_OK;
@@ -1228,19 +1358,32 @@ static HRESULT APIENTRY lock_async(HANDLE h, D3DDDIARG_LOCKASYNC *arg)
    TRACE("LockAsync %p.%u kind %d flags %x", r, arg->SubResourceIndex, r->kind, arg->Flags.Value);
    if (arg->Flags.NotifyOnly) return S_OK;
    const unsigned offset = arg->Flags.RangeValid ? arg->Range.Offset : 0;
+   const struct range range = locked_range(r, arg->Flags.RangeValid, arg->Range);
    if (arg->Flags.NoOverwrite && r->data) {
+      if (r->copies[0]) {
+         AcquireSRWLockExclusive(&r->gate);
+         add_range(&r->locked, range);
+         r->holds++;
+         ReleaseSRWLockExclusive(&r->gate);
+      }
       arg->pSurfData = (r->copies[0] ? r->front : r->data) + offset;
       return S_OK;
    }
    if (!arg->Flags.Discard || !r->copies[0]) return E_NOTIMPL;
    for (unsigned i = 0; i < COPIES; i++) {
       if (InterlockedCompareExchange(&r->taken[i], 1, 0)) continue;
-      if (!r->copies[i]) r->copies[i] = align_malloc(NineResource9(r->nine[0])->resource->width0, 64);
+      if (!r->copies[i]) r->copies[i] = align_malloc(r->info[0].Width * MAX2(r->info[0].Height, 1), 64);
       if (!r->copies[i]) {
          r->taken[i] = 0;
          return E_OUTOFMEMORY;
       }
       r->front = r->copies[i];
+      AcquireSRWLockExclusive(&r->gate);
+      r->shown_copy = i;
+      r->written[i] = (struct range){0, 0};
+      r->locked = range;
+      r->holds = 1;
+      ReleaseSRWLockExclusive(&r->gate);
       arg->hCookie = (HANDLE)(uintptr_t)(i + 1);
       arg->pSurfData = r->front + offset;
       return S_OK;
@@ -1251,6 +1394,7 @@ static HRESULT APIENTRY lock_async(HANDLE h, D3DDDIARG_LOCKASYNC *arg)
 static HRESULT APIENTRY unlock_async(HANDLE h, const D3DDDIARG_UNLOCKASYNC *arg)
 {
    TRACE("UnlockAsync %p.%u", arg->hResource, arg->SubResourceIndex);
+   buffer_unlocked(h, arg->hResource);
    return S_OK;
 }
 
@@ -1261,8 +1405,12 @@ static HRESULT APIENTRY rename_resource(HANDLE h, const D3DDDIARG_RENAME *arg)
    const unsigned next = (uintptr_t)arg->hCookie - 1, old = r->current;
    TRACE("Rename %p to copy %u", r, next);
    if (next >= COPIES || !r->copies[next]) return E_INVALIDARG;
-   r->data = i915_buffer(NineResource9(r->nine[0])->resource)->data = r->copies[next];
+   if (!gen4(h)) i915_buffer(NineResource9(r->nine[0])->resource)->data = r->copies[next];
+   AcquireSRWLockExclusive(&r->gate);
+   r->data = r->copies[next];
    r->current = next;
+   r->fresh = true;
+   ReleaseSRWLockExclusive(&r->gate);
    if (old != next) InterlockedExchange(&r->taken[old], 0);
    return S_OK;
 }
@@ -1432,7 +1580,7 @@ static void show_written(struct device *d, struct resource *r, unsigned sub)
    if (!(d->adapter->info.Features & IGFX_FEATURE_SCALED) || r->turned || r != d->front.r || sub != d->front.sub) return;
    unsigned level, layer;
    struct pipe_resource *res = storage(r, sub, &level, &layer);
-   if (!res || i915_texture(res)->unfenced) return;
+   if (!res || tiled(d, res)) return;
    struct pipe_box box;
    u_box_2d_zslice(0, 0, layer, 1, 1, &box);
    d->pipe->resource_copy_region(d->pipe, res, level, 0, 0, layer, res, level, &box);
@@ -1588,6 +1736,9 @@ static HRESULT APIENTRY buf_blt(HANDLE h, const D3DDDIARG_BUFFERBLT *arg)
    TRACE("BufBlt %p -> %p %u bytes", src, dst, arg->SrcRange.Size);
    if (!dst->data || !src->data) return E_INVALIDARG;
    memcpy(dst->data + arg->Offset, src->data + arg->SrcRange.Offset, arg->SrcRange.Size);
+   AcquireSRWLockExclusive(&dst->gate);
+   add_range(&dst->written[dst->current], (struct range){arg->Offset, arg->Offset + arg->SrcRange.Size});
+   ReleaseSRWLockExclusive(&dst->gate);
    return S_OK;
 }
 
@@ -2037,6 +2188,12 @@ static HRESULT APIENTRY set_stream(HANDLE h, const D3DDDIARG_SETSTREAMSOURCE *ar
    struct resource *r = arg->hVertexBuffer;
    TRACE("SetStreamSource %u = %p + %u stride %u", arg->Stream, r, arg->Offset, arg->Stride);
    if (arg->Stream >= STREAMS) return E_INVALIDARG;
+   if (r && r->kind == VERTICES && !r->nine[0]) {
+      d->um[arg->Stream].data = r->data + arg->Offset;
+      d->um[arg->Stream].owner = r;
+      d->um[arg->Stream].stride = arg->Stride;
+      return S_OK;
+   }
    if (!d->recording) d->um[arg->Stream].data = NULL;
    return NineDevice9_SetStreamSource(d->nine, arg->Stream,
                                       r && r->kind == VERTICES ? (IDirect3DVertexBuffer9 *)r->nine[0] : NULL,
@@ -2049,6 +2206,7 @@ static HRESULT APIENTRY set_stream_um(HANDLE h, const D3DDDIARG_SETSTREAMSOURCEU
    TRACE("SetStreamSourceUm %u = %p stride %u", arg->Stream, data, arg->Stride);
    if (arg->Stream >= STREAMS) return E_INVALIDARG;
    d->um[arg->Stream].data = data;
+   d->um[arg->Stream].owner = NULL;
    d->um[arg->Stream].stride = arg->Stride;
    return S_OK;
 }
@@ -2058,6 +2216,8 @@ static HRESULT APIENTRY set_stream_freq(HANDLE h, const D3DDDIARG_SETSTREAMSOURC
    return NineDevice9_SetStreamSourceFreq(((struct device *)h)->nine, arg->Stream, arg->Divider);
 }
 
+static HRESULT APIENTRY set_indices_um(HANDLE h, UINT size, const void *data);
+
 static HRESULT APIENTRY set_indices(HANDLE h, const D3DDDIARG_SETINDICES *arg)
 {
    struct device *d = h;
@@ -2065,6 +2225,7 @@ static HRESULT APIENTRY set_indices(HANDLE h, const D3DDDIARG_SETINDICES *arg)
    TRACE("SetIndices %p stride %u", r, arg->Stride);
    if (!d->recording) d->um_index = NULL;
    if (!r || r->kind != INDICES) return NineDevice9_SetIndices(d->nine, NULL);
+   if (!r->nine[0]) return set_indices_um(h, arg->Stride, r->data);
    struct NineIndexBuffer9 *b = (struct NineIndexBuffer9 *)r->nine[0];
    if (b->index_size != arg->Stride) {
       b->index_size = arg->Stride;
@@ -2093,12 +2254,38 @@ static unsigned corners(D3DPRIMITIVETYPE type, unsigned count)
    }
 }
 
+/* Copies a part of the application's memory to the GPU. The buffer that Nine sees gets it at a place
+ * from which the parts before could be counted back, although they are not there. */
+static struct NineUnknown *upload(struct device *d, struct NineUnknown **b, bool indices, const void *data,
+                                  unsigned begin, unsigned bytes, unsigned *offset, HRESULT *hr)
+{
+   if (!*b && !(*b = new_buffer(d, indices, 2, 4, NULL, hr))) return NULL;
+   begin &= ~3u;
+   struct NineBuffer9 *n = (struct NineBuffer9 *)*b;
+   u_upload_data_ref(d->pipe->stream_uploader, begin, MAX2(bytes, begin + 1) - begin, 4,
+                     (const uint8_t *)data + begin, offset, &n->base.resource);
+   *hr = n->base.resource ? S_OK : E_OUTOFMEMORY;
+   if (FAILED(*hr)) return NULL;
+   *offset -= begin;
+   n->size = n->base.resource->width0;
+   return *b;
+}
+
 /* Gives Nine the application's memory for the length of one draw. */
-static HRESULT attach_streams(struct device *d, unsigned vertices)
+static HRESULT attach_streams(struct device *d, unsigned first, unsigned vertices)
 {
    HRESULT hr = S_OK;
    for (unsigned i = 0; i < STREAMS; i++) {
       if (!d->um[i].data) continue;
+      if (gen4(d)) {
+         const unsigned stride = d->um[i].stride;
+         unsigned offset;
+         struct NineUnknown *b = upload(d, &d->um_buffer[i], false, d->um[i].data, first * stride,
+                                        MAX2(vertices * stride, stride ? 0 : 64), &offset, &hr);
+         if (b) hr = NineDevice9_SetStreamSource(d->nine, i, (IDirect3DVertexBuffer9 *)b, offset, stride);
+         if (FAILED(hr)) return hr;
+         continue;
+      }
       struct NineUnknown *b = new_buffer(d, false, 0, MAX2(vertices * d->um[i].stride, 1), d->um[i].data, &hr);
       if (!b) return hr;
       hr = NineDevice9_SetStreamSource(d->nine, i, (IDirect3DVertexBuffer9 *)b, 0, d->um[i].stride);
@@ -2108,9 +2295,19 @@ static HRESULT attach_streams(struct device *d, unsigned vertices)
    return hr;
 }
 
-static HRESULT attach_indices(struct device *d, const void *data, unsigned size, unsigned count)
+static HRESULT attach_indices(struct device *d, const void *data, unsigned size, unsigned *start, unsigned count)
 {
    HRESULT hr;
+   if (gen4(d)) {
+      unsigned offset;
+      struct NineIndexBuffer9 *i = (struct NineIndexBuffer9 *)
+         upload(d, &d->um_indices, true, data, *start * size, (*start + count) * size, &offset, &hr);
+      if (!i) return hr;
+      i->index_size = size;
+      *start += offset / size;
+      return NineDevice9_SetIndices(d->nine, (IDirect3DIndexBuffer9 *)i);
+   }
+   count += *start;
    struct NineUnknown *b = new_buffer(d, true, size, count * size, data, &hr);
    if (!b) return hr;
    hr = NineDevice9_SetIndices(d->nine, (IDirect3DIndexBuffer9 *)b);
@@ -2131,7 +2328,8 @@ static HRESULT APIENTRY draw_primitive(HANDLE h, const D3DDDIARG_DRAWPRIMITIVE *
    TRACE("DrawPrimitive type %d start %u count %u", arg->PrimitiveType, arg->VStart, arg->PrimitiveCount);
    const int64_t begin = umd_begin();
    if (d->keys_changed) update_keys(d);
-   HRESULT hr = attach_streams(d, arg->VStart + corners(arg->PrimitiveType, arg->PrimitiveCount));
+   show_buffers(d, arg->VStart, corners(arg->PrimitiveType, arg->PrimitiveCount), 0, 0);
+   HRESULT hr = attach_streams(d, arg->VStart, arg->VStart + corners(arg->PrimitiveType, arg->PrimitiveCount));
    if (SUCCEEDED(hr))
       hr = NineDevice9_DrawPrimitive(d->nine, arg->PrimitiveType, arg->VStart, arg->PrimitiveCount);
    detach(d, false);
@@ -2144,12 +2342,15 @@ static HRESULT draw_indexed(struct device *d, const D3DDDIARG_DRAWINDEXEDPRIMITI
 {
    const int64_t begin = umd_begin();
    if (d->keys_changed) update_keys(d);
-   HRESULT hr = attach_streams(d, arg->BaseVertexIndex + arg->MinIndex + arg->NumVertices);
+   unsigned start = arg->StartIndex;
+   show_buffers(d, (int64_t)arg->BaseVertexIndex + arg->MinIndex, arg->NumVertices, start,
+                indices ? 0 : corners(arg->PrimitiveType, arg->PrimitiveCount));
+   HRESULT hr = attach_streams(d, arg->BaseVertexIndex + arg->MinIndex, arg->BaseVertexIndex + arg->MinIndex + arg->NumVertices);
    if (SUCCEEDED(hr) && indices)
-      hr = attach_indices(d, indices, size, arg->StartIndex + corners(arg->PrimitiveType, arg->PrimitiveCount));
+      hr = attach_indices(d, indices, size, &start, corners(arg->PrimitiveType, arg->PrimitiveCount));
    if (SUCCEEDED(hr))
       hr = NineDevice9_DrawIndexedPrimitive(d->nine, arg->PrimitiveType, arg->BaseVertexIndex,
-                                            arg->MinIndex, arg->NumVertices, arg->StartIndex,
+                                            arg->MinIndex, arg->NumVertices, start,
                                             arg->PrimitiveCount);
    detach(d, indices != NULL);
    umd_end(UMD_DRAW, begin);
@@ -2246,13 +2447,14 @@ static HRESULT APIENTRY flush_device(HANDLE h)
 }
 
 /* The one that Windows knows and may show */
-static D3DKMT_HANDLE allocation(const struct resource *r, unsigned sub)
+static D3DKMT_HANDLE allocation(struct device *d, const struct resource *r, unsigned sub)
 {
    unsigned level, layer;
    struct pipe_resource *res = r ? storage(r, sub, &level, &layer) : NULL;
    if (res && r->shown) res = NineResource9(r->shown)->resource;
    if (res && r->turned) res = NineResource9(r->turned[sub])->resource;
-   return res ? i915_wddm_handle(i915_texture(res)->buffer) : 0;
+   struct fri915_surface s;
+   return res && fri915_screen_surface(d->screen, res, &s) ? (D3DKMT_HANDLE)s.handle : 0;
 }
 
 static HRESULT APIENTRY present(HANDLE h, const D3DDDIARG_PRESENT *arg)
@@ -2267,7 +2469,7 @@ static HRESULT APIENTRY present(HANDLE h, const D3DDDIARG_PRESENT *arg)
    }
    if (arg->Flags.Flip) d->front = (struct picture_of){src, arg->SrcSubResourceIndex};
    const bool vague = src && !src->turned && src->kind == TEXTURE && !src->attached && util_format_get_blocksize(src->pf) != 4;
-   if (src && !src->turned && !src->shown && d->rt && video(src) && src->nr_info == 1 && (vague || unfenced(src->nine[0])))
+   if (src && !src->turned && !src->shown && d->rt && video(src) && src->nr_info == 1 && (vague || tiled(d, NineResource9(src->nine[0])->resource)))
       failed("Linear copy", create_linear(d, src, 0, NULL, &src->shown));
    if (src && src->shown) {
       struct pipe_box box;
@@ -2277,9 +2479,9 @@ static HRESULT APIENTRY present(HANDLE h, const D3DDDIARG_PRESENT *arg)
       d->pipe->resource_copy_region(d->pipe, NineResource9(src->shown)->resource, 0, 0, 0, 0,
                                     NineResource9(src->nine[0])->resource, 0, &box);
       if (d->rt && src->looked && arg->Flags.Flip) {
-         const struct i915_texture *from = i915_texture(NineResource9(src->nine[0])->resource);
-         umd_runtime_picture(d->rt, i915_wddm_handle(from->buffer), from->stride, from->tiling == I915_TILE_X,
-                             allocation(src, arg->SrcSubResourceIndex));
+         struct fri915_surface from;
+         if (fri915_screen_surface(d->screen, NineResource9(src->nine[0])->resource, &from))
+            umd_runtime_picture(d->rt, from.handle, from.stride, from.x_tiles, allocation(d, src, arg->SrcSubResourceIndex));
       }
       umd_end(UMD_COPY, begin);
    }
@@ -2287,8 +2489,8 @@ static HRESULT APIENTRY present(HANDLE h, const D3DDDIARG_PRESENT *arg)
    if (d->rt) umd_runtime_picture(d->rt, 0, 0, false, 0);
    if (!d->rt) return S_OK;
    D3DDDICB_PRESENT p = {0};
-   p.hSrcAllocation = allocation(arg->hSrcResource, arg->SrcSubResourceIndex);
-   p.hDstAllocation = allocation(arg->hDstResource, arg->DstSubResourceIndex);
+   p.hSrcAllocation = allocation(d, arg->hSrcResource, arg->SrcSubResourceIndex);
+   p.hDstAllocation = allocation(d, arg->hDstResource, arg->DstSubResourceIndex);
    p.hContext = umd_runtime_context(d->rt);
    const int64_t begin = umd_begin();
    umd_runtime_enter(d->rt);
@@ -2313,7 +2515,7 @@ static HRESULT APIENTRY set_display_mode(HANDLE h, const D3DDDIARG_SETDISPLAYMOD
    if (!d->rt) return S_OK;
    flush(d);
    D3DDDICB_SETDISPLAYMODE m = {0};
-   m.hPrimaryAllocation = allocation(arg->hResource, arg->SubResourceIndex);
+   m.hPrimaryAllocation = allocation(d, arg->hResource, arg->SubResourceIndex);
    umd_runtime_enter(d->rt);
    const HRESULT hr = d->cb.pfnSetDisplayModeCb(d->runtime, &m);
    umd_runtime_leave(d->rt);
@@ -2323,26 +2525,25 @@ static HRESULT APIENTRY set_display_mode(HANDLE h, const D3DDDIARG_SETDISPLAYMOD
 /* The display does not wait for the GPU, so the picture has to be finished. */
 static bool overlay_surface(struct device *d, const struct resource *r, unsigned sub, struct umd_overlay_surface *s)
 {
-   struct i915_winsys *ws = d->rt ? i915_screen(d->screen)->iws : NULL;
-   struct i915_winsys_buffer *b;
+   const struct i915_transport *io = d->rt ? fri915_screen_transport(d->screen) : NULL;
    memset(s, 0, sizeof(*s));
-   if (!ws || !r || sub >= r->nr_info || !r->flags.Overlay) return false;
+   if (!io || !r || sub >= r->nr_info || !r->flags.Overlay) return false;
    if (r->kind == YUV) {
       umd_yuv_describe(r->yuv[sub], &s->layout);
-      b = umd_yuv_buffer(r->yuv[sub]);
+      s->handle = umd_memory_handle(umd_yuv_memory(r->yuv[sub]));
    } else {
       unsigned level, layer;
       struct pipe_resource *res = storage(r, sub, &level, &layer);
-      if (!res) return false;
+      struct fri915_surface at;
+      if (!res || !fri915_screen_surface(d->screen, res, &at)) return false;
       s->layout.Format = IGFX_OVERLAY_RGB32;
       s->layout.Width = res->width0;
       s->layout.Height = res->height0;
-      s->layout.Pitch = i915_texture(res)->stride;
-      b = i915_texture(res)->buffer;
+      s->layout.Pitch = at.stride;
+      s->handle = (D3DKMT_HANDLE)at.handle;
    }
-   s->handle = i915_wddm_handle(b);
    flush(d);
-   if (ws->buffer_is_busy(ws, b) && ws->buffer_map(ws, b, false)) ws->buffer_unmap(ws, b);
+   if (!io->idle(io->device, s->handle) && io->lock(io->device, s->handle, I915_LOCK_READ)) io->unlock(io->device, s->handle);
    return true;
 }
 
@@ -2613,6 +2814,9 @@ static HRESULT APIENTRY destroy_device(HANDLE h)
    TRACE("DestroyDevice");
    while (d->decoders) destroy_decoder(d, d->decoders);
    umd_blender_destroy(d->blender);
+   for (unsigned i = 0; i < STREAMS; i++)
+      if (d->um_buffer[i]) NineUnknown_Release(d->um_buffer[i]);
+   if (d->um_indices) NineUnknown_Release(d->um_indices);
    if (d->nine) {
       flush(d);
       NineUnknown_Release(NineUnknown(d->nine));
@@ -2810,11 +3014,17 @@ HRESULT APIENTRY OpenAdapter(D3DDDIARG_OPENADAPTER *arg)
          free(a);
          return hr;
       }
+      if (a->info.Generation == 4 && !(a->info.Features & IGFX_FEATURE_STATE)) {
+         TRACE("The kernel driver has no 3D for this chip");
+         free(a);
+         return E_FAIL;
+      }
    }
    struct i915_transport io = {
       .version = I915_TRANSPORT_VERSION, .device = a, .pci_id = a->info.DeviceId,
-      .aperture_mb = a->info.ApertureSize >> 20, .alloc = none_alloc, .release = none_release,
+      .aperture_mb = a->info.ApertureSize >> 20, .generation = a->info.Generation, .alloc = none_alloc, .release = none_release,
       .lock = none_lock, .unlock = none_unlock, .idle = none_idle, .submit = none_submit,
+      .submit_state = none_submit_state,
       .wait = none_wait, .close = none_close,
    };
    a->screen = open_screen(a, &io);

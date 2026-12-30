@@ -4,12 +4,20 @@
 
 // Plain C boundary between MinGW Gallium and the SDK-built D3DKMT bridge.
 // No cross-runtime allocation ownership. Every callback is thread safe.
-#define I915_TRANSPORT_VERSION 11u
+#define I915_TRANSPORT_VERSION 13u
 
 typedef uintptr_t i915_handle;
 
 enum { I915_MAX_WORDS = 8192, I915_MAX_RELOCS = 512, I915_MAX_BUFFERS = 256 };
-enum { I915_LOCK_READ, I915_LOCK_WRITE };
+// Commands together with the tables that they point to, for Gen 4
+enum {
+   I915_MAX_STATE_WORDS = 32768, // Of both
+   I915_MAX_STATE_PART = 16384,  // Of either
+   I915_MAX_STATE_RELOCS = 4096, I915_MAX_STATE_BUFFERS = 1024
+};
+#define I915_BUFFER_STATE 0xffffffffu // A relocation to those tables
+// The last one does not wait. The lock may stay for as long as the buffer exists.
+enum { I915_LOCK_READ, I915_LOCK_WRITE, I915_LOCK_KEEP };
 
 // Matches IGFX_EXEC_RELOC. The command word itself holds zero.
 struct i915_reloc {
@@ -36,6 +44,8 @@ struct i915_transport {
    void *device;
    unsigned pci_id, aperture_mb;
    unsigned tiles; // Streams may name tiled surfaces
+   unsigned generation; // Of the chip, 3 or 4
+   unsigned swizzle[2]; // Gen 4: I915_BIT_6_SWIZZLE_* of X and Y tiles
    uint32_t luid[2];
    // Stride describes the rows of a surface. Presentation relies on it.
    i915_handle (*alloc)(void *, unsigned bytes, unsigned stride);
@@ -61,6 +71,13 @@ struct i915_transport {
    int (*reached)(void *, unsigned mark, unsigned milliseconds);
    // Optional. Goes up when the GPU was reset: every buffer is empty and has other memory.
    const volatile unsigned *resets;
+   // Optional. What was locked before the last reset stays there until the caller is done with all
+   // of it and says so here.
+   void (*settle)(void *);
+   // Gen 4: like submit. The words are the commands and then the tables.
+   int (*submit_state)(void *, const uint32_t *words, unsigned commands, unsigned state_words,
+                       const struct i915_reloc *relocs, unsigned nr_relocs,
+                       const i915_handle *handles, const uint8_t *written, unsigned nr_handles);
 };
 
 typedef int (*i915_open_fn)(struct i915_transport *);

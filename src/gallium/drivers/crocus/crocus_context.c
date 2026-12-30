@@ -96,7 +96,14 @@ crocus_lost_context_state(struct crocus_batch *batch)
    }
 
    ice->state.dirty = ~0ull;
+   ice->state.stage_dirty = ~0ull;
    memset(ice->state.last_grid, 0, sizeof(ice->state.last_grid));
+#ifdef _WIN32
+   /* The buffers have other memory now, and what is still mapped is the old one. */
+   u_upload_forget(ice->ctx.stream_uploader);
+   u_upload_forget(ice->query_buffer_uploader);
+   crocus_move_program_cache(ice);
+#endif
    batch->state_base_address_emitted = false;
    screen->vtbl.lost_genx_state(ice, batch);
 }
@@ -147,6 +154,14 @@ crocus_set_device_reset_callback(struct pipe_context *ctx,
       memset(&ice->reset, 0, sizeof(ice->reset));
 }
 
+#ifdef _WIN32
+/* Only these are built there. */
+#define genX_call(devinfo, func, ...)                   \
+   if ((devinfo)->verx10 == 45)                         \
+      gfx45_##func(__VA_ARGS__);                        \
+   else                                                 \
+      gfx4_##func(__VA_ARGS__)
+#else
 #define genX_call(devinfo, func, ...)                   \
    switch ((devinfo)->verx10) {                         \
    case 80:                                             \
@@ -173,6 +188,7 @@ crocus_set_device_reset_callback(struct pipe_context *ctx,
    default:                                             \
       UNREACHABLE("Unknown hardware generation");       \
    }
+#endif
 
 /**
  * Destroy a context, freeing any associated memory.

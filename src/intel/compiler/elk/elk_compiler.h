@@ -309,7 +309,7 @@ struct elk_tcs_prog_key
    uint32_t patch_outputs_written;
 
    bool quads_workaround;
-   uint32_t padding:24;
+   uint8_t padding[3];
 };
 
 #define ELK_MAX_TCS_INPUT_VERTICES (32)
@@ -524,8 +524,16 @@ struct elk_ff_gs_prog_key {
     * Number of varyings that are output to transform feedback.
     */
    unsigned num_transform_feedback_bindings:7; /* 0-ELK_MAX_SOL_BINDINGS */
+#ifdef _WIN32
+   /* Bitfields of another type start anew there. */
+   unsigned padding:15;
+   uint32_t padding2;
+#else
    uint64_t padding:47;
+#endif
 };
+
+PRAGMA_DIAGNOSTIC_POP
 
 /* elk_any_prog_key is any of the keys that map to an API stage */
 union elk_any_prog_key {
@@ -537,8 +545,6 @@ union elk_any_prog_key {
    struct elk_fs_prog_key fs;
    struct elk_cs_prog_key cs;
 };
-
-PRAGMA_DIAGNOSTIC_POP
 
 /** Max number of render targets in a shader */
 #define ELK_MAX_DRAW_BUFFERS 8

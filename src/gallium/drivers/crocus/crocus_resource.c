@@ -188,6 +188,10 @@ crocus_resource_configure_main(const struct crocus_screen *screen,
          tiling_flags &= ISL_TILING_LINEAR_BIT | ISL_TILING_X_BIT;
       /* Use linear for staging buffers */
       if (templ->usage == PIPE_USAGE_STAGING ||
+#ifdef _WIN32
+          /* Windows copies these to the screen. */
+          templ->bind & (PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SCANOUT | PIPE_BIND_SHARED) ||
+#endif
           templ->bind & (PIPE_BIND_LINEAR | PIPE_BIND_CURSOR) )
          tiling_flags = ISL_TILING_LINEAR_BIT;
       else if (templ->bind & PIPE_BIND_SCANOUT)
@@ -683,9 +687,16 @@ crocus_resource_create_with_modifiers(struct pipe_screen *pscreen,
    const uint64_t bo_size =
       MAX2(res->surf.size_B, res->aux.offset + aux_size);
    uint32_t alignment = MAX2(4096, res->surf.alignment_B);
+   uint32_t row_pitch_B = res->surf.row_pitch_B;
+#ifdef _WIN32
+   /* Only for what Windows may show. The memory of the others is easier to use again. */
+   if (res->surf.tiling == ISL_TILING_LINEAR &&
+       !(templ->bind & (PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SCANOUT | PIPE_BIND_SHARED)))
+      row_pitch_B = 0;
+#endif
    res->bo = crocus_bo_alloc_tiled(screen->bufmgr, name, bo_size, alignment,
                                    isl_tiling_to_i915_tiling(res->surf.tiling),
-                                   res->surf.row_pitch_B, flags);
+                                   row_pitch_B, flags);
 
    if (!res->bo)
       goto fail;
@@ -791,12 +802,12 @@ crocus_resource_from_handle(struct pipe_screen *pscreen,
 
    switch (whandle->type) {
    case WINSYS_HANDLE_TYPE_FD:
-      res->bo = crocus_bo_import_dmabuf(bufmgr, whandle->handle,
+      res->bo = crocus_bo_import_dmabuf(bufmgr, (uintptr_t)whandle->handle,
                                         whandle->modifier);
       break;
    case WINSYS_HANDLE_TYPE_SHARED:
       res->bo = crocus_bo_gem_create_from_name(bufmgr, "winsys image",
-                                               whandle->handle);
+                                               (uintptr_t)whandle->handle);
       break;
    default:
       UNREACHABLE("invalid winsys handle type");
@@ -1004,6 +1015,11 @@ crocus_resource_get_handle(struct pipe_screen *pscreen,
 #endif
 
    switch (whandle->type) {
+#ifdef _WIN32
+   case WINSYS_HANDLE_TYPE_KMS: /* For crocus_wddm_handle */
+      whandle->handle = (HANDLE)(uintptr_t)crocus_bo_export_gem_handle(bo);
+      return true;
+#else
    case WINSYS_HANDLE_TYPE_SHARED:
       return crocus_bo_flink(bo, &whandle->handle) == 0;
    case WINSYS_HANDLE_TYPE_KMS: {
@@ -1020,6 +1036,7 @@ crocus_resource_get_handle(struct pipe_screen *pscreen,
    }
    case WINSYS_HANDLE_TYPE_FD:
       return crocus_bo_export_dmabuf(bo, (int *) &whandle->handle) == 0;
+#endif
    }
 
    return false;
@@ -1556,9 +1573,15 @@ crocus_transfer_map(struct pipe_context *ctx,
    }
 
    bool map_would_stall = false;
+#ifdef _WIN32
+   /* Windows lets only the creator of a surface map it. */
+   const bool foreign = res->bo->external && resource->target != PIPE_BUFFER;
+#else
+   const bool foreign = false;
+#endif
 
    if (!(usage & PIPE_MAP_UNSYNCHRONIZED)) {
-      map_would_stall = resource_is_busy(ice, res) ||
+      map_would_stall = foreign || resource_is_busy(ice, res) ||
          crocus_has_invalid_primary(res, level, 1, box->z, box->depth);
 
 
@@ -1625,6 +1648,13 @@ crocus_transfer_map(struct pipe_context *ctx,
    if (fmtl->txc == ISL_TXC_ASTC)
       no_gpu = true;
 
+#ifdef _WIN32
+   if ((surf->tiling != ISL_TILING_LINEAR && !screen->cpu_tiles) || foreign) {
+      map_would_stall = true;
+      no_gpu = false;
+   }
+#endif
+
    if (map_would_stall && !no_gpu) {
       /* If we need a synchronous mapping and the resource is busy, or needs
        * resolving, we copy to/from a linear temporary buffer using the GPU.
@@ -1654,7 +1684,11 @@ crocus_transfer_map(struct pipe_context *ctx,
       if (surf->tiling == ISL_TILING_W) {
          /* TODO: Teach crocus_map_tiled_memcpy about W-tiling... */
          crocus_map_s8(map);
+#ifdef _WIN32 /* No fences there that would do this */
+      } else if (surf->tiling != ISL_TILING_LINEAR) {
+#else
       } else if (surf->tiling != ISL_TILING_LINEAR && screen->devinfo.ver > 4) {
+#endif
          crocus_map_tiled_memcpy(map);
       } else {
          crocus_map_direct(map);
@@ -1876,12 +1910,12 @@ crocus_memobj_create_from_handle(struct pipe_screen *pscreen,
    switch (whandle->type) {
    case WINSYS_HANDLE_TYPE_SHARED:
       bo = crocus_bo_gem_create_from_name(screen->bufmgr, "winsys image",
-                                        whandle->handle);
+                                        (uintptr_t)whandle->handle);
       break;
    case WINSYS_HANDLE_TYPE_FD:
       mod_inf = isl_drm_modifier_get_info(whandle->modifier);
       if (mod_inf) {
-         bo = crocus_bo_import_dmabuf(screen->bufmgr, whandle->handle,
+         bo = crocus_bo_import_dmabuf(screen->bufmgr, (uintptr_t)whandle->handle,
                                     whandle->modifier);
       } else {
          /* If we can't get information about the tiling from the
@@ -1889,7 +1923,7 @@ crocus_memobj_create_from_handle(struct pipe_screen *pscreen,
           * create the resource.
           */
          bo = crocus_bo_import_dmabuf_no_mods(screen->bufmgr,
-                                            whandle->handle);
+                                            (uintptr_t)whandle->handle);
       }
 
       break;
