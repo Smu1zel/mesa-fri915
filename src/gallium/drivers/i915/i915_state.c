@@ -781,8 +781,6 @@ i915_create_fs_state(struct pipe_context *pipe,
    if (!ifs)
       return NULL;
 
-   ifs->draw_data = draw_create_fragment_shader(i915->draw, templ);
-
    nir_shader *original = NULL;
    if (templ->type == PIPE_SHADER_IR_NIR) {
       nir_shader *s = templ->ir.nir;
@@ -831,6 +829,11 @@ i915_create_fs_state(struct pipe_context *pipe,
       }
    }
    ralloc_free(original);
+
+   /* The draw module looks for texture coordinates that point sprites replace. It
+    * has to see the inputs like the hardware does, so it gets the translated shader.
+    */
+   ifs->draw_data = draw_create_fragment_shader(i915->draw, &ifs->state);
    if (ifs->error && templ->report_compile_error) {
       ((struct pipe_shader_state *)templ)->error_message = strdup(ifs->error);
       i915_delete_fs_state(NULL, ifs);
