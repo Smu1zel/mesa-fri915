@@ -10,6 +10,7 @@
 #include "ddi.h"
 #include "overlay.h"
 #include "util/macros.h"
+#include "i915/wddm/settings.h"
 
 struct umd_overlay {
    struct umd_runtime *rt;
@@ -87,9 +88,12 @@ static void set_colors(struct umd_overlay *o)
       return;
    }
    const D3DDDI_OVERLAYCOLORCONTROLS *c = &o->colors;
-   const double contrast = c->ContrastSetting / 10000.0, turn = CLAMP(c->HueSetting, -90, 90) * 3.14159265358979 / 180;
-   const double strength = c->ColorEnableSetting ? 128 * 255 / 224.0 * contrast * c->SaturationSetting / 10000 : 0;
-   const double light = (c->BrightnessSetting - umd_overlay_colors.BrightnessSetting) * 255 / 10000.0;
+   const struct fri915_video_colors user = fri915_video_colors(); /* These come after those of the program. */
+   const double contrast = c->ContrastSetting / 10000.0 * user.contrast;
+   const double turn = CLAMP(c->HueSetting + user.hue, -90, 90) * 3.14159265358979 / 180;
+   const double strength = c->ColorEnableSetting ? 128 * 255 / 224.0 * contrast * c->SaturationSetting / 10000 * user.saturation : 0;
+   const double light = (c->BrightnessSetting - umd_overlay_colors.BrightnessSetting) * 255 / 10000.0 * user.contrast +
+                        user.brightness * 255 / 219;
    l->Luma = whole(64 * 255 / 219.0 * contrast, 0, 511) << 18 |
              (whole(light - 16 * 255 / 219.0 * contrast, -128, 127) & 0xff);
    l->Chroma = (whole(sin(turn) * strength, -1024, 1023) & 0x7ff) << 16 | (whole(cos(turn) * strength, 0, 1023));

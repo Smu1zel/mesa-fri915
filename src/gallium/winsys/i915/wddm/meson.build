@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-i915wddm_files = files('winsys.c', 'shaders.c', 'driver.c')
+i915wddm_files = files('winsys.c', 'shaders.c', 'driver.c', 'settings.c')
 i915wddm_inc = []
 i915wddm_deps = []
 i915wddm_args = []

@@ -34,6 +34,7 @@
 #include "i915/i915_resource.h"
 #include "i915/i915_screen.h"
 #include "i915/i915_winsys.h"
+#include "i915/wddm/settings.h"
 
 /* The processor that looks at the picture before to deinterlace */
 static const GUID adaptive_device = {0xbb120ffa, 0xd36b, 0x4a3c, {0x8f, 0xe7, 0x7b, 0xc5, 0xb7, 0x63, 0x44, 0x20}};
@@ -819,10 +820,24 @@ static float weight_blue(unsigned matrix)
           matrix == DXVADDI_VideoTransferMatrix_BT601 ? 0.114f : 0.087f;
 }
 
-/* From samples between 0 and 1 to RGB */
-static void color_matrix(float out[3][4], DXVADDI_EXTENDEDFORMAT from, DXVADDI_EXTENDEDFORMAT to,
-                         unsigned height, bool rgb, const DXVADDI_PROCAMPVALUES *amp)
+/* What a program asks for, or NULL, followed by what the user has chosen */
+static struct fri915_video_colors chosen_colors(const DXVADDI_PROCAMPVALUES *program)
 {
+   struct fri915_video_colors c = fri915_video_colors();
+   if (!program) return c;
+   c.brightness += fixed(program->Brightness) * c.contrast;
+   c.contrast *= fixed(program->Contrast);
+   c.saturation *= fixed(program->Saturation);
+   c.hue += fixed(program->Hue);
+   return c;
+}
+
+/* From samples between 0 and 1 to RGB. Without colors, they stay as they are. */
+static void color_matrix(float out[3][4], DXVADDI_EXTENDEDFORMAT from, DXVADDI_EXTENDEDFORMAT to,
+                         unsigned height, bool rgb, const struct fri915_video_colors *colors)
+{
+   static const struct fri915_video_colors neutral = {.contrast = 1, .saturation = 1};
+   const struct fri915_video_colors *amp = colors ? colors : &neutral;
    memset(out, 0, 12 * sizeof(float));
    if (rgb) {
       for (unsigned i = 0; i < 3; i++) out[i][i] = 1;
@@ -835,9 +850,8 @@ static void color_matrix(float out[3][4], DXVADDI_EXTENDEDFORMAT from, DXVADDI_E
    const float scale = (end.high - end.low) / (in.high - in.low);
    /* The color samples of 16 to 235 reach from 16 to 240. */
    const float chroma = (end.high - end.low) / (in.low ? (in.high - in.low) * 224 / 219 : 255);
-   const float brightness = amp ? fixed(amp->Brightness) : 0, contrast = amp ? fixed(amp->Contrast) : 1;
-   const float saturation = amp ? fixed(amp->Saturation) : 1, hue = amp ? fixed(amp->Hue) * (float)M_PI / 180 : 0;
-   const float c = cosf(hue) * contrast * saturation, s = sinf(hue) * contrast * saturation;
+   const float brightness = amp->brightness, contrast = amp->contrast, hue = amp->hue * (float)M_PI / 180;
+   const float c = cosf(hue) * contrast * amp->saturation, s = sinf(hue) * contrast * amp->saturation;
    const float weights[3][2] = { /* Of U and V */
       {0, 2 * (1 - kr)}, {-2 * kb * (1 - kb) / kg, -2 * kr * (1 - kr) / kg}, {2 * (1 - kb), 0},
    };
@@ -1116,7 +1130,8 @@ HRESULT umd_blender_convert(struct umd_blender *b, const struct umd_picture *tar
    const DXVADDI_EXTENDEDFORMAT any = {{{0}}};
    RECT clip = *to;
    clip_to(&clip, target);
-   color_matrix(q.matrix, any, any, source->yuv ? source->yuv->height : 0, !source->yuv, NULL);
+   const struct fri915_video_colors colors = chosen_colors(NULL);
+   color_matrix(q.matrix, any, any, source->yuv ? source->yuv->height : 0, !source->yuv, &colors);
    const HRESULT hr = draw(b, target, &clip, &q);
    b->pipe->flush(b->pipe, NULL, 0);
    return hr;
@@ -1242,6 +1257,14 @@ HRESULT umd_blender_run(struct umd_blender *b, const GUID *device, const struct 
                                    clip.bottom - clip.top, false);
    }
 
+   /* A YUY2 surface becomes RGB later, and gets what the user has chosen only then. */
+   struct fri915_video_colors colors = chosen_colors(&arg->ProcAmpValues);
+   if (yuy2)
+      colors = (struct fri915_video_colors){
+         .brightness = fixed(arg->ProcAmpValues.Brightness), .contrast = fixed(arg->ProcAmpValues.Contrast),
+         .saturation = fixed(arg->ProcAmpValues.Saturation), .hue = fixed(arg->ProcAmpValues.Hue),
+      };
+
    for (unsigned i = 0; i < arg->NumSrcSurfaces && SUCCEEDED(hr); i++) {
       const DXVADDI_VIDEOSAMPLE *s = &arg->pSrcSurfaces[i];
       const struct umd_picture *p = &samples[i];
@@ -1259,7 +1282,7 @@ HRESULT umd_blender_run(struct umd_blender *b, const GUID *device, const struct 
       q.alpha[0] = alpha ? planar : 0;
       q.alpha[1] = alpha ? 0 : q.blend ? planar : whole;
       color_matrix(q.matrix, s->SampleFormat, end, p->yuv ? p->yuv->height : 0, !p->yuv,
-                   sub ? NULL : &arg->ProcAmpValues);
+                   sub ? NULL : &colors);
       if (yuy2) to_yuv(q.matrix, dest);
       /* Without the picture before, the rows are interpolated as in the simple processor. */
       struct umd_yuv *old = q.part != FRAME && before >= 0 ? samples[before].yuv : NULL;
