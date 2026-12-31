@@ -179,7 +179,8 @@ struct resource {
 struct query {
    D3DDDIQUERYTYPE type;
    unsigned sequence;
-   struct pipe_query *pixels; /* Counts visible pixels. Only occlusion queries have one. */
+   struct pipe_query *counter; /* The visible pixels, the time, or the time when a disjoint query began */
+   struct pipe_query *last;    /* The time when a disjoint query ended */
    bool counting;
 };
 
@@ -222,6 +223,13 @@ static bool gen4(const struct device *d) { return d->rt && d->adapter->info.Gene
 /* Whether the chip supports shader model 3.0, occlusion queries, and several render targets. Gen 3 has
  * none of these, and neither does the software fallback claim them. */
 static bool modern(const struct adapter *a) { return !a->soft && a->info.Generation >= 4; }
+
+/* The clock of the 4 series counts real time. The one of the 965 family counts at the speed of the bus, which
+ * the kernel driver does not report, and the one of Gen 5 is untested. */
+static bool has_clock(const struct adapter *a)
+{
+   return modern(a) && ((a->info.DeviceId & 0xff00) == 0x2e00 || a->info.DeviceId == 0x2a42);
+}
 
 /* ---- Parts of Nine that need a window system elsewhere ------------------ */
 
@@ -594,8 +602,9 @@ static HRESULT APIENTRY get_caps(HANDLE h, const D3DDDIARG_GETCAPS *arg)
    const void *from = NULL;
    unsigned bytes = 0;
    UINT count = 0;
-   static const D3DDDIQUERYTYPE queries[] = {D3DDDIQUERYTYPE_EVENT, D3DDDIQUERYTYPE_OCCLUSION};
-   const unsigned nr_queries = modern(a) ? 2 : 1;
+   static const D3DDDIQUERYTYPE queries[] = {D3DDDIQUERYTYPE_EVENT, D3DDDIQUERYTYPE_OCCLUSION, D3DDDIQUERYTYPE_TIMESTAMP,
+                                             D3DDDIQUERYTYPE_TIMESTAMPDISJOINT, D3DDDIQUERYTYPE_TIMESTAMPFREQ};
+   const unsigned nr_queries = has_clock(a) ? 5 : modern(a) ? 2 : 1;
    HRESULT hr;
    /* Color keys, mirrors and any scale are drawn by blt() below. */
    enum { SOURCE_KEY = 0x200, MIRROR_AND_STRETCH = 0x3fcc0 }; /* DDCKEYCAPS_ and DDFXCAPS_ */
@@ -2696,33 +2705,76 @@ static HRESULT APIENTRY destroy_overlay(HANDLE h, const D3DDDIARG_DESTROYOVERLAY
    return umd_overlay_destroy(arg->hOverlay);
 }
 
+static HRESULT APIENTRY destroy_query(HANDLE h, const HANDLE query)
+{
+   struct device *d = h;
+   struct query *q = query;
+   if (!q) return S_OK;
+   if (q->counting && q->type == D3DDDIQUERYTYPE_OCCLUSION) d->pipe->end_query(d->pipe, q->counter);
+   if (q->counter) d->pipe->destroy_query(d->pipe, q->counter);
+   if (q->last) d->pipe->destroy_query(d->pipe, q->last);
+   free(q);
+   return S_OK;
+}
+
 static HRESULT APIENTRY create_query(HANDLE h, D3DDDIARG_CREATEQUERY *arg)
 {
    struct device *d = h;
-   const bool pixels = arg->QueryType == D3DDDIQUERYTYPE_OCCLUSION && modern(d->adapter);
+   bool available = true, complete = true;
    TRACE("CreateQuery %d", arg->QueryType);
-   if (arg->QueryType != D3DDDIQUERYTYPE_EVENT && !pixels) return D3DERR_NOTAVAILABLE;
    struct query *q = calloc(1, sizeof(*q));
    if (!q) return E_OUTOFMEMORY;
    q->type = arg->QueryType;
-   if (pixels && !(q->pixels = d->pipe->create_query(d->pipe, PIPE_QUERY_OCCLUSION_COUNTER, 0))) {
-      free(q);
-      return E_OUTOFMEMORY;
+   switch (q->type) {
+   case D3DDDIQUERYTYPE_EVENT:
+      break;
+   case D3DDDIQUERYTYPE_TIMESTAMPFREQ:
+      available = has_clock(d->adapter);
+      break;
+   case D3DDDIQUERYTYPE_OCCLUSION:
+      available = modern(d->adapter);
+      complete = available && (q->counter = d->pipe->create_query(d->pipe, PIPE_QUERY_OCCLUSION_COUNTER, 0));
+      break;
+   case D3DDDIQUERYTYPE_TIMESTAMPDISJOINT:
+      available = has_clock(d->adapter);
+      complete = available && (q->last = d->pipe->create_query(d->pipe, PIPE_QUERY_TIMESTAMP, 0)) &&
+                 (q->counter = d->pipe->create_query(d->pipe, PIPE_QUERY_TIMESTAMP, 0));
+      break;
+   case D3DDDIQUERYTYPE_TIMESTAMP:
+      available = has_clock(d->adapter);
+      complete = available && (q->counter = d->pipe->create_query(d->pipe, PIPE_QUERY_TIMESTAMP, 0));
+      break;
+   default:
+      available = false;
+   }
+   if (!available || !complete) {
+      destroy_query(h, q);
+      return available ? E_OUTOFMEMORY : D3DERR_NOTAVAILABLE;
    }
    arg->hQuery = q;
    return S_OK;
 }
 
-static HRESULT APIENTRY destroy_query(HANDLE h, const HANDLE query)
+/* Puts what the query measures into the commands. */
+static bool measure(struct device *d, struct query *q, D3DDDI_ISSUEQUERYFLAGS flags)
 {
-   struct device *d = h;
-   struct query *q = query;
-   if (q && q->pixels) {
-      if (q->counting) d->pipe->end_query(d->pipe, q->pixels);
-      d->pipe->destroy_query(d->pipe, q->pixels);
+   struct pipe_context *pipe = d->pipe;
+   switch (q->type) {
+   case D3DDDIQUERYTYPE_OCCLUSION:
+      if (q->counting) pipe->end_query(pipe, q->counter);
+      else if (!flags.Begin && !pipe->begin_query(pipe, q->counter)) return false;
+      else if (!flags.Begin) pipe->end_query(pipe, q->counter); /* The query was never begun, so its result is zero. */
+      q->counting = flags.Begin && pipe->begin_query(pipe, q->counter);
+      return q->counting || !flags.Begin;
+   case D3DDDIQUERYTYPE_TIMESTAMP:
+      return !flags.End || pipe->end_query(pipe, q->counter);
+   case D3DDDIQUERYTYPE_TIMESTAMPDISJOINT:
+      if ((flags.Begin || !q->counting) && !pipe->end_query(pipe, q->counter)) return false;
+      q->counting = !flags.End;
+      return !flags.End || pipe->end_query(pipe, q->last);
+   default:
+      return true;
    }
-   free(q);
-   return S_OK;
 }
 
 static HRESULT APIENTRY issue_query(HANDLE h, const D3DDDIARG_ISSUEQUERY *arg)
@@ -2730,14 +2782,8 @@ static HRESULT APIENTRY issue_query(HANDLE h, const D3DDDIARG_ISSUEQUERY *arg)
    struct device *d = h;
    struct query *q = arg->hQuery;
    TRACE("IssueQuery %p flags %x", q, arg->Flags.Value);
-   if (q->pixels) {
-      if (q->counting) d->pipe->end_query(d->pipe, q->pixels);
-      else if (!arg->Flags.Begin && !d->pipe->begin_query(d->pipe, q->pixels)) return E_OUTOFMEMORY;
-      else if (!arg->Flags.Begin) d->pipe->end_query(d->pipe, q->pixels); /* The query was never begun, so its result is zero. */
-      q->counting = arg->Flags.Begin && d->pipe->begin_query(d->pipe, q->pixels);
-      if (arg->Flags.Begin && !q->counting) return failed("Pixel count", E_OUTOFMEMORY);
-   }
-   if (!arg->Flags.End) return S_OK;
+   if (!measure(d, q, arg->Flags)) return failed("Query", E_OUTOFMEMORY);
+   if (!arg->Flags.End || q->type == D3DDDIQUERYTYPE_TIMESTAMPFREQ) return S_OK;
    flush(d);
    if (d->rt) q->sequence = umd_runtime_sequence(d->rt);
    return S_OK;
@@ -2749,13 +2795,27 @@ static HRESULT APIENTRY get_query_data(HANDLE h, const D3DDDIARG_GETQUERYDATA *a
 {
    struct device *d = h;
    const struct query *q = arg->hQuery;
-   union pipe_query_result result = {0};
-   if (d->rt && !umd_runtime_passed(d->rt, q->sequence)) return S_FALSE;
+   union pipe_query_result result = {0}, last = {0};
+   const bool constant = q->type == D3DDDIQUERYTYPE_TIMESTAMPFREQ;
+   if (d->rt && !constant && !umd_runtime_passed(d->rt, q->sequence)) return S_FALSE;
    if (!arg->pData) return S_OK;
-   if (q->pixels) {
-      d->pipe->get_query_result(d->pipe, q->pixels, true, &result);
+   if (q->counter) d->pipe->get_query_result(d->pipe, q->counter, true, &result);
+   if (q->last) d->pipe->get_query_result(d->pipe, q->last, true, &last);
+   switch (q->type) {
+   case D3DDDIQUERYTYPE_OCCLUSION:
       *(UINT *)arg->pData = MIN2(result.u64, UINT32_MAX);
-   } else {
+      break;
+   case D3DDDIQUERYTYPE_TIMESTAMP:
+      *(UINT64 *)arg->pData = result.u64;
+      break;
+   case D3DDDIQUERYTYPE_TIMESTAMPDISJOINT:
+      /* The clock starts again after about 73 minutes, and after a reset of the chipset. */
+      *(BOOL *)arg->pData = last.u64 < result.u64;
+      break;
+   case D3DDDIQUERYTYPE_TIMESTAMPFREQ:
+      *(UINT64 *)arg->pData = 1000000000; /* Gallium gives the time in nanoseconds. */
+      break;
+   default:
       *(BOOL *)arg->pData = TRUE;
    }
    return S_OK;
