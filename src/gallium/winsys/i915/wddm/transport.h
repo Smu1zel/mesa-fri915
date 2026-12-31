@@ -4,7 +4,7 @@
 
 // Plain C boundary between MinGW Gallium and the SDK-built D3DKMT bridge.
 // No cross-runtime allocation ownership. Every callback is thread safe.
-#define I915_TRANSPORT_VERSION 13u
+#define I915_TRANSPORT_VERSION 14u
 
 typedef uintptr_t i915_handle;
 
@@ -13,7 +13,8 @@ enum { I915_MAX_WORDS = 8192, I915_MAX_RELOCS = 512, I915_MAX_BUFFERS = 256 };
 enum {
    I915_MAX_STATE_WORDS = 32768, // Of both
    I915_MAX_STATE_PART = 16384,  // Of either
-   I915_MAX_STATE_RELOCS = 4096, I915_MAX_STATE_BUFFERS = 1024
+   I915_MAX_STATE_RELOCS = 4096, I915_MAX_STATE_BUFFERS = 1024,
+   I915_BITSTREAM_START = 192    // Where the picture begins, see submit_bitstream
 };
 #define I915_BUFFER_STATE 0xffffffffu // A relocation to those tables
 // The last one does not wait. The lock may stay for as long as the buffer exists.
@@ -78,6 +79,13 @@ struct i915_transport {
    int (*submit_state)(void *, const uint32_t *words, unsigned commands, unsigned state_words,
                        const struct i915_reloc *relocs, unsigned nr_relocs,
                        const i915_handle *handles, const uint8_t *written, unsigned nr_handles);
+   // Optional. Commands for the engine of the 4 series that reads H.264, up to I915_MAX_STATE_PART words.
+   // It works beside the 3D engine, and only what is submitted after this waits for it.
+   // The picture begins at I915_BITSTREAM_START. The words before that hold the same picture without slices, in case
+   // damaged ones stop the engine (see igfx_shared.h).
+   int (*submit_bitstream)(void *, const uint32_t *words, unsigned count,
+                           const struct i915_reloc *relocs, unsigned nr_relocs,
+                           const i915_handle *handles, const uint8_t *written, unsigned nr_handles);
 };
 
 typedef int (*i915_open_fn)(struct i915_transport *);

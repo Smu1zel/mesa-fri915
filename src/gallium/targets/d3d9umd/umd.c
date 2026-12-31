@@ -206,10 +206,10 @@ static bool is_vista(void)
    return v.dwMajorVersion == 6 && v.dwMinorVersion == 0;
 }
 
-static enum umd_mpeg2 mpeg2_of(const struct adapter *a)
+static unsigned decoders_of(const struct adapter *a)
 {
-   return a->info.Features & IGFX_FEATURE_MEDIA ? UMD_MPEG2_SLICES :
-          a->info.Features & IGFX_FEATURE_VIDEO ? UMD_MPEG2_MOTION : UMD_MPEG2_NONE;
+   return (a->info.Features & IGFX_FEATURE_MEDIA ? UMD_MPEG2_SLICES : a->info.Features & IGFX_FEATURE_VIDEO ? UMD_MPEG2_MOTION : 0) |
+          (a->info.Features & IGFX_FEATURE_BITSTREAM ? UMD_H264 : 0);
 }
 
 static void flush(struct device *d) { d->pipe->flush(d->pipe, NULL, 0); }
@@ -658,7 +658,7 @@ static HRESULT APIENTRY get_caps(HANDLE h, const D3DDDIARG_GETCAPS *arg)
       break;
    default: /* No encryption */
       if ((a->info.Features & IGFX_FEATURE_OVERLAY) && umd_overlay_caps(arg, &hr)) return hr;
-      if (!a->soft && umd_video_caps(arg, mpeg2_of(a))) return S_OK;
+      if (!a->soft && umd_video_caps(arg, decoders_of(a))) return S_OK;
       memset(arg->pData, 0, arg->DataSize);
       return S_OK;
    }
@@ -2766,8 +2766,9 @@ static HRESULT APIENTRY create_decoder(HANDLE h, D3DDDIARG_CREATEDECODEDEVICE *a
    struct device *d = h;
    TRACE("CreateDecodeDevice %08lx format %x %ux%u", arg->pGuid->Data1, arg->VideoDesc.Format,
          arg->VideoDesc.SampleWidth, arg->VideoDesc.SampleHeight);
-   if (!d->rt || !mpeg2_of(d->adapter)) return D3DERR_NOTAVAILABLE;
-   if (arg->VideoDesc.Format != (D3DDDIFORMAT)MAKEFOURCC('I', 'M', 'C', '3')) return E_INVALIDARG;
+   const D3DDDIFORMAT format = d->rt ? umd_decoder_format(arg->pGuid, decoders_of(d->adapter)) : D3DDDIFMT_UNKNOWN;
+   if (format == D3DDDIFMT_UNKNOWN) return D3DERR_NOTAVAILABLE;
+   if (arg->VideoDesc.Format != format) return E_INVALIDARG;
    struct decoder *q = calloc(1, sizeof(*q));
    if (!q) return E_OUTOFMEMORY;
    q->umd = umd_decoder_create(d->rt, d->screen, arg->pGuid);
@@ -2835,10 +2836,20 @@ static HRESULT APIENTRY execute_decoding(HANDLE h, const D3DDDIARG_DECODEEXECUTE
                  umd_decoder_execute(((struct decoder *)arg->hDecode)->umd, data, arg->NumCompBuffers));
 }
 
+static HRESULT APIENTRY execute_extension(HANDLE h, const D3DDDIARG_DECODEEXTENSIONEXECUTE *arg)
+{
+   const DXVADDI_PRIVATEDATA *out = arg->pPrivateOutput;
+   (void)h;
+   TRACE("DecodeExtensionExecute %u, %u bytes", arg->Function, out ? out->DataSize : 0);
+   return failed("DecodeExtensionExecute", umd_decoder_extension(((struct decoder *)arg->hDecode)->umd, arg->Function,
+                                                                out ? out->pData : NULL, out ? out->DataSize : 0));
+}
+
 static HRESULT APIENTRY end_decoding(HANDLE h, D3DDDIARG_DECODEENDFRAME *arg)
 {
    TRACE("DecodeEndFrame");
-   return S_OK;
+   flush(h);
+   return failed("DecodeEndFrame", umd_decoder_end(((struct decoder *)arg->hDecode)->umd));
 }
 
 struct processor {
@@ -3070,6 +3081,7 @@ static HRESULT APIENTRY create_device(HANDLE h, D3DDDIARG_CREATEDEVICE *arg)
    f->pfnDecodeBeginFrame = begin_decoding;
    f->pfnDecodeEndFrame = end_decoding;
    f->pfnDecodeExecute = execute_decoding;
+   f->pfnDecodeExtensionExecute = execute_extension;
    f->pfnCreateVideoProcessDevice = create_processor;
    f->pfnDestroyVideoProcessDevice = destroy_processor;
    f->pfnSetVideoProcessRenderTarget = set_process_target;

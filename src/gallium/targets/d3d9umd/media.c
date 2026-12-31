@@ -37,7 +37,7 @@
 #include "ddi.h"
 #include "media.h"
 #include "media_programs.h"
-#include "memory.h"
+#include "stream.h"
 #include "util/macros.h"
 #include "util/u_math.h"
 #include "i915/wddm/driver.h"
@@ -56,24 +56,14 @@ enum { BUFFER_LINES = 384, ENTRIES = 28, ENTRY_LINES = 13 };
 enum { SETUP_WORDS = 28, SLICE_WORDS = 6, LAST_WORDS = 2, MAX_RELOCS = 64 };
 enum { MAX_SLICES = MIN2((I915_MAX_STATE_PART - SETUP_WORDS - LAST_WORDS) / SLICE_WORDS, I915_MAX_STATE_RELOCS - MAX_RELOCS) };
 
-/* The last buffers with slices. The chip still reads them while the next picture is prepared. */
-enum { STREAMS = 6 };
-
 struct umd_media {
    struct umd_runtime *rt;
    struct pipe_screen *screen;
-   const struct i915_transport *io;
-   unsigned resets; /* The programs were written after this many resets of the chip. */
-   struct umd_memory *programs, *streams[STREAMS];
-   unsigned sizes[STREAMS], next;
+   struct umd_programs programs;
+   struct umd_uploads slices;
    struct media_programs info;
    uint8_t matrices[2][64]; /* By row and column */
-   uint32_t words[SETUP_WORDS + MAX_SLICES * SLICE_WORDS + LAST_WORDS + STATE_BYTES / 4];
-   struct i915_reloc relocs[MAX_SLICES + MAX_RELOCS];
-   unsigned nr_relocs;
-   i915_handle handles[5]; /* The programs, the slices, and up to three pictures */
-   uint8_t written[5];
-   unsigned nr_handles;
+   struct umd_stream stream; /* Names the programs, the slices, and up to three pictures */
 };
 
 /* From the zigzag scan to rows and columns */
@@ -88,18 +78,9 @@ void umd_media_matrices(struct umd_media *m, const uint16_t intra[64], const uin
    for (unsigned i = 0; inter && i < 64; i++) m->matrices[1][zigzag[i]] = inter[i];
 }
 
-/* A reset of the chip empties all buffers, so the programs have to be written again. */
 static bool write_programs(struct umd_media *m)
 {
-   const unsigned resets = m->io->resets ? *m->io->resets : 0;
-   if (m->programs && m->resets == resets) return true;
-   if (!m->programs) m->programs = umd_memory_create(m->screen, m->info.bytes, 4096, m->rt, NULL);
-   void *to = m->programs ? umd_memory_map(m->programs, true) : NULL;
-   if (!to) return false;
-   memcpy(to, m->info.words, m->info.bytes);
-   umd_memory_unmap(m->programs);
-   m->resets = resets;
-   return true;
+   return umd_programs_write(&m->programs, m->rt, m->screen, m->info.words, m->info.bytes);
 }
 
 struct umd_media *umd_media_create(struct umd_runtime *rt, struct pipe_screen *screen)
@@ -108,9 +89,9 @@ struct umd_media *umd_media_create(struct umd_runtime *rt, struct pipe_screen *s
    if (!m) return NULL;
    m->rt = rt;
    m->screen = screen;
-   m->io = fri915_screen_transport(screen);
+   m->stream.io = fri915_screen_transport(screen);
    memset(m->matrices, 16, sizeof(m->matrices));
-   if (media_programs_create(&m->info, m->io->pci_id) && write_programs(m)) return m;
+   if (media_programs_create(&m->info, m->stream.io->pci_id) && write_programs(m)) return m;
    umd_media_destroy(m);
    return NULL;
 }
@@ -118,47 +99,10 @@ struct umd_media *umd_media_create(struct umd_runtime *rt, struct pipe_screen *s
 void umd_media_destroy(struct umd_media *m)
 {
    if (!m) return;
-   umd_memory_destroy(m->programs);
-   for (unsigned i = 0; i < STREAMS; i++) umd_memory_destroy(m->streams[i]);
+   umd_memory_destroy(m->programs.memory);
+   umd_uploads_destroy(&m->slices);
    free(m->info.words);
    free(m);
-}
-
-/* Copies the slices to memory that the chip can read. */
-static struct umd_memory *upload(struct umd_media *m, const uint8_t *data, unsigned bytes)
-{
-   const unsigned i = m->next;
-   m->next = (i + 1) % STREAMS;
-   if (m->sizes[i] < bytes) {
-      umd_memory_destroy(m->streams[i]);
-      m->sizes[i] = align(bytes + bytes / 2, 65536);
-      m->streams[i] = umd_memory_create(m->screen, m->sizes[i], 4096, m->rt, NULL);
-      if (!m->streams[i]) m->sizes[i] = 0;
-   }
-   void *to = m->streams[i] ? umd_memory_map(m->streams[i], true) : NULL;
-   if (!to) return NULL;
-   memcpy(to, data, bytes);
-   umd_memory_unmap(m->streams[i]);
-   return m->streams[i];
-}
-
-/* Windows wants every allocation only once. */
-static unsigned slot_of(struct umd_media *m, struct umd_memory *memory, bool write)
-{
-   const i915_handle handle = umd_memory_handle(memory);
-   unsigned i = 0;
-   while (i < m->nr_handles && m->handles[i] != handle) i++;
-   if (i == m->nr_handles) {
-      m->handles[m->nr_handles++] = handle;
-      m->written[i] = 0;
-   }
-   m->written[i] |= write;
-   return i;
-}
-
-static void reloc(struct umd_media *m, unsigned word, unsigned buffer, unsigned offset, bool write)
-{
-   m->relocs[m->nr_relocs++] = (struct i915_reloc){word, buffer, offset, write};
 }
 
 /* The three planes of a picture as surfaces of single bytes. A field of the picture has every other row. */
@@ -166,22 +110,22 @@ static void surfaces(struct umd_media *m, unsigned base, unsigned index, struct 
                      unsigned structure)
 {
    const struct umd_yuv_planes p = umd_yuv_planes(yuv);
-   const unsigned slot = slot_of(m, umd_yuv_memory(yuv), write);
+   const unsigned slot = umd_stream_slot(&m->stream, umd_yuv_memory(yuv), write);
    const uint32_t field = structure == IGFX_VIDEO_FRAME ? 0 : 1 << 12 | (structure == IGFX_VIDEO_BOTTOM) << 11;
    for (unsigned i = 0; i < 3; i++) {
-      uint32_t *w = m->words + base + (SURFACE_STATES + (index + i) * SURFACE_STRIDE) / 4;
+      uint32_t *w = m->stream.words + base + (SURFACE_STATES + (index + i) * SURFACE_STRIDE) / 4;
       const unsigned width = p.pitch >> !!i, height = rows >> !!i >> (structure != IGFX_VIDEO_FRAME);
-      m->words[base + BINDING_TABLE / 4 + index + i] = SURFACE_STATES + (index + i) * SURFACE_STRIDE;
+      m->stream.words[base + BINDING_TABLE / 4 + index + i] = SURFACE_STATES + (index + i) * SURFACE_STRIDE;
       w[0] = 1u << 29 /* 2D */ | 0x142 << 18 /* R8_SINT */ | field;
       w[2] = (height - 1) << 19 | (width - 1) << 6;
       w[3] = (p.pitch - 1) << 3;
-      reloc(m, w + 1 - m->words, slot, p.offset[i], write);
+      umd_stream_reloc(&m->stream, w + 1 - m->stream.words, slot, p.offset[i], write);
    }
 }
 
 static void tables(struct umd_media *m, unsigned base, const struct umd_media_picture *p)
 {
-   uint32_t *w = m->words + base;
+   uint32_t *w = m->stream.words + base;
    memset(w, 0, STATE_BYTES);
 
    w[PICTURE_STATE / 4] = (p->elements & 0xffc0) | (p->codes >> 12) << 16 | (p->codes >> 8 & 15) << 20 |
@@ -192,12 +136,12 @@ static void tables(struct umd_media *m, unsigned base, const struct umd_media_pi
 
    w[UNIT_STATE / 4] = 1 << 7; /* There is a state for the picture. */
    w[UNIT_STATE / 4 + 1] = 1 << 3 /* Variable-length codes */ | ENTRIES << 9 | (ENTRY_LINES - 1) << 16 | (ENTRIES - 1) << 25;
-   reloc(m, base + UNIT_STATE / 4 + 2, I915_BUFFER_STATE, DESCRIPTORS, false);
+   umd_stream_reloc(&m->stream, base + UNIT_STATE / 4 + 2, I915_BUFFER_STATE, DESCRIPTORS, false);
 
-   const unsigned programs = slot_of(m, m->programs, false);
+   const unsigned programs = umd_stream_slot(&m->stream, m->programs.memory, false);
    for (unsigned i = 0; i < MEDIA_PROGRAMS; i++) {
       const unsigned at = DESCRIPTORS / 4 + i * 4;
-      reloc(m, base + at, programs, m->info.start[i] | 15 /* 256 registers */, false);
+      umd_stream_reloc(&m->stream, base + at, programs, m->info.start[i] | 15 /* 256 registers */, false);
       w[at + 1] = (MEDIA_CONSTANTS / 32) << 26;
       w[at + 3] = BINDING_TABLE;
    }
@@ -232,31 +176,30 @@ static bool submit(struct umd_media *m, const struct umd_media_picture *p, struc
    };
    _Static_assert(ARRAY_SIZE(setup) <= SETUP_WORDS, "room for the setup");
    _Static_assert(ENTRIES * ENTRY_LINES <= BUFFER_LINES - MEDIA_CONSTANTS / 64, "room in the buffer of the chip");
-   m->nr_relocs = m->nr_handles = 0;
-   memcpy(m->words, setup, sizeof(setup));
-   reloc(m, 10, I915_BUFFER_STATE, 1, false);
-   reloc(m, 20, I915_BUFFER_STATE, PICTURE_STATE | 1, false);
-   reloc(m, 21, I915_BUFFER_STATE, UNIT_STATE, false);
-   reloc(m, 25, I915_BUFFER_STATE, CONSTANTS | (MEDIA_CONSTANTS / 64 - 1), false);
+   umd_stream_start(&m->stream);
+   memcpy(m->stream.words, setup, sizeof(setup));
+   umd_stream_reloc(&m->stream, 10, I915_BUFFER_STATE, 1, false);
+   umd_stream_reloc(&m->stream, 20, I915_BUFFER_STATE, PICTURE_STATE | 1, false);
+   umd_stream_reloc(&m->stream, 21, I915_BUFFER_STATE, UNIT_STATE, false);
+   umd_stream_reloc(&m->stream, 25, I915_BUFFER_STATE, CONSTANTS | (MEDIA_CONSTANTS / 64 - 1), false);
 
    unsigned n = ARRAY_SIZE(setup);
-   const unsigned data = slot_of(m, stream, false);
+   const unsigned data = umd_stream_slot(&m->stream, stream, false);
    for (unsigned i = 0; i < count; i++) {
       const struct umd_media_slice *s = &slices[i];
       const unsigned skip = s->macroblock_bit / 8;
-      reloc(m, n + 3, data, s->location + skip, false);
-      m->words[n++] = 0x71000004; /* MEDIA_OBJECT */
-      m->words[n++] = 0;
-      m->words[n++] = s->bits / 8 - skip;
-      m->words[n++] = 0;
-      m->words[n++] = (uint32_t)s->x << 24 | (uint32_t)s->y << 16 | 127 << 8 | (s->macroblock_bit & 7);
-      m->words[n++] = (uint32_t)s->scale << 24;
+      umd_stream_reloc(&m->stream, n + 3, data, s->location + skip, false);
+      m->stream.words[n++] = 0x71000004; /* MEDIA_OBJECT */
+      m->stream.words[n++] = 0;
+      m->stream.words[n++] = s->bits / 8 - skip;
+      m->stream.words[n++] = 0;
+      m->stream.words[n++] = (uint32_t)s->x << 24 | (uint32_t)s->y << 16 | 127 << 8 | (s->macroblock_bit & 7);
+      m->stream.words[n++] = (uint32_t)s->scale << 24;
    }
-   m->words[n++] = 0x02000000; /* MI_FLUSH */
-   m->words[n++] = 0x69040000; /* PIPELINE_SELECT */
+   m->stream.words[n++] = 0x02000000; /* MI_FLUSH */
+   m->stream.words[n++] = 0x69040000; /* PIPELINE_SELECT */
    tables(m, n, p);
-   return m->io->submit_state(m->io->device, m->words, n, STATE_BYTES / 4, m->relocs, m->nr_relocs, m->handles, m->written,
-                              m->nr_handles) != 0;
+   return umd_stream_submit(&m->stream, n, STATE_BYTES / 4);
 }
 
 bool umd_media_decode(struct umd_media *m, const struct umd_media_picture *p, const struct umd_media_slice *slices,
@@ -272,7 +215,7 @@ bool umd_media_decode(struct umd_media *m, const struct umd_media_picture *p, co
          return false;
       }
    }
-   struct umd_memory *stream = write_programs(m) ? upload(m, data, bytes) : NULL;
+   struct umd_memory *stream = write_programs(m) ? umd_upload(&m->slices, m->rt, m->screen, data, bytes) : NULL;
    if (!stream) return false;
    for (unsigned i = 0; i < count; i += MAX_SLICES)
       if (!submit(m, p, stream, slices + i, MIN2(count - i, MAX_SLICES))) return false;

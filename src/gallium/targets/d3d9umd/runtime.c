@@ -17,7 +17,7 @@ _Static_assert(sizeof(struct i915_reloc) == sizeof(IGFX_EXEC_RELOC), "relocation
 _Static_assert(I915_MAX_WORDS == IGFX_EXEC_MAX_WORDS && I915_MAX_RELOCS == IGFX_EXEC_MAX_RELOCS &&
                I915_MAX_BUFFERS == IGFX_EXEC_MAX_BUFFERS, "stream limits");
 _Static_assert(I915_MAX_STATE_WORDS == IGFX_EXEC_STATE_MAX_WORDS && I915_MAX_STATE_RELOCS == IGFX_EXEC_STATE_MAX_RELOCS &&
-               I915_MAX_STATE_BUFFERS == IGFX_EXEC_STATE_MAX_BUFFERS, "limits of streams with tables");
+               I915_MAX_STATE_BUFFERS == IGFX_EXEC_STATE_MAX_BUFFERS && I915_BITSTREAM_START == IGFX_EXEC_BITSTREAM_START, "limits of streams with tables");
 
 #define STILL_DRAWING ((HRESULT)0x8876021cL)
 
@@ -331,9 +331,9 @@ static bool render(struct umd_runtime *r, unsigned version, const uint32_t *word
    a.CommandLength = sizeof(head) + count * sizeof(*words) + nr_relocs * sizeof(*relocs) + bytes;
    a.NumAllocations = nr_handles + 1; /* The fence comes last */
    a.hContext = ctx->hContext;
-   const bool tables = version == IGFX_EXEC_STATE_VERSION;
-   if (!count || count > (tables ? I915_MAX_STATE_WORDS : I915_MAX_WORDS) ||
-       nr_relocs > (tables ? I915_MAX_STATE_RELOCS : I915_MAX_RELOCS) ||
+   const bool tables = version == IGFX_EXEC_STATE_VERSION, bitstream = version == IGFX_EXEC_BITSTREAM_VERSION;
+   if (!count || count > (tables ? I915_MAX_STATE_WORDS : bitstream ? I915_MAX_STATE_PART : I915_MAX_WORDS) ||
+       nr_relocs > (tables || bitstream ? I915_MAX_STATE_RELOCS : I915_MAX_RELOCS) ||
        a.CommandLength > ctx->CommandBufferSize || a.NumAllocations > ctx->AllocationListSize) {
       umd_log("Stream too large: %u words, %u relocations, %u buffers", count, nr_relocs, nr_handles);
       return false;
@@ -386,6 +386,13 @@ static int submit_state(void *ptr, const uint32_t *words, unsigned commands, uns
       render(ptr, IGFX_EXEC_STATE_VERSION, words, commands + state_words, relocs, nr_relocs,
              &tables, sizeof(tables), handles, written, nr_handles) :
       render(ptr, IGFX_EXEC_VERSION, words, commands, relocs, nr_relocs, NULL, 0, handles, written, nr_handles);
+}
+
+static int submit_bitstream(void *ptr, const uint32_t *words, unsigned count,
+                            const struct i915_reloc *relocs, unsigned nr_relocs,
+                            const i915_handle *handles, const uint8_t *written, unsigned nr_handles)
+{
+   return render(ptr, IGFX_EXEC_BITSTREAM_VERSION, words, count, relocs, nr_relocs, NULL, 0, handles, written, nr_handles);
 }
 
 bool umd_runtime_decode(struct umd_runtime *r, const uint32_t *words, unsigned count, const IGFX_EXEC_VIDEO *video,
@@ -530,6 +537,7 @@ umd_runtime_open(HANDLE device, const D3DDDI_DEVICECALLBACKS *cb,
       .tiles = (info->Features & IGFX_FEATURE_TILES) != 0, .alloc = alloc, .release = release,
       .lock = lock, .unlock = unlock, .idle = idle, .submit = submit, .submit_state = submit_state, .wait = wait,
       .close = close_device,
+      .submit_bitstream = info->Features & IGFX_FEATURE_BITSTREAM ? submit_bitstream : NULL,
    };
    return r;
 }

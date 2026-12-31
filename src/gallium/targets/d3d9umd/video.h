@@ -7,7 +7,7 @@ struct umd_memory;
 struct pipe_context;
 struct pipe_screen;
 
-/* YUV surfaces, MPEG-2 motion compensation and video processors (DXVA 2).
+/* YUV surfaces, decoders for MPEG-2 and H.264, and video processors (DXVA 2).
  * Needs ddi.h, like runtime.h. */
 
 /* ---- Surfaces ---- */
@@ -20,7 +20,8 @@ bool umd_yuv_format(D3DDDIFORMAT format);
 struct umd_yuv *umd_yuv_create(struct umd_runtime *, struct pipe_screen *, D3DDDIFORMAT, unsigned width,
                                unsigned height, bool overlay);
 struct umd_memory *umd_yuv_memory(const struct umd_yuv *);
-/* Where Y, U, and V of an IMC3 surface begin. All of them have the same pitch. */
+/* Where Y, U, and V of an IMC3 surface begin. All of them have the same pitch. In an NV12 surface, the place of V is the
+ * one of the pairs of U and V. */
 struct umd_yuv_planes { unsigned offset[3], pitch; };
 struct umd_yuv_planes umd_yuv_planes(const struct umd_yuv *);
 /* Where the display finds the picture */
@@ -59,6 +60,10 @@ void umd_decoder_surfaces(struct umd_decoder *, struct umd_yuv *const *, unsigne
 void umd_decoder_begin(struct umd_decoder *);
 void umd_decoder_forget(struct umd_decoder *, const struct umd_yuv *);
 HRESULT umd_decoder_execute(struct umd_decoder *, const struct umd_decode_data *, unsigned count);
+/* The picture is complete. */
+HRESULT umd_decoder_end(struct umd_decoder *);
+/* Functions beyond decoding. The only one so far tells which pictures of H.264 are done. */
+HRESULT umd_decoder_extension(struct umd_decoder *, unsigned function, void *out, unsigned bytes);
 
 /* ---- Drawing ---- */
 
@@ -86,8 +91,10 @@ HRESULT umd_blender_turn(struct umd_blender *, const struct umd_picture *target,
 
 /* ---- Capabilities ---- */
 
-/* What the chip does of MPEG-2: nothing, motion compensation, or everything from the slices on */
-enum umd_mpeg2 { UMD_MPEG2_NONE, UMD_MPEG2_MOTION, UMD_MPEG2_SLICES };
+/* What the chip can decode. Of MPEG-2, it does either the motion compensation or everything from the slices on. */
+enum { UMD_MPEG2_MOTION = 1, UMD_MPEG2_SLICES = 2, UMD_H264 = 4 };
 
 /* False if the question is about something else */
-bool umd_video_caps(const D3DDDIARG_GETCAPS *arg, enum umd_mpeg2);
+bool umd_video_caps(const D3DDDIARG_GETCAPS *arg, unsigned decoders);
+/* The format of the surfaces for a decoder, or D3DDDIFMT_UNKNOWN if it is not one of these */
+D3DDDIFORMAT umd_decoder_format(const GUID *, unsigned decoders);
