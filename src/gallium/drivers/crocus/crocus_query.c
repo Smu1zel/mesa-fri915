@@ -372,11 +372,27 @@ settle_queries(struct crocus_batch *batch)
 static uint64_t
 crocus_raw_timestamp_delta(uint64_t time0, uint64_t time1)
 {
-   if (time0 > time1) {
+   if (GFX_VERx10 != 45 && time0 > time1) {
       return (1ULL << TIMESTAMP_BITS) + time1 - time0;
    } else {
       return time1 - time0;
    }
+}
+
+static uint64_t
+crocus_raw_timestamp_to_ns(const struct intel_device_info *devinfo,
+                           uint64_t raw)
+{
+   /* G45 PRM, Vol 1a, section 8.16.11: bits 63:20 of TIMESTAMP count quarters
+    * of a nanosecond, and all of them are valid. The PRM says this only about
+    * GM45 and describes another unit for the desktop chips, but a Q45 counts
+    * in the same way.
+    */
+   if (GFX_VERx10 == 45)
+      return raw >> 22;
+
+   return intel_device_info_timebase_scale(devinfo, raw) &
+          ((1ull << TIMESTAMP_BITS) - 1);
 }
 
 static bool
@@ -414,13 +430,11 @@ calculate_result_on_cpu(const struct intel_device_info *devinfo,
    case PIPE_QUERY_TIMESTAMP:
    case PIPE_QUERY_TIMESTAMP_DISJOINT:
       /* The timestamp is the single starting snapshot. */
-      q->result = intel_device_info_timebase_scale(devinfo, q->map->start);
-      q->result &= (1ull << TIMESTAMP_BITS) - 1;
+      q->result = crocus_raw_timestamp_to_ns(devinfo, q->map->start);
       break;
    case PIPE_QUERY_TIME_ELAPSED:
       q->result = crocus_raw_timestamp_delta(q->map->start, q->map->end);
-      q->result = intel_device_info_timebase_scale(devinfo, q->result);
-      q->result &= (1ull << TIMESTAMP_BITS) - 1;
+      q->result = crocus_raw_timestamp_to_ns(devinfo, q->result);
       break;
    case PIPE_QUERY_SO_OVERFLOW_PREDICATE:
       q->result = stream_overflowed((void *) q->map, q->index);
