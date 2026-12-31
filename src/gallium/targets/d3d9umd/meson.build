@@ -18,7 +18,7 @@ umd_name = host_machine.cpu_family() == 'x86_64' ? 'igfxumd64' : 'igfxumd32'
 
 libigfxumd = shared_library(
   umd_name,
-  ['umd.c', 'runtime.c', 'memory.c', 'video.c', 'decoder.c', 'mpeg2.c', 'media.c', 'media_programs.c', 'stream.c', 'h264.c', 'vc1.c', 'vc1_programs.c', 'vc1_header.c', 'vc1_macroblocks.c', 'overlay.c', 'vsync.c', i915wddm_affinity, umd_version],
+  ['umd.c', 'runtime.c', 'memory.c', 'video.c', 'film.c', 'decoder.c', 'mpeg2.c', 'media.c', 'media_programs.c', 'stream.c', 'h264.c', 'vc1.c', 'vc1_programs.c', 'vc1_header.c', 'vc1_macroblocks.c', 'overlay.c', 'vsync.c', i915wddm_affinity, umd_version],
   vs_module_defs : umd_name + '.def',
   include_directories : [
     inc_d3d9, inc_include, inc_src, inc_gallium, inc_gallium_aux,

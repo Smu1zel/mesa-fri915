@@ -12,9 +12,16 @@ struct fri915_video_colors {
    float hue; // In degrees
 };
 
-// Follows changes within half a second, so it has to be called for every picture. A program that
-// shows videos may call it from any thread.
+// Filters for videos, from 0 for none to 1
+struct fri915_video_filters {
+   float noise, sharpness;
+   bool film; // Look for film in interlaced videos
+};
+
+// These follow changes within half a second, so they have to be called for every picture. A program
+// that shows videos may call them from any thread.
 struct fri915_video_colors fri915_video_colors(void);
+struct fri915_video_filters fri915_video_filters(void);
 
 enum fri915_vsync { FRI915_VSYNC_PROGRAM, FRI915_VSYNC_OFF, FRI915_VSYNC_ON, FRI915_VSYNC_COUNT };
 

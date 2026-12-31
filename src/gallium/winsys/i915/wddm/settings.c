@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Reads the settings of the control panel from HKEY_LOCAL_MACHINE\SOFTWARE\Fri915:
 //
-//   Video                       Brightness, Contrast, Hue, Saturation
+//   Video                       Brightness, Contrast, Hue, Saturation, Noise, Sharpness, Film
 //   3D                          VSync, Anisotropy, for all programs
 //   3D\Programs\<name>.exe      The same for one program. A missing value is that for all programs.
 //
@@ -29,36 +29,49 @@ static int read_number(HKEY key, const WCHAR *name, int low, int high, int other
    return (int)value;
 }
 
-struct fri915_video_colors fri915_video_colors(void)
+struct video_settings {
+   struct fri915_video_colors colors;
+   struct fri915_video_filters filters;
+};
+
+static struct video_settings video_settings(void)
 {
    enum { INTERVAL = 500 }; // Milliseconds. Often enough for a slider that somebody moves
+   static const struct video_settings plain = {{.contrast = 1, .saturation = 1}, {.film = true}};
    static SRWLOCK guard = SRWLOCK_INIT;
-   static struct fri915_video_colors colors = {.contrast = 1, .saturation = 1};
+   static struct video_settings settings;
    static DWORD last;
    static bool known;
    AcquireSRWLockExclusive(&guard);
    const DWORD now = GetTickCount();
+   if (!known) settings = plain;
    if (!known || now - last >= INTERVAL) {
       HKEY key;
       const LONG error = open_key(SETTINGS_KEY L"\\Video", &key);
       if (!error) {
-         colors.brightness = read_number(key, L"Brightness", -100, 100, 0);
-         colors.contrast = read_number(key, L"Contrast", 0, 200, 100) / 100.0f;
-         colors.hue = read_number(key, L"Hue", -90, 90, 0);
-         colors.saturation = read_number(key, L"Saturation", 0, 200, 100) / 100.0f;
+         settings.colors.brightness = read_number(key, L"Brightness", -100, 100, 0);
+         settings.colors.contrast = read_number(key, L"Contrast", 0, 200, 100) / 100.0f;
+         settings.colors.hue = read_number(key, L"Hue", -90, 90, 0);
+         settings.colors.saturation = read_number(key, L"Saturation", 0, 200, 100) / 100.0f;
+         settings.filters.noise = read_number(key, L"Noise", 0, 100, 0) / 100.0f;
+         settings.filters.sharpness = read_number(key, L"Sharpness", 0, 100, 0) / 100.0f;
+         settings.filters.film = read_number(key, L"Film", 0, 1, 1);
          RegCloseKey(key);
       } else if (error == ERROR_FILE_NOT_FOUND) {
-         colors = (struct fri915_video_colors){.contrast = 1, .saturation = 1};
+         settings = plain;
       }
       // Any other error is most likely a web browser that has given up its rights by now. It
       // keeps what it could read before.
       last = now;
       known = true;
    }
-   const struct fri915_video_colors result = colors;
+   const struct video_settings result = settings;
    ReleaseSRWLockExclusive(&guard);
    return result;
 }
+
+struct fri915_video_colors fri915_video_colors(void) { return video_settings().colors; }
+struct fri915_video_filters fri915_video_filters(void) { return video_settings().filters; }
 
 static void read_3d(const WCHAR *path, struct fri915_3d_settings *s)
 {

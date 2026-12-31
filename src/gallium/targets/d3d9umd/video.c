@@ -14,6 +14,7 @@
 #include <initguid.h>
 #include "ddi.h"
 #include "memory.h"
+#include "film.h"
 #include "video.h"
 
 #include "pipe/p_context.h"
@@ -270,10 +271,26 @@ void umd_yuv_fill_memory(D3DDDIFORMAT format, struct umd_pixels dst, const RECT 
 /* How the first shader instructions put Y, U, V and alpha into the first register */
 enum source { PLANAR, SEMI_PLANAR, PACKED_YUYV, PACKED_UYVY, WHOLE, PALETTE, SOURCES };
 
+/* The frames that the adaptive deinterlacer watches for film. The GPU counts in the background, so the results of a frame arrive a few frames
+ * later. */
+enum { MEASURES = 4, WAITING = 8 };
+struct watcher {
+   struct umd_film film;
+   struct pipe_resource *probe; /* Has a pixel for every sample that is compared. Nobody looks at the pixels. */
+   void *fs[2];                 /* For Y in the first or in the last component */
+   struct { struct pipe_query *queries[MEASURES]; unsigned number; } waiting[WAITING];
+   unsigned begin, count;       /* Of those that wait, in a ring */
+   /* The last frame. Its number comes from the time, because a program may leave out some. */
+   REFERENCE_TIME start;
+   unsigned number, part, width, height;
+};
+
 struct umd_blender {
    struct pipe_screen *screen;
    struct pipe_context *pipe;
-   void *vs, *fs[SOURCES], *field_fs[SOURCES], *elements, *raster, *depth, *opaque, *blend, *nearest, *linear;
+   bool filters;
+   struct watcher watcher;
+   void *vs, *fs[SOURCES], *filter_fs[SOURCES], *field_fs[SOURCES], *elements, *raster, *depth, *opaque, *blend, *nearest, *linear;
    struct umd_yuv *frame; /* The last one of the adaptive deinterlacer */
    void *pack_fs;
    struct pipe_resource *sheet; /* A picture on its way to YUY2, as Y, U, V in red, green and blue */
@@ -328,17 +345,52 @@ static void *compile(struct pipe_context *pipe, const char *text)
    return pipe->create_fs_state(pipe, &state);
 }
 
-static void *shader(struct pipe_context *pipe, enum source source)
+/* Changes Y by its four neighbors. Those that differ only a little pull it towards them, which removes noise but keeps edges. For the
+ * sharpness, it moves away from the mean of them. Small differences do not count, since that would bring back the noise, and large ones are
+ * limited, because they would leave a bright line along edges. */
+static const char *const filter =
+   "MOV TEMP[1].xy, IN[2].zwww\n"
+   "MOV TEMP[2].xy, IN[3].zwww\n"
+   "TEX TEMP[1], TEMP[1], SAMP[0], 2D\n"
+   "TEX TEMP[2], TEMP[2], SAMP[0], 2D\n"
+   "TEX TEMP[3], IN[2], SAMP[0], 2D\n"
+   "TEX TEMP[4], IN[3], SAMP[0], 2D\n"
+   "MOV TEMP[1].x, TEMP[1].%s\n"
+   "MOV TEMP[1].y, TEMP[2].%s\n"
+   "MOV TEMP[1].z, TEMP[3].%s\n"
+   "MOV TEMP[1].w, TEMP[4].%s\n"
+   "ADD TEMP[1], TEMP[1], -TEMP[0].xxxx\n"
+   "MAX TEMP[2], TEMP[1], -TEMP[1]\n"
+   "MAD_SAT TEMP[2], -TEMP[2], CONST[0][4].xxxx, IMM[0].xxxx\n"
+   "MUL TEMP[2], TEMP[2], TEMP[1]\n"
+   "DP4 TEMP[2].x, TEMP[2], CONST[0][4].yyyy\n"
+   "DP4 TEMP[3].x, TEMP[1], IMM[1].xxxx\n"
+   "MAX TEMP[3].y, TEMP[3].xxxx, -TEMP[3].xxxx\n"
+   "ADD TEMP[3].y, TEMP[3].yyyy, -CONST[0][4].wwww\n"
+   "MAX TEMP[3].y, TEMP[3].yyyy, IMM[0].yyyy\n"
+   "MIN TEMP[3].y, TEMP[3].yyyy, CONST[0][3].zzzz\n"
+   "CMP TEMP[3].x, TEMP[3].xxxx, TEMP[3].yyyy, -TEMP[3].yyyy\n"
+   "MAD TEMP[2].x, TEMP[3].xxxx, CONST[0][4].zzzz, TEMP[2].xxxx\n"
+   "ADD TEMP[0].x, TEMP[0].xxxx, TEMP[2].xxxx\n";
+enum { SMALLEST_EDGE = 2, LARGEST_EDGE = 16 }; /* For the sharpness, out of 255 */
+enum { LARGEST_NOISE = 16 };
+
+/* Where Y is in the first texture */
+static const char *luma_of(enum source source) { return source == PACKED_UYVY ? "wwww" : "xxxx"; }
+
+static void *shader(struct pipe_context *pipe, enum source source, bool filtered)
 {
    static const char head[] =
       "FRAG\n"
       "DCL IN[0], GENERIC[0], LINEAR\n"
       "DCL IN[1], GENERIC[1], LINEAR\n"
+      "%s"
       "DCL OUT[0], COLOR\n"
       "DCL SAMP[0..2]\n"
       "DCL CONST[0][0..4]\n"
-      "DCL TEMP[0..3]\n"
-      "IMM[0] FLT32 {1.0, 0.0, 0.0, 0.0}\n";
+      "DCL TEMP[0..4]\n"
+      "IMM[0] FLT32 {1.0, 0.0, 0.0, 0.0}\n"
+      "IMM[1] FLT32 {0.25, 0.0, 0.0, 0.0}\n";
    /* Rows of the color matrix. The third one weighs the alpha of the sample and a constant. */
    static const char tail[] =
       "MOV TEMP[3].xyz, TEMP[0].xyzz\n"
@@ -349,8 +401,14 @@ static void *shader(struct pipe_context *pipe, enum source source)
       "MAD TEMP[1].w, TEMP[0].wwww, CONST[0][3].xxxx, CONST[0][3].yyyy\n"
       "MOV_SAT OUT[0], TEMP[1]\n"
       "END\n";
-   char text[2000];
-   snprintf(text, sizeof(text), "%s%s%s", head, fetch[source], tail);
+   char text[4000];
+   unsigned n = snprintf(text, sizeof(text), head, filtered ? "DCL IN[2], GENERIC[2], LINEAR\nDCL IN[3], GENERIC[3], LINEAR\n" : "");
+   n += snprintf(text + n, sizeof(text) - n, "%s", fetch[source]);
+   if (filtered) {
+      const char *const y = luma_of(source);
+      n += snprintf(text + n, sizeof(text) - n, filter, y, y, y, y);
+   }
+   snprintf(text + n, sizeof(text) - n, "%s", tail);
    return compile(pipe, text);
 }
 
@@ -375,13 +433,42 @@ static void *pack_shader(struct pipe_context *pipe)
       "END\n");
 }
 
+/* Counts samples that differ, since only those become pixels. That is the case if the third texture is brighter or darker than both others. The
+ * same texture twice gives the difference to it, and the rows above and below in the other field show whether both fields make a comb. */
+static void *probe_shader(struct pipe_context *pipe, bool last)
+{
+   const char *const y = last ? "wwww" : "xxxx";
+   char text[1000];
+   snprintf(text, sizeof(text),
+      "FRAG\n"
+      "DCL IN[0], GENERIC[0], LINEAR\n"
+      "DCL IN[1], GENERIC[1], LINEAR\n"
+      "DCL IN[2], GENERIC[2], LINEAR\n"
+      "DCL OUT[0], COLOR\n"
+      "DCL SAMP[0..2]\n"
+      "DCL CONST[0][0]\n"
+      "DCL TEMP[0..2]\n"
+      "TEX TEMP[0], IN[0], SAMP[0], 2D\n"
+      "TEX TEMP[1], IN[1], SAMP[1], 2D\n"
+      "TEX TEMP[2], IN[2], SAMP[2], 2D\n"
+      "ADD TEMP[0].x, TEMP[2].%s, -TEMP[0].%s\n"
+      "ADD TEMP[0].y, TEMP[2].%s, -TEMP[1].%s\n"
+      "MAD TEMP[0], TEMP[0].xxxx, TEMP[0].yyyy, -CONST[0][0].xxxx\n"
+      "KILL_IF TEMP[0]\n"
+      "MOV OUT[0], CONST[0][0]\n"
+      "END\n", y, y, y, y);
+   return compile(pipe, text);
+}
+
 /* Calculates the rows between those of a field. Where neither field has changed since the
  * picture before, the other field has them. Elsewhere they are the mean of the rows above and
- * below. The textures are this field and the other one of this picture, then of the one before. */
+ * below. The textures are this field and the other one of this picture, then of the one before.
+ * In film, the other field also has the rows where something has changed, unless it does not fit
+ * between those above and below, as with a text that somebody has added to the video. */
 static void *field_shader(struct pipe_context *pipe, enum source source)
 {
    const unsigned nr = source == PLANAR ? 3 : source == WHOLE ? 1 : 2;
-   const char *const y = source == PACKED_UYVY ? "wwww" : "xxxx";
+   const char *const y = luma_of(source);
    static const char *const uv[] = {
       [SEMI_PLANAR] = "xwww", [PACKED_YUYV] = "ywww", [PACKED_UYVY] = "zxxx", [WHOLE] = "yzzz",
    };
@@ -392,7 +479,7 @@ static void *field_shader(struct pipe_context *pipe, enum source source)
 #define ADD(...) n += snprintf(text + n, sizeof(text) - n, __VA_ARGS__)
    ADD("FRAG\n");
    for (unsigned i = 0; i < COORDS; i++) ADD("DCL IN[%u], GENERIC[%u], LINEAR\n", i, i);
-   ADD("DCL OUT[0], COLOR\nDCL SAMP[0..%u]\nDCL CONST[0][0]\nDCL TEMP[0..15]\nIMM[0] FLT32 {1.0, 0.5, 0.0, 0.0}\n", 4 * nr - 1);
+   ADD("DCL OUT[0], COLOR\nDCL SAMP[0..%u]\nDCL CONST[0][0..1]\nDCL TEMP[0..15]\nIMM[0] FLT32 {1.0, 0.5, 0.0, 0.0}\n", 4 * nr - 1);
    for (unsigned i = 0; i < ARRAY_SIZE(luma); i++)
       ADD("TEX TEMP[%u], IN[%u], SAMP[%u], 2D\n", luma[i].to, luma[i].place, luma[i].field * nr);
    for (unsigned i = 0; i < ARRAY_SIZE(chroma); i++)
@@ -416,6 +503,12 @@ static void *field_shader(struct pipe_context *pipe, enum source source)
        "MAX TEMP[14].xy, TEMP[14].xyyy, TEMP[14].zwww\n"
        "MAX TEMP[14].x, TEMP[14].xxxx, TEMP[14].yyyy\n"
        "MAD_SAT TEMP[14].w, TEMP[14].xxxx, CONST[0][0].xxxx, CONST[0][0].yyyy\n");
+   ADD("LRP TEMP[15].x, CONST[0][0].zzzz, TEMP[4].%s, TEMP[5].%s\n", y, y);
+   ADD("ADD TEMP[15].y, TEMP[15].xxxx, -TEMP[0].%s\n", y);
+   ADD("ADD TEMP[15].z, TEMP[15].xxxx, -TEMP[1].%s\n", y);
+   ADD("MUL TEMP[15].y, TEMP[15].yyyy, TEMP[15].zzzz\n"
+       "MAD_SAT TEMP[15].y, TEMP[15].yyyy, CONST[0][1].xxxx, CONST[0][1].yyyy\n"
+       "MUL TEMP[14].w, TEMP[14].wwww, TEMP[15].yyyy\n");
    ADD("ADD TEMP[0].x, TEMP[0].%s, TEMP[1].%s\n", y, y);
    ADD("MUL TEMP[0].x, TEMP[0].xxxx, IMM[0].yyyy\n"
        "MOV TEMP[0].yz, TEMP[6].xxyy\n");
@@ -432,12 +525,13 @@ static void *field_shader(struct pipe_context *pipe, enum source source)
    return compile(pipe, text);
 }
 
-struct umd_blender *umd_blender_create(struct pipe_screen *screen)
+struct umd_blender *umd_blender_create(struct pipe_screen *screen, bool filters)
 {
    struct umd_blender *b = calloc(1, sizeof(*b));
    if (!b) return NULL;
    struct pipe_context *pipe = b->pipe = screen->context_create(screen, NULL, 0);
    b->screen = screen;
+   b->filters = filters;
    if (!pipe) {
       free(b);
       return NULL;
@@ -493,8 +587,15 @@ void umd_blender_destroy(struct umd_blender *b)
    pipe->bind_vs_state(pipe, NULL);
    for (unsigned i = 0; i < SOURCES; i++) {
       if (b->fs[i]) pipe->delete_fs_state(pipe, b->fs[i]);
+      if (b->filter_fs[i]) pipe->delete_fs_state(pipe, b->filter_fs[i]);
       if (b->field_fs[i]) pipe->delete_fs_state(pipe, b->field_fs[i]);
    }
+   struct watcher *w = &b->watcher;
+   for (unsigned i = 0; i < 2; i++)
+      if (w->fs[i]) pipe->delete_fs_state(pipe, w->fs[i]);
+   for (unsigned i = 0; i < WAITING * MEASURES; i++)
+      if (w->waiting[i / MEASURES].queries[i % MEASURES]) pipe->destroy_query(pipe, w->waiting[i / MEASURES].queries[i % MEASURES]);
+   pipe_resource_reference(&w->probe, NULL);
    if (b->pack_fs) pipe->delete_fs_state(pipe, b->pack_fs);
    pipe_resource_reference(&b->sheet, NULL);
    umd_yuv_destroy(b->frame);
@@ -617,6 +718,7 @@ struct draw {
    bool linear, blend, centered; /* Color samples between the pixels as in MPEG-1 */
    float matrix[3][4], alpha[2]; /* Factor for the alpha of the sample, and a constant */
    const DXVADDI_AYUVSAMPLE8 *palette;
+   float noise, sharpness; /* From 0 to 1 */
 };
 
 static struct pipe_resource *new_palette(struct umd_blender *b, const DXVADDI_AYUVSAMPLE8 *entries)
@@ -715,8 +817,14 @@ static float in_field(unsigned part, float y) { return part == FRAME ? y : y / 2
 
 static void *plain_shader(struct umd_blender *b, enum source source)
 {
-   if (!b->fs[source]) b->fs[source] = shader(b->pipe, source);
+   if (!b->fs[source]) b->fs[source] = shader(b->pipe, source, false);
    return b->fs[source];
+}
+
+static void *filter_shader(struct umd_blender *b, enum source source)
+{
+   if (!b->filter_fs[source]) b->filter_fs[source] = shader(b->pipe, source, true);
+   return b->filter_fs[source];
 }
 
 /* Larger pictures take longer than a field is on the screen, which would drop frames. On Gen 4, a
@@ -725,11 +833,122 @@ static void *plain_shader(struct umd_blender *b, enum source source)
  * ones. Programs use the simple processor for these instead. */
 static bool can_weave(unsigned width, unsigned height) { return width <= 768 && height <= 576; }
 
+/* ---- Film ---- */
+
+/* The threshold belongs to the square of a difference, which is out of 255. */
+static float squared(float difference) { return difference * difference / (255.0f * 255); }
+
+/* Takes the results that are ready, the oldest first. */
+static void read_measures(struct umd_blender *b, unsigned samples)
+{
+   struct watcher *w = &b->watcher;
+   for (; w->count; w->count--, w->begin = (w->begin + 1) % WAITING) {
+      unsigned n[MEASURES];
+      for (unsigned i = 0; i < MEASURES; i++) {
+         union pipe_query_result result;
+         if (!b->pipe->get_query_result(b->pipe, w->waiting[w->begin].queries[i], false, &result)) return;
+         n[i] = result.u64;
+      }
+      const struct umd_film_counts counts = {{n[0], n[1]}, n[2], n[3]};
+      umd_film_add(&w->film, w->waiting[w->begin].number, &counts, samples);
+   }
+}
+
+/* Lets the GPU count what umd_film_counts describes, in every fourth column and every other row of a field. */
+static bool measure(struct umd_blender *b, struct umd_yuv *now, struct umd_yuv *before, unsigned first)
+{
+   enum { COLUMNS = 4, ROWS = 2 };
+   struct watcher *w = &b->watcher;
+   const enum source source = source_of(now);
+   const unsigned second = first == TOP ? BOTTOM : TOP, slot = (w->begin + w->count) % WAITING, last = source == PACKED_UYVY;
+   const struct { struct umd_yuv *yuv; unsigned part; } fields[MEASURES][2] = {
+      {{before, first}, {now, first}}, {{before, second}, {now, second}}, {{now, first}, {now, second}}, {{now, first}, {before, second}},
+   };
+   if (!w->fs[last] && !(w->fs[last] = probe_shader(b->pipe, last))) return false;
+   for (unsigned i = 0; i < MEASURES; i++) {
+      struct pipe_query **query = &w->waiting[slot].queries[i];
+      if (!*query && !(*query = b->pipe->create_query(b->pipe, PIPE_QUERY_OCCLUSION_COUNTER, 0))) return false;
+      const bool comb = i >= 2;
+      struct job j = {
+         .target = {.rgb = w->probe}, .fs = w->fs[last], .blend = b->opaque, .samplers = {b->nearest}, .nr = 3, .group = 3,
+         .constants = {{squared(comb ? 12 : 10)}},
+      };
+      j.samplers[1] = b->nearest;
+      for (unsigned k = 0; k < 3; k++)
+         if (!(j.views[k] = view_of(fields[i][k == 2].yuv, fields[i][k == 2].part, 0))) return false;
+      /* The middle of each pixel is the middle of a sample. The second field is below the first one or above it. */
+      const float width = now->width, height = j.views[2]->height0;
+      const float above = !comb ? 0 : first == TOP ? 0 : -1, below = !comb ? 0 : above + 1;
+      for (unsigned k = 0; k < 4; k++) {
+         const float x = (k & 1) * (float)(w->probe->width0 * COLUMNS) - 0.5f, y = (k >> 1) * (float)(w->probe->height0 * ROWS) - 0.5f;
+         j.v[k] = (struct vertex){{(k & 1) * 2.0f - 1, (k >> 1) * 2.0f - 1, 0.5f, 1},
+                                  {{x / width, (y + above) / height, 0, 1}, {x / width, (y + below) / height, 0, 1}, {x / width, y / height, 0, 1}}};
+      }
+      b->pipe->begin_query(b->pipe, *query);
+      run(b, &j);
+      b->pipe->end_query(b->pipe, *query);
+   }
+   w->waiting[slot].number = w->number;
+   w->count++;
+   return true;
+}
+
+/* Where the fields for this time are if the video is film. The one before has to be the last picture that this has seen. */
+static enum umd_film_source watch(struct umd_blender *b, const DXVADDI_VIDEOSAMPLE *s, const DXVADDI_VIDEOSAMPLE *old, struct umd_yuv *now,
+                                  struct umd_yuv *before, unsigned first, bool second)
+{
+   struct watcher *w = &b->watcher;
+   const REFERENCE_TIME length = s->End - s->Start, passed = s->Start - w->start;
+   if (!b->filters || length <= 0 || now->width < 64 || now->height < 64) return UMD_FILM_UNKNOWN;
+   const bool other = w->part != first || w->width != now->width || w->height != now->height;
+   if (!passed && !other) return umd_film_source(&w->film, w->number, second);
+
+   /* The program has moved to another place in the video, or shows another one. */
+   if (passed <= 0 || passed > 100 * length || other) {
+      memset(&w->film, 0, sizeof(w->film));
+      w->count = 0;
+      w->part = first;
+      w->width = now->width;
+      w->height = now->height;
+      w->number = 0;
+   } else {
+      const unsigned frames = (passed + length / 2) / length;
+      w->number += MAX2(frames, 1);
+   }
+   w->start = s->Start;
+   const unsigned columns = now->width / 4, rows = now->height / 4;
+   if (!w->probe || w->probe->width0 != columns || w->probe->height0 != rows) {
+      const struct pipe_resource t = {
+         .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_B8G8R8A8_UNORM, .width0 = columns, .height0 = rows,
+         .depth0 = 1, .array_size = 1, .usage = PIPE_USAGE_DEFAULT, .bind = PIPE_BIND_RENDER_TARGET,
+      };
+      pipe_resource_reference(&w->probe, NULL);
+      if (!(w->probe = b->screen->resource_create(b->screen, &t))) return UMD_FILM_UNKNOWN;
+   }
+   read_measures(b, columns * rows);
+   const bool next = (s->Start - old->Start + length / 2) / length == 1;
+   if (!next) return UMD_FILM_UNKNOWN;
+   if (w->count < WAITING) measure(b, now, before, first);
+   return umd_film_source(&w->film, w->number, second);
+}
+
+/* ---- Fields ---- */
+
+/* What goes into a frame: the rows of this field of a picture, and between them those of the other field. The picture before shows where
+ * something has changed. */
+struct weaving {
+   struct umd_yuv *now, *before;
+   unsigned part;
+   float own;  /* How much the other field of the same picture counts, while the rest is for that of the picture before */
+   bool film;  /* Both fields show the same time. */
+};
+
 /* A frame for the time of one field of a picture, as Y, U, V. It has the rows of this field and
  * calculates the others. Then it can be scaled like any other picture. */
-static struct umd_yuv *weave(struct umd_blender *b, struct umd_yuv *now, struct umd_yuv *before, unsigned part,
-                             const RECT *from, bool second)
+static struct umd_yuv *weave(struct umd_blender *b, const struct weaving *w, const RECT *from)
 {
+   struct umd_yuv *now = w->now, *before = w->before;
+   const unsigned part = w->part;
    const enum source source = source_of(now);
    const unsigned other = part == TOP ? BOTTOM : TOP, nr = now->f->nr_views, sx = now->f->sx, sy = now->f->sy;
    if (!can_weave(now->width, now->height)) return NULL;
@@ -739,11 +958,13 @@ static struct umd_yuv *weave(struct umd_blender *b, struct umd_yuv *now, struct 
       if (!(b->frame = umd_yuv_create(NULL, b->screen, AYUV, now->width, now->height, false))) return NULL;
    }
 
-   /* Changes up to 4 of 255 are noise, and from 20 on the rows are all interpolated. Before
-    * its second field is on the screen, a picture is between two others of that field.
+   /* Changes up to 4 of 255 are noise, and from 20 on the rows are all interpolated. In film,
+    * a row also has to be from 12 to 30 brighter or darker than those above and below.
     * Color has rows between those of its samples, brightness only if both share a texture. */
+   const float some = squared(12), all = squared(30);
    struct job j[2] = {
-      {.fs = b->field_fs[source], .nr = 4 * nr, .constants = {{255 / 16.0f, -4 / 16.0f, second ? 1 : 0.5f}}},
+      {.fs = b->field_fs[source], .nr = 4 * nr,
+       .constants = {{255 / 16.0f, -4 / 16.0f, w->own}, {w->film ? 1 / (all - some) : 0, w->film ? -some / (all - some) : 1}}},
       {.fs = plain_shader(b, source), .nr = nr, .constants = {{1}, {0, 1}, {0, 0, 1}, {0, 1}}},
    };
    if (!j[1].fs) return NULL;
@@ -784,6 +1005,7 @@ static struct umd_yuv *weave(struct umd_blender *b, struct umd_yuv *now, struct 
    }
    return b->frame;
 }
+
 /* Everything that the rectangle inside of clip shows */
 static HRESULT draw(struct umd_blender *b, const struct umd_picture *target, const RECT *clip, const struct draw *q)
 {
@@ -812,7 +1034,8 @@ static HRESULT draw(struct umd_blender *b, const struct umd_picture *target, con
          j.views[j.nr++] = palette;
       }
    }
-   if (!(j.fs = plain_shader(b, source))) {
+   const bool filtered = b->filters && yuv && source != PALETTE && (q->noise > 0 || q->sharpness > 0);
+   if (!(j.fs = filtered ? filter_shader(b, source) : plain_shader(b, source))) {
       pipe_resource_reference(&palette, NULL);
       return E_FAIL;
    }
@@ -831,11 +1054,21 @@ static HRESULT draw(struct umd_blender *b, const struct umd_picture *target, con
          {{px / u_minify(luma->width0, j.level), in_field(q->part, py) / u_minify(luma->height0, j.level), 0, 1},
           {cx / u_minify(chroma->width0, j.level), cy / u_minify(chroma->height0, j.level), 0, 1}},
       };
+      /* The neighbors on the left and on the right, and those above and below */
+      const float *own = j.v[i].coords[0], right = 1.0f / luma->width0, down = 1.0f / luma->height0;
+      memcpy(j.v[i].coords[2], (const float[]){own[0] - right, own[1], own[0] + right, own[1]}, 4 * sizeof(float));
+      memcpy(j.v[i].coords[3], (const float[]){own[0], own[1] - down, own[0], own[1] + down}, 4 * sizeof(float));
    }
 
    memcpy(j.constants, q->matrix, sizeof(q->matrix));
    memcpy(j.constants[3], q->alpha, sizeof(q->alpha));
-   memcpy(j.constants[4], (const float[]){255 / 16.0f, 0.5f / 16, 1 / 15.0f}, 3 * sizeof(float));
+   if (filtered) {
+      /* A sample and its neighbors count the same at the highest level. */
+      j.constants[3][2] = LARGEST_EDGE / 255.0f;
+      memcpy(j.constants[4], (const float[]){255.0f / LARGEST_NOISE, q->noise / 5, 1.5f * q->sharpness, SMALLEST_EDGE / 255.0f}, 4 * sizeof(float));
+   } else {
+      memcpy(j.constants[4], (const float[]){255 / 16.0f, 0.5f / 16, 1 / 15.0f}, 3 * sizeof(float));
+   }
    run(b, &j);
    pipe_resource_reference(&palette, NULL);
    return S_OK;
@@ -852,7 +1085,9 @@ static void clip_to(RECT *r, const struct umd_picture *target)
 HRESULT umd_blender_convert(struct umd_blender *b, const struct umd_picture *target, const RECT *to,
                             const struct umd_picture *source, const RECT *from, bool linear)
 {
-   struct draw q = {.source = *source, .from = *from, .to = *to, .linear = linear, .alpha = {0, 1}};
+   const struct fri915_video_filters filters = fri915_video_filters();
+   struct draw q = {.source = *source, .from = *from, .to = *to, .linear = linear, .alpha = {0, 1},
+                    .noise = filters.noise, .sharpness = filters.sharpness};
    const DXVADDI_EXTENDEDFORMAT any = {{{0}}};
    RECT clip = *to;
    clip_to(&clip, target);
@@ -984,6 +1219,8 @@ HRESULT umd_blender_run(struct umd_blender *b, const GUID *device, const struct 
    }
 
    /* A YUY2 surface becomes RGB later, and gets what the user has chosen only then. */
+   const struct fri915_video_filters user = fri915_video_filters();
+   const float noise = SATURATE(fixed(arg->NoiseFilterLuma.Level) / 100), sharpness = SATURATE(fixed(arg->DetailFilterLuma.Level) / 100);
    struct fri915_video_colors colors = chosen_colors(&arg->ProcAmpValues);
    if (yuy2)
       colors = (struct fri915_video_colors){
@@ -1004,6 +1241,10 @@ HRESULT umd_blender_run(struct umd_blender *b, const GUID *device, const struct 
          .blend = alpha || planar < 1, .centered = s->SampleFormat.VideoChromaSubsampling &&
                   !(s->SampleFormat.VideoChromaSubsampling & DXVADDI_VideoChromaSubsampling_Horizontally_Cosited),
       };
+      if (!sub) {
+         q.noise = yuy2 ? noise : MAX2(noise, user.noise);
+         q.sharpness = yuy2 ? sharpness : MAX2(sharpness, user.sharpness);
+      }
       if (!p->yuv && !p->rgb) return E_INVALIDARG;
       q.alpha[0] = alpha ? planar : 0;
       q.alpha[1] = alpha ? 0 : q.blend ? planar : whole;
@@ -1015,7 +1256,18 @@ HRESULT umd_blender_run(struct umd_blender *b, const GUID *device, const struct 
       if (old && old != p->yuv && old->f == p->yuv->f && old->width == p->yuv->width && old->height == p->yuv->height &&
           arg->pSrcSurfaces[before].Start < s->Start) {
          const unsigned early = s->SampleFormat.SampleFormat == DXVADDI_SampleFieldInterleavedEvenFirst ? TOP : BOTTOM;
-         struct umd_yuv *frame = weave(b, p->yuv, old, q.part, &s->SrcRect, q.part != early);
+         const bool second = q.part != early;
+         const enum umd_film_source film =
+            user.film && can_weave(p->yuv->width, p->yuv->height) ?
+            watch(b, s, &arg->pSrcSurfaces[before], p->yuv, old, early, second) : UMD_FILM_UNKNOWN;
+         /* Before its second field is on the screen, a picture is between two others of that field. */
+         struct weaving w = {.now = p->yuv, .before = old, .part = q.part, .own = second ? 1 : 0.5f};
+         if (film) w = (struct weaving){.now = p->yuv, .before = old, .part = early, .own = film != UMD_FILM_CROSSED, .film = true};
+         if (film == UMD_FILM_BEFORE) {
+            w.now = old;
+            w.before = p->yuv;
+         }
+         struct umd_yuv *frame = weave(b, &w, &s->SrcRect);
          if (frame) {
             q.source.yuv = frame;
             q.part = FRAME;
@@ -1041,7 +1293,7 @@ bool umd_give(const D3DDDIARG_GETCAPS *arg, const void *data, size_t bytes)
 
 bool umd_give_count(const D3DDDIARG_GETCAPS *arg, UINT n) { return umd_give(arg, &n, sizeof(n)); }
 
-bool umd_video_caps(const D3DDDIARG_GETCAPS *arg)
+bool umd_video_caps(const D3DDDIARG_GETCAPS *arg, bool filters)
 {
    static const D3DDDIFORMAT outputs[] = {D3DDDIFMT_X8R8G8B8, D3DDDIFMT_A8R8G8B8, YUY2};
    static const D3DDDIFORMAT substreams[] = {AYUV, AI44, D3DDDIFMT_A8R8G8B8};
@@ -1069,12 +1321,14 @@ bool umd_video_caps(const D3DDDIARG_GETCAPS *arg)
    case D3DDDICAPS_GETVIDEOPROCESSORCAPS: {
       const bool yuv = process && umd_yuv_format(process->VideoDesc.Format);
       const bool adaptive = process && IsEqualGUID(process->pVideoProcGuid, &adaptive_device);
+      const bool bob = process && IsEqualGUID(process->pVideoProcGuid, &DXVADDI_VideoProcBobDevice);
       const DXVADDI_VIDEOPROCESSORCAPS caps = {
          .InputPool = D3DDDIPOOL_NONLOCALVIDMEM,
          .OutputFormat = process ? process->RenderTargetFormat : D3DDDIFMT_X8R8G8B8,
          .NumBackwardRefSamples = adaptive,
-         .DeinterlaceTechnology = adaptive ? DXVADDI_DEINTERLACETECH_PIXELADAPTIVE : process && IsEqualGUID(process->pVideoProcGuid, &DXVADDI_VideoProcBobDevice) ?
-                                  DXVADDI_DEINTERLACETECH_BOBVERTICALSTRETCH : DXVADDI_DEINTERLACETECH_UNKNOWN,
+         .DeinterlaceTechnology =
+            adaptive ? DXVADDI_DEINTERLACETECH_PIXELADAPTIVE | (filters ? DXVADDI_DEINTERLACETECH_INVERSETELECINE : 0) :
+            bob ? DXVADDI_DEINTERLACETECH_BOBVERTICALSTRETCH : DXVADDI_DEINTERLACETECH_UNKNOWN,
          .ProcAmpControlCaps = yuv ? DXVADDI_PROCAMP_BRIGHTNESS | DXVADDI_PROCAMP_CONTRAST | DXVADDI_PROCAMP_HUE |
                                      DXVADDI_PROCAMP_SATURATION : DXVADDI_PROCAMP_NONE,
          .VideoProcessorOperations =
@@ -1082,7 +1336,9 @@ bool umd_video_caps(const D3DDDIARG_GETCAPS *arg)
              DXVADDI_VIDEOPROCESS_YUV2RGB | DXVADDI_VIDEOPROCESS_YUV2RGBEXTENDED) | DXVADDI_VIDEOPROCESS_STRETCHX | DXVADDI_VIDEOPROCESS_STRETCHY |
             DXVADDI_VIDEOPROCESS_ALPHABLEND | DXVADDI_VIDEOPROCESS_SUBRECTS | DXVADDI_VIDEOPROCESS_SUBSTREAMS |
             DXVADDI_VIDEOPROCESS_SUBSTREAMSEXTENDED |
-            DXVADDI_VIDEOPROCESS_PLANARALPHA,
+            DXVADDI_VIDEOPROCESS_PLANARALPHA | (yuv && filters ? DXVADDI_VIDEOPROCESS_NOISEFILTER | DXVADDI_VIDEOPROCESS_DETAILFILTER : 0),
+         .NoiseFilterTechnology = yuv && filters ? DXVADDI_NOISEFILTERTECH_UNKNOWN : DXVADDI_NOISEFILTERTECH_UNSUPPORTED,
+         .DetailFilterTechnology = yuv && filters ? DXVADDI_DETAILFILTERTECH_SHARPENING : DXVADDI_DETAILFILTERTECH_UNSUPPORTED,
       };
       return umd_give(arg, &caps, sizeof(caps));
    }
@@ -1093,6 +1349,14 @@ bool umd_video_caps(const D3DDDIARG_GETCAPS *arg)
          range = (DXVADDI_VALUERANGE){number(-100), number(100), number(0), number(0.1)};
       else if (amp && amp->ProcAmpCap == DXVADDI_PROCAMP_HUE)
          range = (DXVADDI_VALUERANGE){number(-180), number(180), number(0), number(0.1)};
+      return umd_give(arg, &range, sizeof(range));
+   }
+   case D3DDDICAPS_FILTERPROPERTYRANGE: {
+      /* Only the level can change. Programs start with the default, so that has to be no filter at all. */
+      const DXVADDI_QUERYFILTERPROPERTYRANGEINPUT *in = arg->pInfo;
+      const unsigned setting = in && filters && umd_yuv_format(in->VideoDesc.Format) ? in->FilterSetting : 0;
+      const bool level = setting == DXVADDI_NOISEFILTER_LUMALEVEL || setting == DXVADDI_DETAILFILTER_LUMALEVEL;
+      const DXVADDI_VALUERANGE range = {number(0), number(level ? 100 : 0), number(0), number(level ? 1 : 0)};
       return umd_give(arg, &range, sizeof(range));
    }
    default:

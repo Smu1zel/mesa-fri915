@@ -660,7 +660,7 @@ static HRESULT APIENTRY get_caps(HANDLE h, const D3DDDIARG_GETCAPS *arg)
       break;
    default: /* No encryption */
       if ((a->info.Features & IGFX_FEATURE_OVERLAY) && umd_overlay_caps(arg, &hr)) return hr;
-      if (!a->soft && (umd_decoder_caps(arg, decoders_of(a)) || umd_video_caps(arg))) return S_OK;
+      if (!a->soft && (umd_decoder_caps(arg, decoders_of(a)) || umd_video_caps(arg, a->info.Generation >= 4))) return S_OK;
       memset(arg->pData, 0, arg->DataSize);
       return S_OK;
    }
@@ -1612,7 +1612,7 @@ static HRESULT slow_blt(struct device *d, const D3DDDIARG_BLT *arg)
 
 static struct umd_blender *blender(struct device *d)
 {
-   if (!d->blender && d->rt) d->blender = umd_blender_create(d->screen);
+   if (!d->blender && d->rt) d->blender = umd_blender_create(d->screen, gen4(d));
    return d->blender;
 }
 

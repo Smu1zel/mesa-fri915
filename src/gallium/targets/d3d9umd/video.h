@@ -54,7 +54,8 @@ void umd_yuv_fill_memory(D3DDDIFORMAT format, struct umd_pixels dst, const RECT 
  * flushes the other context before. */
 struct umd_blender;
 
-struct umd_blender *umd_blender_create(struct pipe_screen *screen);
+/* Not every generation of the chip has been tried with the filters for noise and sharpness and with looking for film. */
+struct umd_blender *umd_blender_create(struct pipe_screen *screen, bool filters);
 void umd_blender_destroy(struct umd_blender *);
 struct pipe_context *umd_blender_context(struct umd_blender *);
 
@@ -78,5 +79,5 @@ HRESULT umd_blender_turn(struct umd_blender *, const struct umd_picture *target,
 bool umd_give(const D3DDDIARG_GETCAPS *arg, const void *data, size_t bytes);
 bool umd_give_count(const D3DDDIARG_GETCAPS *arg, UINT count);
 
-/* The capabilities that concern video processors. False if the question is about something else. */
-bool umd_video_caps(const D3DDDIARG_GETCAPS *arg);
+/* The capabilities that concern video processors, with or without the filters. False if the question is about something else. */
+bool umd_video_caps(const D3DDDIARG_GETCAPS *arg, bool filters);
