@@ -59,7 +59,7 @@ enum { COLUMNS = 0, ROWS = 8, ROUND_COLUMNS = 16, SHIFT_COLUMNS = 18, ROUND_ROWS
 /* And of VALUES. The weights are for a sample of the colors, and for the one next to it or below. */
 enum { VECTOR = 0, CHROMA_VECTOR = 4, SCRATCH = 8, WEIGHTS_X = 16, WEIGHTS_Y = 20 };
 /* And of PICTURE */
-enum { PICTURE_OVERLAP = 6, PICTURE_LIMITS = 8, PICTURE_SHIFTS = 24 };
+enum { PICTURE_OVERLAP = 6, PICTURE_LIMITS = 8, PICTURE_SHIFTS = 24, PICTURE_INTRA = 28 };
 
 /* The second step can have results from about -9200 to 41900, which do not fit into 16 bits with a sign. This is added before the
  * shift, and removed after it. It can be divided by all of the divisors. */
@@ -535,10 +535,10 @@ static void predict_directions(struct elk_codegen *p, const struct routines *r, 
    elk_ENDIF(p);
 }
 
-/* The prediction of an intra block is the middle of the range. */
+/* The prediction of an intra block is the same everywhere. */
 static void fill(struct elk_codegen *p, unsigned nr, unsigned registers)
 {
-   for (unsigned i = 0; i < registers; i++) move(p, 8, at(nr + i, 0, UD), elk_imm_ud(0x80808080));
+   for (unsigned i = 0; i < registers; i++) move(p, 8, at(nr + i, 0, UD), one(PICTURE, PICTURE_INTRA, UD));
 }
 
 static const struct part whole = {0, 0, 16, 16};
@@ -1160,28 +1160,101 @@ static void finish_overlap(struct elk_codegen *p)
    elk_ENDIF(p);
 }
 
-/* ---- Copy ---- */
+/* ---- Copies ---- */
+
+/* The place of the block in PLACE, which has 16 bytes in each line, or less in a source that is smaller. */
+static void place_copy(struct elk_codegen *p, unsigned width, unsigned lines, int left, int up)
+{
+   const struct elk_reg x = one(REQUEST, 0, D), y = one(REQUEST, 4, D);
+   move(p, 1, x, one(PLACE, 0, UW));
+   move(p, 1, y, one(PLACE, 2, UW));
+   emit(p, ELK_OPCODE_SHL, 1, x, x, elk_imm_ud(util_logbase2(width)));
+   emit(p, ELK_OPCODE_SHL, 1, y, y, elk_imm_ud(util_logbase2(lines)));
+   if (left) emit(p, ELK_OPCODE_ADD, 1, x, x, elk_imm_d(-left));
+   if (up) emit(p, ELK_OPCODE_ADD, 1, y, y, elk_imm_d(-up));
+}
+
+/* Reads lines of 16 bytes, and changes their range. */
+static void read_copy(struct elk_codegen *p, bool chroma, unsigned lines)
+{
+   const struct elk_reg result = at(STEP, 0, W);
+   move_block(p, false, READ_LUMA, VC1_SOURCE + chroma, 16, lines);
+   for (unsigned i = 0; i < lines; i++) {
+      const struct elk_reg line = at(READ_LUMA, i * 16, UB);
+      emit(p, ELK_OPCODE_MUL, 16, result, line, one(ALONG_LUMA, chroma * 2, W));
+      emit(p, ELK_OPCODE_ADD, 16, result, result, one(ALONG_LUMA, 4 + chroma * 2, W));
+      emit(p, ELK_OPCODE_ASR, 16, result, result, elk_imm_uw(6));
+      saturate(p, move(p, 16, loose(BYTES, 0, UB), result));
+      move(p, 16, line, loose(BYTES, 0, UB));
+   }
+}
 
 static void copy(struct elk_codegen *p)
 {
-   const struct elk_reg x = one(REQUEST, 0, D), y = one(REQUEST, 4, D), result = at(STEP, 0, W);
+   move(p, 8, at(REQUEST, 0, UD), elk_imm_ud(0));
+   for (unsigned chroma = 0; chroma < 2; chroma++) {
+      place_copy(p, 16, 16 >> chroma, 0, 0);
+      read_copy(p, chroma, 16 >> chroma);
+      move_block(p, true, READ_LUMA, chroma, 16, 16 >> chroma);
+   }
+}
+
+/* One of the two samples that take the place of the third one of these. The filter is that of section 3.7 in the "DirectX Video Acceleration
+ * Specification for Windows Media Video v8, v9 and vA Decoding", except for the border of a picture, where that mirrors two samples and the
+ * chip repeats the last one. The results are every other one of BYTES. */
+static void enlarge_samples(struct elk_codegen *p, unsigned channels, const struct elk_reg from[5], bool second, unsigned round)
+{
+   static const int weights[4] = {28, 6, -3, 1};
+   const struct elk_reg result = at(STEP, 0, W);
+   const struct elk_reg order[4] = {from[2], from[second ? 3 : 1], from[second ? 1 : 3], from[second ? 0 : 4]};
+   for (unsigned i = 0; i < 4; i++)
+      emit(p, i ? ELK_OPCODE_MAC : ELK_OPCODE_MUL, channels, i < 3 ? retype(elk_null_reg(), W) : result, order[i], elk_imm_w(weights[i]));
+   emit(p, ELK_OPCODE_ADD, channels, result, result, elk_imm_w(round));
+   emit(p, ELK_OPCODE_ASR, channels, result, result, elk_imm_uw(5));
+   saturate(p, move(p, channels, loose(BYTES, 0, UB), result));
+}
+
+/* Copies a picture with twice the width. */
+static void widen(struct elk_codegen *p)
+{
+   move(p, 8, at(REQUEST, 0, UD), elk_imm_ud(0));
+   for (unsigned chroma = 0; chroma < 2; chroma++) {
+      const unsigned lines = 16 >> chroma, bytes = 1 << chroma;
+      place_copy(p, 8, lines, 2 * bytes, 0);
+      read_copy(p, chroma, lines);
+      for (unsigned i = 0; i < lines * 2; i++) {
+         const unsigned line = i / 2 * 16, second = i % 2;
+         struct elk_reg from[5];
+         for (unsigned j = 0; j < 5; j++) from[j] = at(READ_LUMA, line + j * bytes, UB);
+         enlarge_samples(p, 8, from, second, 15);
+         if (chroma) {
+            move(p, 8, at(CHANGE, 0, UB), loose(BYTES, 0, UB));
+            move(p, 4, stride(at(LINES_LUMA, line + second * 2, UW), 8, 4, 2), stride(at(CHANGE, 0, UW), 4, 4, 1));
+         } else {
+            move(p, 8, loose(LINES_LUMA, line + second, UB), loose(BYTES, 0, UB));
+         }
+      }
+      place_copy(p, 16, lines, 0, 0);
+      move_block(p, true, LINES_LUMA, chroma, 16, lines);
+   }
+}
+
+/* And with twice the height */
+static void heighten(struct elk_codegen *p)
+{
    move(p, 8, at(REQUEST, 0, UD), elk_imm_ud(0));
    for (unsigned chroma = 0; chroma < 2; chroma++) {
       const unsigned lines = 16 >> chroma;
-      move(p, 1, x, one(PLACE, 0, UW));
-      move(p, 1, y, one(PLACE, 2, UW));
-      emit(p, ELK_OPCODE_SHL, 1, x, x, elk_imm_ud(4));
-      emit(p, ELK_OPCODE_SHL, 1, y, y, elk_imm_ud(chroma ? 3 : 4));
-      move_block(p, false, READ_LUMA, VC1_SOURCE + chroma, 16, lines);
+      place_copy(p, 16, lines / 2, 0, 2);
+      read_copy(p, chroma, lines / 2 + 4);
       for (unsigned i = 0; i < lines; i++) {
-         const struct elk_reg line = at(READ_LUMA, i * 16, UB);
-         emit(p, ELK_OPCODE_MUL, 16, result, line, one(ALONG_LUMA, chroma * 2, W));
-         emit(p, ELK_OPCODE_ADD, 16, result, result, one(ALONG_LUMA, 4 + chroma * 2, W));
-         emit(p, ELK_OPCODE_ASR, 16, result, result, elk_imm_uw(6));
-         saturate(p, move(p, 16, loose(BYTES, 0, UB), result));
-         move(p, 16, line, loose(BYTES, 0, UB));
+         struct elk_reg from[5];
+         for (unsigned j = 0; j < 5; j++) from[j] = at(READ_LUMA, (i / 2 + j) * 16, UB);
+         enlarge_samples(p, 16, from, i % 2, 16);
+         move(p, 16, at(LINES_LUMA, i * 16, UB), loose(BYTES, 0, UB));
       }
-      move_block(p, true, READ_LUMA, chroma, 16, lines);
+      place_copy(p, 16, lines, 0, 0);
+      move_block(p, true, LINES_LUMA, chroma, 16, lines);
    }
 }
 
@@ -1233,6 +1306,8 @@ static void program(struct elk_codegen *p, const struct routines *routines, enum
    case VC1_OVERLAP_COLUMNS: case VC1_OVERLAP_ROWS: smooth_edges(p, number == VC1_OVERLAP_ROWS); break;
    case VC1_OVERLAP_FINISH: finish_overlap(p); break;
    case VC1_COPY: copy(p); break;
+   case VC1_WIDEN: widen(p); break;
+   case VC1_HEIGHTEN: heighten(p); break;
    default: draw_macroblock(p, &routines[number == VC1_DRAW_FIELD_P || number == VC1_DRAW_FIELD_B], number);
    }
    end(p);

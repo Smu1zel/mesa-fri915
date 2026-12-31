@@ -4,12 +4,15 @@
 
 /* Video decoders (DXVA 2). decoder.c is what the rest of the driver sees. It knows the target and the other surfaces of a
  * video, and tells programs what the chip can do. Everything that depends on the codec is behind struct umd_codec:
- * mpeg2.c, h264.c, and vc1.c each describe one or two of them. Needs ddi.h, like runtime.h. */
+ * mpeg2.c, h264.c, and vc1.c each describe one or more of them. Needs ddi.h, like runtime.h. */
 
 /* ---- For the rest of the driver ---- */
 
-/* What the chip can decode. Of MPEG-2, it does either the motion compensation or everything from the slices on. For VC-1, programs can choose. */
-enum { UMD_MPEG2_MOTION = 1, UMD_MPEG2_SLICES = 2, UMD_H264 = 4, UMD_VC1 = 8, UMD_VC1_MACROBLOCKS = 16 };
+/* What the chip can decode. Of MPEG-2, it does either the motion compensation or everything from the slices on. For VC-1, programs can choose.
+ * WMV 9 is what VC-1 calls the Simple and the Main Profile. */
+enum {
+   UMD_MPEG2_MOTION = 1, UMD_MPEG2_SLICES = 2, UMD_H264 = 4, UMD_VC1 = 8, UMD_VC1_MACROBLOCKS = 16, UMD_WMV9_MACROBLOCKS = 32,
+};
 
 struct umd_decoder;
 
@@ -81,7 +84,7 @@ struct umd_codec {
    void (*report)(void *, void *list, unsigned count);
 };
 
-extern const struct umd_codec umd_mpeg2_motion, umd_mpeg2_slices, umd_h264, umd_vc1, umd_vc1_macroblocks;
+extern const struct umd_codec umd_mpeg2_motion, umd_mpeg2_slices, umd_h264, umd_vc1, umd_vc1_macroblocks, umd_wmv9_macroblocks;
 
 /* The settings for a program that sends the bits of the slices as they are in the stream */
 #define UMD_RAW_SLICES {.ConfigBitstreamRaw = 1}

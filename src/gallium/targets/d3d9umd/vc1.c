@@ -11,7 +11,8 @@
  *    these starts a thread for every macroblock.
  *
  * In an older mode, the program undoes the variable-length codes itself. Then the driver writes the commands instead of the first two steps, and
- * the last ones are the same.
+ * the last ones are the same. This is the only mode for the Simple and the Main Profile, which are the videos called WMV3 or WMV 9, because the
+ * engine only reads the Advanced Profile.
  *
  * The commands follow volume 2, part 2 of Intel's manual of February 2010 (IHD-OS-022810-R1V2PT2), which describes the next generation
  * but also applies to the 4 series. Comments tell where the chip works in another way. What the driver has to do with the pictures follows
@@ -72,8 +73,9 @@ struct reference {
    struct umd_memory *vectors;
    bool has_vectors[2];         /* For the fields. A frame sets both. */
    enum vc1_coding coding;
-   struct umd_memory *changed;  /* A copy with another brightness, which replaces the surface as a reference */
+   struct umd_memory *changed;  /* A copy with another brightness or range, which replaces the surface as a reference */
    bool use_changed;
+   bool reduced;                /* The samples have half of their range. */
 };
 
 /* The commands for the threads that change a whole picture. They stay the same as long as the size does. */
@@ -90,13 +92,15 @@ struct vc1 {
    struct {
       struct pass filter[3], overlap[3]; /* By enum vc1_coding */
       struct pass column[2], copy[2];    /* For frames and for fields */
+      struct pass enlarge[2];            /* For both steps */
    } passes;
    struct umd_memory *differences; /* For overlap smoothing, with 16 bits for each sample */
+   struct umd_memory *middle;      /* The result of the first step of an enlargement */
    struct vc1_programs info;
    struct umd_uploads uploads;
    struct umd_stream stream;
 
-   unsigned samples, lines, columns, rows, macroblocks;
+   unsigned samples, lines, columns, rows, macroblocks, enlargement;
    struct umd_works works; /* The data are those of the macroblocks, then the edges, and then the row. */
    struct reference references[UMD_DECODE_SURFACES];
 
@@ -129,7 +133,8 @@ static void drop_buffers(struct vc1 *v)
       free(passes[i].words);
    }
    umd_memory_destroy(v->differences);
-   v->differences = NULL;
+   umd_memory_destroy(v->middle);
+   v->differences = v->middle = NULL;
    memset(&v->passes, 0, sizeof(v->passes));
    memset(v->references, 0, sizeof(v->references));
 }
@@ -270,6 +275,7 @@ struct layout {
    unsigned width, height, rows; /* In macroblocks. The height is that of the picture. The rows are those of both fields, even for a frame, so
                                   * that the buffers stay the same if a stream has both. */
    unsigned count;
+   unsigned enlargement;         /* UMD_VC1_WIDEN and UMD_VC1_HEIGHTEN */
    bool field, bottom;
    unsigned nr_slices;
    struct slice slices[2 * MAX_ROWS];
@@ -307,13 +313,16 @@ static unsigned remove_escape(uint8_t *data, unsigned at, unsigned bytes)
 static bool lay_out(const struct vc1 *v, struct layout *l)
 {
    const struct umd_vc1_picture *p = &v->picture;
-   const unsigned height = p->height_minus1 + 1;
-   *l = (struct layout){.samples = p->width_minus1 + 1, .lines = height, .width = (p->width_minus1 + 16) / 16,
+   const bool advanced = p->profile & UMD_VC1_ADVANCED;
+   const unsigned unit = advanced ? 1 : 16, width = (p->width_minus1 + 1) * unit, height = (p->height_minus1 + 1) * unit;
+   *l = (struct layout){.samples = width, .lines = height, .width = (width + 15) / 16,
                         .field = p->structure != IGFX_VIDEO_FRAME, .bottom = p->structure == IGFX_VIDEO_BOTTOM};
    l->height = l->field ? (height + 31) / 32 : (height + 15) / 16;
    l->rows = (height + 31) / 32 * 2;
    l->count = l->width * l->height;
-   if (p->profile & UMD_VC1_ADVANCED && l->width <= MAX_COLUMNS && l->rows <= MAX_ROWS &&
+   l->enlargement = advanced ? 0 : p->enlargement & (UMD_VC1_WIDEN | UMD_VC1_HEIGHTEN);
+   /* The other profiles only have progressive frames. */
+   if ((advanced || (v->older && !l->field && p->interlaced != UMD_VC1_FRAME_OF_FIELDS)) && l->width <= MAX_COLUMNS && l->rows <= MAX_ROWS &&
        p->structure >= IGFX_VIDEO_TOP && p->structure <= IGFX_VIDEO_FRAME) return true;
    umd_log("VC-1 picture of %ux%u samples, structure %u, profile %02x", l->samples, height, p->structure, p->profile);
    return false;
@@ -383,6 +392,12 @@ static bool start(struct vc1 *v, struct layout *l)
    return l->upload;
 }
 
+/* Outside of the Advanced Profile, the program does not send the edges of I and B pictures, and all of them between blocks count. */
+static bool filters_every_edge(const struct umd_vc1_picture *p)
+{
+   return !(p->profile & UMD_VC1_ADVANCED) && (p->intra || p->bidirectional);
+}
+
 /* The same for the older mode. The picture and the header become what they would be with slices, as far as the next steps need them. */
 static bool start_macroblocks(struct vc1 *v, struct layout *l)
 {
@@ -399,7 +414,7 @@ static bool start_macroblocks(struct vc1 *v, struct layout *l)
       const struct vc1_intensity change = {true, p->luma >> half & 63, p->chroma_scale >> half & 63};
       if (p->profile & UMD_VC1_INTENSITY && (change.scale != 32 || change.shift)) v->header.intensity[bottom] = change;
    }
-   p->entry = (p->filters & UMD_VC1_FILTER_EDGES && v->edges.count ? UMD_VC1_LOOP_FILTER : 0) |
+   p->entry = (p->filters & UMD_VC1_FILTER_EDGES && (v->edges.count || filters_every_edge(p)) ? UMD_VC1_LOOP_FILTER : 0) |
               (p->precision & UMD_VC1_HALF_CHROMA ? UMD_VC1_FAST_CHROMA : 0);
    return true;
 }
@@ -408,12 +423,13 @@ static bool start_macroblocks(struct vc1 *v, struct layout *l)
 static struct umd_work *next_work(struct vc1 *v, const struct layout *l)
 {
    const unsigned count = l->width * l->rows;
-   if (v->samples != l->samples || v->lines != l->lines || v->rows != l->rows) {
+   if (v->samples != l->samples || v->lines != l->lines || v->rows != l->rows || v->enlargement != l->enlargement) {
       drop_buffers(v);
       v->samples = l->samples;
       v->lines = l->lines;
       v->columns = l->width;
       v->rows = l->rows;
+      v->enlargement = l->enlargement;
       v->macroblocks = count;
    }
    struct umd_work *w = umd_works_next(&v->works, v->rt, v->screen, count * COMMAND_BYTES + 64,
@@ -522,6 +538,16 @@ static bool read_slices(struct vc1 *v, const struct layout *l, const struct umd_
    return umd_stream_submit_bitstream(s, n);
 }
 
+/* The edges on the left and above each block, without those at the border of the picture. The blocks are in the order Y0 to Y3, U, and V. */
+static void fill_edges(uint8_t edges[UMD_VC1_EDGE_BYTES], bool first_column, bool first_row)
+{
+   enum { LEFT = 3 << 0, ABOVE = 3 << 2 };
+   for (unsigned i = 0; i < UMD_VC1_EDGE_BYTES; i++) {
+      const bool color = i >= 4, at_left = color || i % 2 == 0, at_top = color || i < 2;
+      edges[i] = (first_column && at_left ? 0 : LEFT) | (first_row && at_top ? 0 : ABOVE);
+   }
+}
+
 /* What the engine would have written, for the older mode. Macroblocks that are missing or damaged keep the command from next_work. */
 static bool write_macroblocks(struct vc1 *v, const struct layout *l, const struct umd_work *work, struct reference *own)
 {
@@ -535,7 +561,8 @@ static bool write_macroblocks(struct vc1 *v, const struct layout *l, const struc
    uint32_t *commands = umd_memory_map(work->commands, true);
    if (!commands) return false;
    uint8_t *data = umd_memory_map(work->data, true);
-   for (unsigned i = 0; data && i < v->nr_list; i++) {
+   /* A program may send more than there are in the picture. Those do not belong to it. */
+   for (unsigned i = 0; data && i < MIN2(v->nr_list, l->count); i++) {
       const struct vc1_macroblock *m = &v->list[i];
       const unsigned at = m->address * DATA_BYTES;
       uint32_t command[VC1_COMMAND_WORDS];
@@ -546,7 +573,8 @@ static bool write_macroblocks(struct vc1 *v, const struct layout *l, const struc
    for (unsigned i = 0; data && i < l->count; i++) {
       /* As the engine writes them, with the place of the macroblock behind the edges */
       uint8_t edges[EDGE_BYTES] = {[UMD_VC1_EDGE_BYTES] = i % l->width, i / l->width};
-      if ((i + 1) * UMD_VC1_EDGE_BYTES <= v->edges.count) memcpy(edges, v->edges.data + i * UMD_VC1_EDGE_BYTES, UMD_VC1_EDGE_BYTES);
+      if (filters_every_edge(&v->picture)) fill_edges(edges, i % l->width == 0, i < l->width);
+      else if ((i + 1) * UMD_VC1_EDGE_BYTES <= v->edges.count) memcpy(edges, v->edges.data + i * UMD_VC1_EDGE_BYTES, UMD_VC1_EDGE_BYTES);
       memcpy(data + v->macroblocks * DATA_BYTES + i * EDGE_BYTES, edges, EDGE_BYTES);
    }
    if (data) umd_memory_unmap(work->data);
@@ -652,6 +680,9 @@ static bool draw(struct vc1 *v, const struct layout *l, const struct umd_work *w
    constants->fast_chroma = fast;
    constants->chroma_mask = fast ? 0xfffe : 0xffff;
    constants->overlap = overlap;
+   /* That is the middle of the range. Outside of the Advanced Profile, the coefficients of an I picture include it already, unless overlap
+    * smoothing follows. */
+   constants->intra = v->picture.profile & UMD_VC1_ADVANCED || h->type != VC1_I || overlap ? 0x80808080 : 0;
    if (l->field) constants->shifts[!l->bottom] = l->bottom ? 2 : -2;
    for (unsigned i = 0; i < 4; i++) {
       const struct reference *r = known[i / 2];
@@ -813,6 +844,10 @@ static struct vc1_copy_constants expansion_of(uint8_t range)
    return c;
 }
 
+/* From half of the range to the whole one, or the other way, as in section 8.3.4.11 of the standard */
+static const struct vc1_copy_constants doubled = {.scale = {128, 128}, .shift = {-64 * 128, -64 * 128}},
+                                       halved = {.scale = {32, 32}, .shift = {32 * 128, 32 * 128}};
+
 static bool copy(struct vc1 *v, const struct layout *l, const struct umd_work *work, const struct view *to, const struct view *from,
                  const struct vc1_copy_constants *constants)
 {
@@ -825,22 +860,65 @@ static bool copy(struct vc1 *v, const struct layout *l, const struct umd_work *w
    return finish_commands(v, p, w) && run(v, l, p, work->data, views, 2, constants);
 }
 
-/* Changes the brightness of a field that the picture refers to. This also counts for the pictures after it, so they get the changed copy, too.
+/* Changes the samples of a field that the picture refers to. This also counts for the pictures after it, so they get the changed copy, too.
  * Such a copy always has both fields. */
-static bool change_field(struct vc1 *v, const struct layout *l, const struct umd_work *work, struct umd_yuv *yuv, bool bottom)
+static bool change_field(struct vc1 *v, const struct layout *l, const struct umd_work *work, struct umd_yuv *yuv, bool bottom,
+                         const struct vc1_copy_constants *change)
 {
    struct reference *r = reference_of(v, yuv, true);
    if (!r) return false;
    if (!r->changed) r->changed = umd_memory_create(v->screen, umd_yuv_planes(yuv).offset[2] * 3 / 2, 4096, v->rt, NULL);
    if (!r->changed) return false;
    for (unsigned i = 0; i < 2; i++) {
-      const struct vc1_copy_constants change = i == bottom ? change_of(&v->header.intensity[i]) : no_change;
       const struct view from = view_of_reference(yuv, r, IGFX_VIDEO_TOP + i);
       struct view to = view_of(yuv, IGFX_VIDEO_TOP + i, true);
       to.memory = r->changed;
-      if ((i == bottom || !r->use_changed) && !copy(v, l, work, &to, &from, &change)) return false;
+      if ((i == bottom || !r->use_changed) && !copy(v, l, work, &to, &from, i == bottom ? change : &no_change)) return false;
    }
    r->use_changed = true;
+   return true;
+}
+
+/* A P picture needs a reference with the range that it has itself. */
+static bool match_range(struct vc1 *v, const struct layout *l, const struct umd_work *work, struct umd_yuv *yuv)
+{
+   const bool reduced = v->picture.filters & UMD_VC1_REDUCED_RANGE;
+   struct reference *r = reference_of(v, yuv, true);
+   if (!r) return false;
+   if (r->reduced == reduced) return true;
+   for (unsigned bottom = 0; bottom < 2; bottom++)
+      if (!change_field(v, l, work, yuv, bottom, reduced ? &halved : &doubled)) return false;
+   r->reduced = reduced;
+   return true;
+}
+
+/* Copies a picture to a surface for the screen, and makes it larger. There is one step for the width and one for the height, with a picture in
+ * between, because the source can be in the same surface. */
+static bool enlarge(struct vc1 *v, const struct layout *l, const struct umd_work *work, const struct umd_yuv *shown,
+                    const struct umd_yuv *target, const struct vc1_copy_constants *change)
+{
+   const bool wide = l->enlargement & UMD_VC1_WIDEN, high = l->enlargement & UMD_VC1_HEIGHTEN;
+   const unsigned columns = l->width << wide, pitch = align(columns * 16, 64), lines = l->rows * 16;
+   if (!v->middle) v->middle = umd_memory_create(v->screen, pitch * lines * 3 / 2, 4096, v->rt, NULL);
+   if (!v->middle) return false;
+   const struct umd_yuv_planes room = umd_yuv_planes(shown);
+   struct view middle = {v->middle, pitch, pitch * lines, IGFX_VIDEO_FRAME, true};
+   for (unsigned step = 0; step < 2; step++) {
+      /* What the threads read has the samples and the lines of this layout, and what they write has its macroblocks. The whole macroblocks can
+       * be more than the surface has room for. */
+      struct layout both = *l;
+      both.width = step ? MIN2(columns, room.pitch / 16) : columns;
+      both.rows = step ? MIN2(l->height << high, room.offset[2] / room.pitch / 16) : l->height;
+      if (step) both.samples = columns * 16;
+      const enum vc1_program program = step ? (high ? VC1_HEIGHTEN : VC1_COPY) : wide ? VC1_WIDEN : VC1_COPY;
+      struct pass *p = &v->passes.enlarge[step];
+      uint32_t *w = new_commands(p, both.width * both.rows, 0);
+      for (unsigned i = 0; w && i < both.width * both.rows; i++) w = write_thread(w, program, 0, i / both.width << 16 | i % both.width);
+      middle.write = !step;
+      const struct view views[] = {step ? view_of(shown, IGFX_VIDEO_FRAME, true) : middle,
+                                   step ? middle : view_of(target, IGFX_VIDEO_FRAME, false)};
+      if (!finish_commands(v, p, w) || !run(v, &both, p, work->data, views, 2, step ? &no_change : change)) return false;
+   }
    return true;
 }
 
@@ -868,6 +946,8 @@ static bool decode(struct vc1 *v, struct umd_yuv *target, const struct umd_decod
    struct reference *own = reference_of(v, target, true);
    if (!work || !own || !umd_programs_write(&v->programs, v->rt, v->screen, v->info.words, v->info.bytes)) return false;
    if (!v->picture.second_field) own->use_changed = false;
+   const bool reduced = v->older && !(v->picture.profile & UMD_VC1_ADVANCED) && v->picture.filters & UMD_VC1_REDUCED_RANGE;
+   own->reduced = reduced;
 
    if (h->type == VC1_SKIPPED) {
       /* The same picture once more, and the macroblocks of a B picture that take their vectors from this one find none. */
@@ -878,9 +958,12 @@ static bool decode(struct vc1 *v, struct umd_yuv *target, const struct umd_decod
       return copy(v, &l, work, &to, &from, &no_change);
    }
 
+   if (h->type == VC1_P && references[0] && !match_range(v, &l, work, references[0])) return false;
    for (unsigned bottom = 0; bottom < 2; bottom++) {
       struct umd_yuv *from = v->picture.second_field && bottom != l.bottom ? target : references[0];
-      if (h->intensity[bottom].used && from && !change_field(v, &l, work, from, bottom)) return false;
+      if (!h->intensity[bottom].used || !from) continue;
+      const struct vc1_copy_constants change = change_of(&h->intensity[bottom]);
+      if (!change_field(v, &l, work, from, bottom, &change)) return false;
    }
    const struct reference *backward = references[1] ? reference_of(v, references[1], false) : NULL;
    const bool overlap = v->picture.filters & UMD_VC1_OVERLAP && h->type != VC1_B && (h->quantizer > 8 || h->overlap >= 2);
@@ -900,13 +983,13 @@ static bool decode(struct vc1 *v, struct umd_yuv *target, const struct umd_decod
    /* The picture for the screen has a surface of its own, except if no other picture refers to this one. Then it changes in its place, but
     * only after both fields, because the second one may refer to the first. */
    const bool same = v->picture.smoothed == v->picture.target;
-   if (v->older && (!same || (v->picture.range_mapping & RANGE_CHANGES && (!l.field || v->picture.second_field)))) {
+   if (v->older && (!same || l.enlargement || ((reduced || v->picture.range_mapping & RANGE_CHANGES) && (!l.field || v->picture.second_field)))) {
       struct umd_yuv *shown = surface_at(surfaces, v->picture.smoothed);
       if (!shown || !fits(shown, &l)) return false;
       const unsigned structure = same ? IGFX_VIDEO_FRAME : v->picture.structure;
       const struct view to = view_of(shown, structure, true), from = view_of(target, structure, false);
-      const struct vc1_copy_constants change = expansion_of(v->picture.range_mapping);
-      if (!copy(v, &l, work, &to, &from, &change)) return false;
+      const struct vc1_copy_constants change = reduced ? doubled : expansion_of(v->picture.range_mapping);
+      if (l.enlargement ? !enlarge(v, &l, work, shown, target, &change) : !copy(v, &l, work, &to, &from, &change)) return false;
    }
    return true;
 }
@@ -953,16 +1036,18 @@ const struct umd_codec umd_vc1 = {
    .create = create, .destroy = destroy, .begin = begin, .execute = execute, .end = end, .forget = forget, .report = report,
 };
 
-const struct umd_codec umd_vc1_macroblocks = {
-   .id = &DXVADDI_ModeVC1_IDCT, .format = UMD_NV12,
-   .max_columns = MAX_COLUMNS, .max_rows = MAX_ROWS, .max_macroblocks = MAX_COLUMNS * MAX_ROWS,
-   .buffers = {
-      {D3DDDIFMT_PICTUREPARAMSDATA, sizeof(struct umd_vc1_picture), 1, UMD_PER_PICTURE},
-      {D3DDDIFMT_MACROBLOCKDATA, UMD_VC1_COMMAND_BYTES, 1, UMD_PER_MACROBLOCK},
-      {D3DDDIFMT_RESIDUALDIFFERENCEDATA, UMD_VC1_COEFFICIENT_BYTES, 1, UMD_PER_MACROBLOCK},
-      {D3DDDIFMT_DEBLOCKINGDATA, UMD_VC1_EDGE_BYTES, 1, UMD_PER_MACROBLOCK},
-   },
-   /* The chip transforms coefficients in any order. The last member is a number that the specification for VC-1 asks for. */
-   .settings = {.ConfigMBcontrolRasterOrder = 1, .ConfigResidDiffAccelerator = 1, .ConfigHostInverseScan = 1, .ConfigDecoderSpecific = 3},
-   .create = create_older, .destroy = destroy, .begin = begin, .execute = execute_older, .end = end_older, .forget = forget,
-};
+/* Both older modes work in the same way. The chip transforms coefficients in any order. The last member of the settings is a number that the
+ * specification for VC-1 asks for. */
+#define MACROBLOCK_MODE \
+   .format = UMD_NV12, .max_columns = MAX_COLUMNS, .max_rows = MAX_ROWS, .max_macroblocks = MAX_COLUMNS * MAX_ROWS, \
+   .buffers = { \
+      {D3DDDIFMT_PICTUREPARAMSDATA, sizeof(struct umd_vc1_picture), 1, UMD_PER_PICTURE}, \
+      {D3DDDIFMT_MACROBLOCKDATA, UMD_VC1_COMMAND_BYTES, 1, UMD_PER_MACROBLOCK}, \
+      {D3DDDIFMT_RESIDUALDIFFERENCEDATA, UMD_VC1_COEFFICIENT_BYTES, 1, UMD_PER_MACROBLOCK}, \
+      {D3DDDIFMT_DEBLOCKINGDATA, UMD_VC1_EDGE_BYTES, 1, UMD_PER_MACROBLOCK}, \
+   }, \
+   .settings = {.ConfigMBcontrolRasterOrder = 1, .ConfigResidDiffAccelerator = 1, .ConfigHostInverseScan = 1, .ConfigDecoderSpecific = 3}, \
+   .create = create_older, .destroy = destroy, .begin = begin, .execute = execute_older, .end = end_older, .forget = forget
+
+const struct umd_codec umd_vc1_macroblocks = {.id = &DXVADDI_ModeVC1_IDCT, MACROBLOCK_MODE};
+const struct umd_codec umd_wmv9_macroblocks = {.id = &DXVADDI_ModeWMV9_IDCT, MACROBLOCK_MODE};

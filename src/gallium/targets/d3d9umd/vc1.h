@@ -8,7 +8,8 @@
 struct umd_vc1_picture {
    uint16_t target, smoothed;       /* Numbers of surfaces */
    uint16_t forward, backward;      /* The same for the references, or 0xffff */
-   uint16_t width_minus1, height_minus1; /* In samples. The height is that of the frame, also for a field. */
+   uint16_t width_minus1, height_minus1; /* In samples, or in macroblocks without UMD_VC1_ADVANCED. The height is that of the frame, also
+                                          * for a field. */
    uint8_t block_sizes[5];
    uint8_t structure;               /* 1 and 2 are the top and the bottom field, and 3 is a frame. */
    uint8_t second_field, intra, bidirectional;
@@ -20,7 +21,7 @@ struct umd_vc1_picture {
    uint8_t quantizer;               /* The upper two bits are from the entry point, too. */
    uint8_t interlaced, filters;
    uint8_t sequence;                /* UMD_VC1_* from the header of the sequence */
-   uint8_t vectors4, range_mapping, binary, resampling, step;
+   uint8_t vectors4, range_mapping, enlargement, resampling, step;
    uint16_t luma, chroma_scale;     /* Intensity compensation */
    uint8_t concealment[2];
 };
@@ -72,6 +73,9 @@ enum {
    UMD_VC1_BILINEAR = 1 << 3,
    UMD_VC1_FRAME_OF_FIELDS = 2,     /* In "interlaced" */
    UMD_VC1_FILTER_EDGES = 1 << 1,   /* In the filters */
+   UMD_VC1_REDUCED_RANGE = 1 << 5,  /* In the filters. The samples have half of their range. */
+   UMD_VC1_WIDEN = 1 << 0,          /* In the enlargement. The picture for the screen has twice the width, but not the one for the references. */
+   UMD_VC1_HEIGHTEN = 1 << 1,
    UMD_VC1_STRENGTH = 31,           /* In the step. The strength of the loop filter */
 };
 /* The sizes for a macroblock at most, in bytes */

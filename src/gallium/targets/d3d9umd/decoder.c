@@ -26,6 +26,7 @@ static const struct { unsigned decoder; const struct umd_codec *codec; } codecs[
    {UMD_H264, &umd_h264},
    {UMD_VC1, &umd_vc1},
    {UMD_VC1_MACROBLOCKS, &umd_vc1_macroblocks},
+   {UMD_WMV9_MACROBLOCKS, &umd_wmv9_macroblocks},
 };
 
 /* The one of these decoders with this ID, or NULL */

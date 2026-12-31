@@ -22,6 +22,8 @@ enum vc1_program {
    VC1_OVERLAP_ROWS,
    VC1_OVERLAP_FINISH,       /* And then the picture gets them. */
    VC1_COPY,                 /* Copies a picture, and can change the range of its samples */
+   VC1_WIDEN,                /* The same with twice the width */
+   VC1_HEIGHTEN,             /* And with twice the height */
    VC1_PROGRAMS,
    VC1_PASSES = VC1_PROGRAMS - VC1_FILTER_ROWS,
 };
@@ -62,7 +64,7 @@ struct vc1_constants {
    uint32_t limits[4];            /* The last line at which reading from the forward Y, forward colors, backward Y, and backward colors can
                                    * start without leaving an interlaced picture. All bits are set for a progressive one. */
    int16_t shifts[2];             /* From the lines of this field to those of the top and of the bottom field, in quarters of lines */
-   uint16_t reserved2[2];
+   uint32_t intra;                /* The prediction of intra blocks, for four samples */
    uint32_t field_limits[8];      /* The same for reading from fields of a progressive picture: for each direction, Y and the colors of the top
                                    * field, and then those of the bottom one. All bits are set for an interlaced picture. */
 };
