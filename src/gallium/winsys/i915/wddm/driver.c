@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "driver.h"
+#include "settings.h"
 #include "i915/i915_public.h"
 #include "i915/i915_resource.h"
 #include "i915/i915_screen.h"
@@ -31,6 +32,7 @@ struct pipe_screen *fri915_screen_create(const struct i915_transport *io)
    if (!ws) { io->close(io->device); return NULL; }
    struct pipe_screen *screen = i915_screen_create(ws);
    if (!screen) ws->destroy(ws);
+   else i915_screen(screen)->anisotropy = fri915_3d_settings().anisotropy;
    return screen;
 }
 

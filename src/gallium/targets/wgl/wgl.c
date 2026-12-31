@@ -50,6 +50,7 @@
 #ifdef GALLIUM_I915
 #include "i915/wddm/driver.h"
 #include "i915/wddm/profile.h"
+#include "i915/wddm/settings.h"
 #include <math.h>
 #include <stdio.h>
 #include "stw_context.h"
@@ -133,6 +134,13 @@ vblank_i915(struct pipe_screen *screen, HWND window)
       return false;
    const struct i915_transport *io = i915_io;
    return io->vblank && io->vblank(io->device, window);
+}
+
+static int
+choose_swap_interval_i915(int wanted)
+{
+   const enum fri915_vsync vsync = use_i915 ? fri915_3d_settings().vsync : FRI915_VSYNC_PROGRAM;
+   return vsync == FRI915_VSYNC_OFF ? 0 : vsync == FRI915_VSYNC_ON ? MAX2(wanted, 1) : wanted;
 }
 
 /* FRI915_ICD_STATS=<file> writes a line about the frame times every second. */
@@ -489,6 +497,7 @@ static const struct stw_winsys stw_winsys = {
    &wgl_get_name,
 #ifdef GALLIUM_I915
    &vblank_i915,
+   &choose_swap_interval_i915,
 #endif
 };
 

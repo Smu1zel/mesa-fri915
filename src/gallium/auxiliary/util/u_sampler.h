@@ -44,6 +44,24 @@ u_sampler_view_default_template(struct pipe_sampler_view *view,
                                 const struct pipe_resource *texture,
                                 enum pipe_format format);
 
+/**
+ * Apply the anisotropy that the user prefers to that of the program: 0 keeps the sampler as it
+ * is, 1 turns anisotropic filtering off, and everything else is the new maximum.
+ *
+ * Samplers without mipmaps stay as they are, because menus, videos, and postprocessing use them
+ * and would only become slower, or blurred. Shadow maps need their own filter.
+ */
+static inline void
+u_sampler_override_anisotropy(struct pipe_sampler_state *state, unsigned anisotropy)
+{
+   if (anisotropy == 1)
+      state->max_anisotropy = 0;
+   else if (anisotropy && state->min_img_filter == PIPE_TEX_FILTER_LINEAR &&
+            state->min_mip_filter != PIPE_TEX_MIPFILTER_NONE &&
+            state->compare_mode == PIPE_TEX_COMPARE_NONE && !state->min_4x4 && !state->mag_4x4)
+      state->max_anisotropy = anisotropy;
+}
+
 #ifdef __cplusplus
 } /* extern "C" { */
 #endif

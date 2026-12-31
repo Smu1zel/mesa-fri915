@@ -36,6 +36,7 @@
 #include "util/u_inlines.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
+#include "util/u_sampler.h"
 #include "util/u_transfer.h"
 #include "nir.h"
 
@@ -44,6 +45,7 @@
 #include "i915_fpc.h"
 #include "i915_reg.h"
 #include "i915_resource.h"
+#include "i915_screen.h"
 #include "i915_state.h"
 #include "i915_state_inlines.h"
 #include "i915_surface.h"
@@ -276,9 +278,12 @@ i915_set_stencil_ref(struct pipe_context *pipe,
 
 static void *
 i915_create_sampler_state(struct pipe_context *pipe,
-                          const struct pipe_sampler_state *sampler)
+                          const struct pipe_sampler_state *templ)
 {
    struct i915_sampler_state *cso = CALLOC_STRUCT(i915_sampler_state);
+   struct pipe_sampler_state chosen = *templ;
+   const struct pipe_sampler_state *sampler = &chosen;
+   u_sampler_override_anisotropy(&chosen, i915_screen(pipe->screen)->anisotropy);
    const unsigned ws = sampler->wrap_s;
    const unsigned wt = sampler->wrap_t;
    const unsigned wr = sampler->wrap_r;

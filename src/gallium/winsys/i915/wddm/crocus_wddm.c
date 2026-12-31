@@ -17,6 +17,7 @@
 #include "pipe/p_screen.h"
 #include "crocus_wddm.h"
 #include "driver.h"
+#include "settings.h"
 
 enum { DEVICES = 64, FIRST_FD = 0x46520000, BATCH_END = 0x05000000 };
 
@@ -704,5 +705,6 @@ struct pipe_screen *crocus_wddm_create(const struct i915_transport *io)
    driDestroyOptionCache(&values);
    driDestroyOptionInfo(&info);
    if (!screen) i915_wddm_close(fd);
+   else ((struct crocus_screen *)screen)->anisotropy = fri915_3d_settings().anisotropy;
    return screen;
 }

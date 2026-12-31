@@ -44,6 +44,9 @@ struct i915_screen {
    /* The frontend asks for PIPE_BIND_RENDER_TARGET only if it means to render. */
    bool exact_binds;
 
+   /* What the user prefers, see u_sampler_override_anisotropy() */
+   unsigned anisotropy;
+
    bool is_i945;
 
    struct {

@@ -142,6 +142,13 @@ struct stw_winsys
     */
    bool
    (*wait_vblank)(struct pipe_screen *screen, HWND window);
+
+   /**
+    * Return the swap interval to use when a program asks for this one (optional).
+    * The user may have forced VSync on or off.
+    */
+   int
+   (*choose_swap_interval)(int wanted);
 };
 
 bool

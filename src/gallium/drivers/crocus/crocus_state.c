@@ -100,6 +100,7 @@
 #include "util/u_inlines.h"
 #include "util/u_memory.h"
 #include "util/u_prim.h"
+#include "util/u_sampler.h"
 #include "util/u_transfer.h"
 #include "util/u_upload_mgr.h"
 #include "util/u_viewport.h"
@@ -2272,6 +2273,7 @@ crocus_create_sampler_state(struct pipe_context *ctx,
    cso->wrap_r = translate_wrap(state->wrap_r, either_nearest);
 
    cso->pstate = *state;
+   u_sampler_override_anisotropy(&cso->pstate, ((struct crocus_screen *)ctx->screen)->anisotropy);
 
    memcpy(&cso->border_color, &state->border_color, sizeof(cso->border_color));
 

@@ -209,6 +209,9 @@ struct crocus_screen {
       float heap_memory_percent;
    } driconf;
 
+   /** What the user prefers, see u_sampler_override_anisotropy() */
+   unsigned anisotropy;
+
    uint64_t aperture_bytes;
    uint64_t aperture_threshold;
 

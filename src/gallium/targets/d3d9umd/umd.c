@@ -49,6 +49,8 @@
 #include "memory.h"
 #include "video.h"
 #include "overlay.h"
+#include "vsync.h"
+#include "i915/wddm/settings.h"
 
 _Static_assert(sizeof(D3DDDIVERTEXELEMENT) == sizeof(D3DVERTEXELEMENT9), "declarations");
 _Static_assert(sizeof(D3DDDI_LIGHT) == sizeof(D3DLIGHT9), "lights");
@@ -124,6 +126,7 @@ struct device {
    struct decoder *decoders;
    /* On a turned screen: what the program draws into, and what is visible */
    struct picture_of { struct resource *r; unsigned sub; } target, front;
+   struct umd_vsync *vsync; /* If the user wants it for all programs, or for this one */
 };
 
 /* NOTHING is a render target with the format NULL. Programs use it when they only want to draw to the
@@ -2569,6 +2572,8 @@ static HRESULT APIENTRY present(HANDLE h, const D3DDDIARG_PRESENT *arg)
    p.hSrcAllocation = allocation(d, arg->hSrcResource, arg->SrcSubResourceIndex);
    p.hDstAllocation = allocation(d, arg->hDstResource, arg->DstSubResourceIndex);
    p.hContext = umd_runtime_context(d->rt);
+   /* Windows waits by itself when a fullscreen program asks for it. */
+   if (!arg->Flags.Flip || arg->FlipInterval == D3DDDI_FLIPINTERVAL_IMMEDIATE) umd_vsync_wait(d->vsync);
    const int64_t begin = umd_begin();
    umd_runtime_enter(d->rt);
    const HRESULT hr = d->cb.pfnPresentCb(d->runtime, &p);
@@ -2920,6 +2925,7 @@ static HRESULT APIENTRY destroy_device(HANDLE h)
    TRACE("DestroyDevice");
    while (d->decoders) destroy_decoder(d, d->decoders);
    umd_blender_destroy(d->blender);
+   umd_vsync_destroy(d->vsync);
    for (unsigned i = 0; i < STREAMS; i++)
       if (d->um_buffer[i]) NineUnknown_Release(d->um_buffer[i]);
    if (d->um_indices) NineUnknown_Release(d->um_indices);
@@ -2974,6 +2980,8 @@ static HRESULT APIENTRY create_device(HANDLE h, D3DDDIARG_CREATEDEVICE *arg)
    }
    NineUnknown_Release(NineUnknown(d->idle_target)); /* The swap chain keeps it */
    d->pipe = NineDevice9_GetPipe(d->nine);
+   /* DirectDraw programs draw into the visible picture whenever they like. */
+   if (d->flips && fri915_3d_settings().vsync == FRI915_VSYNC_ON) d->vsync = umd_vsync_create();
 
    D3DDDI_DEVICEFUNCS *f = arg->pDeviceFuncs;
    /* The table of Windows Vista ends before the functions of Windows 7. */

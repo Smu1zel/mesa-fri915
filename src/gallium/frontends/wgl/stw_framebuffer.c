@@ -643,6 +643,15 @@ DrvPresentBuffers(HDC hdc, LPPRESENTBUFFERS data)
 }
 
 
+static int
+get_swap_interval(const struct stw_framebuffer *fb)
+{
+   const int wanted = fb->swap_interval == -1 ? stw_dev->swap_interval : fb->swap_interval;
+   return stw_dev->stw_winsys->choose_swap_interval ?
+          stw_dev->stw_winsys->choose_swap_interval(wanted) : wanted;
+}
+
+
 /**
  * Queue a composition.
  *
@@ -655,7 +664,7 @@ stw_framebuffer_present_locked(HDC hdc,
                                struct pipe_resource *res)
 {
    if (fb->winsys_framebuffer) {
-      int interval = fb->swap_interval == -1 ? stw_dev->swap_interval : fb->swap_interval;
+      int interval = get_swap_interval(fb);
       BOOL result = fb->winsys_framebuffer->present(fb->winsys_framebuffer, interval);
 
       stw_framebuffer_update(fb);
@@ -771,7 +780,7 @@ stw_framebuffer_swap_locked(HDC hdc, struct stw_framebuffer *fb)
       }
    }
 
-   int interval = fb->swap_interval == -1 ? stw_dev->swap_interval : fb->swap_interval;
+   int interval = get_swap_interval(fb);
    if (interval != 0 && !fb->winsys_framebuffer) {
       wait_swap_interval(fb, interval);
    }
