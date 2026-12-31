@@ -325,6 +325,9 @@ crocus_simple_draw_vbo(struct crocus_context *ice,
    crocus_batch_maybe_flush(batch, 1500);
    crocus_require_statebuffer_space(batch, 2400);
 
+   if (ice->state.counting_paused)
+      screen->vtbl.resume_queries(batch);
+
    if (ice->state.vs_uses_draw_params ||
        ice->state.vs_uses_derived_draw_params)
       crocus_update_draw_parameters(ice, draw, drawid_offset, indirect, sc);

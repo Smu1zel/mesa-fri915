@@ -979,8 +979,10 @@ static void *plain_shader(struct umd_blender *b, enum source source)
    return b->fs[source];
 }
 
-/* Larger pictures take longer than a field is on the screen. Intel's driver has a separate
- * switch for them, too. A field of the result also needs twice its pitch. */
+/* Larger pictures take longer than a field is on the screen, which would drop frames. On Gen 4, a
+ * field of 1920x1080 took 16 to 20 ms on a Q45, and only 16.7 ms are available at 60 Hz. On Gen 3,
+ * a field of the result also needs twice the pitch of the picture, which is too much for wide
+ * ones. Programs use the simple processor for these instead. */
 static bool can_weave(unsigned width, unsigned height) { return width <= 768 && height <= 576; }
 
 /* A frame for the time of one field of a picture, as Y, U, V. It has the rows of this field and

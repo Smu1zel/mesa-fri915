@@ -666,6 +666,12 @@ struct crocus_context {
       /** Is a PIPE_QUERY_PRIMITIVES_GENERATED query active? */
       bool prims_generated_query_active;
 
+      /** Gfx4-5: The running occlusion queries, and whether they are paused until
+       * the next draw because their batch was submitted.
+       */
+      struct list_head counting;
+      bool counting_paused;
+
       /** 3DSTATE_STREAMOUT and 3DSTATE_SO_DECL_LIST packets */
       uint32_t *streamout;
 

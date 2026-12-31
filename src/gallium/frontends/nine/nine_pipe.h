@@ -330,6 +330,7 @@ d3d9_to_pipe_format_checked(struct pipe_screen *screen,
          * format. In all cases, if the app reads the texture with a shader,
          * it gets depth on r and doesn't get stencil.*/
         case D3DFMT_D16:
+        case D3DFMT_DF16:
             /* D16 support is a requirement, but as it cannot be locked,
              * it is ok to revert to D24 */
             if (format_check_internal(PIPE_FORMAT_Z24X8_UNORM))

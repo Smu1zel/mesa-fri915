@@ -95,7 +95,21 @@ struct crocus_query {
 
    /* Fence for PIPE_QUERY_GPU_FINISHED. */
    struct pipe_fence_handle *fence;
+
+   /* Gfx4-5: The depth counter is not saved per context. It also counts the
+    * pixels of other programs, whose batches can run between two of ours. An
+    * occlusion query is therefore the sum of several parts, each of which
+    * begins and ends within the same batch. See crocus_pause_queries().
+    */
+   struct list_head counting;
+   unsigned part;
 };
+
+/* The number of parts that a query has room for. If a query runs through more
+ * batches than this, its last part continues until the end of the query. The
+ * result may then include pixels of other programs, but none are lost.
+ */
+#define MAX_PARTS (GFX_VER <= 5 ? 32 : 1)
 
 struct crocus_query_snapshots {
    /** crocus_render_condition's saved MI_PREDICATE_RESULT value. */
@@ -146,6 +160,14 @@ crocus_is_query_pipelined(struct crocus_query *q)
    default:
       return false;
    }
+}
+
+static bool
+is_occlusion(const struct crocus_query *q)
+{
+   return q->type == PIPE_QUERY_OCCLUSION_COUNTER ||
+          q->type == PIPE_QUERY_OCCLUSION_PREDICATE ||
+          q->type == PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE;
 }
 
 static void
@@ -295,6 +317,58 @@ write_overflow_values(struct crocus_context *ice, struct crocus_query *q, bool e
    }
 }
 #endif
+
+static void
+write_snapshot(struct crocus_context *ice, struct crocus_query *q, bool end)
+{
+   write_value(ice, q, q->query_state_ref.offset +
+               q->part * sizeof(struct crocus_query_snapshots) +
+               (end ? offsetof(struct crocus_query_snapshots, end) :
+                      offsetof(struct crocus_query_snapshots, start)));
+}
+
+#if GFX_VER <= 5
+/** Ends the current part of every running query before the batch is submitted. */
+static void
+crocus_pause_queries(struct crocus_batch *batch)
+{
+   struct crocus_context *ice = batch->ice;
+   if (batch->name != CROCUS_BATCH_RENDER || ice->state.counting_paused)
+      return;
+   list_for_each_entry(struct crocus_query, q, &ice->state.counting, counting) {
+      if (q->part + 1 < MAX_PARTS)
+         write_snapshot(ice, q, true);
+      ice->state.counting_paused = true;
+   }
+}
+
+/** Begins a new part of every running query, because a new batch is about to draw. */
+static void
+crocus_resume_queries(struct crocus_batch *batch)
+{
+   struct crocus_context *ice = batch->ice;
+   ice->state.counting_paused = false;
+   list_for_each_entry(struct crocus_query, q, &ice->state.counting, counting) {
+      if (q->part + 1 < MAX_PARTS) {
+         q->part++;
+         write_snapshot(ice, q, false);
+      }
+   }
+}
+
+/** Prepares the batch for a snapshot that begins or ends a query. A flush between
+ * the check of the space and the snapshot would mix up the parts, so this makes
+ * room first and then resumes the queries that a previous flush has paused.
+ */
+static void
+settle_queries(struct crocus_batch *batch)
+{
+   crocus_batch_maybe_flush(batch, 1500);
+   if (batch->ice->state.counting_paused)
+      crocus_resume_queries(batch);
+}
+#endif
+
 static uint64_t
 crocus_raw_timestamp_delta(uint64_t time0, uint64_t time1)
 {
@@ -333,7 +407,9 @@ calculate_result_on_cpu(const struct intel_device_info *devinfo,
    switch (q->type) {
    case PIPE_QUERY_OCCLUSION_PREDICATE:
    case PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE:
-      q->result = q->map->end != q->map->start;
+      q->result = false;
+      for (unsigned i = 0; i <= q->part; i++)
+         q->result |= q->map[i].end != q->map[i].start;
       break;
    case PIPE_QUERY_TIMESTAMP:
    case PIPE_QUERY_TIMESTAMP_DISJOINT:
@@ -362,6 +438,10 @@ calculate_result_on_cpu(const struct intel_device_info *devinfo,
          q->result /= 4;
       break;
    case PIPE_QUERY_OCCLUSION_COUNTER:
+      q->result = 0;
+      for (unsigned i = 0; i <= q->part; i++)
+         q->result += q->map[i].end - q->map[i].start;
+      break;
    case PIPE_QUERY_PRIMITIVES_GENERATED:
    case PIPE_QUERY_PRIMITIVES_EMITTED:
    default:
@@ -488,6 +568,7 @@ crocus_create_query(struct pipe_context *ctx,
    q->type = query_type;
    q->index = index;
    q->monitor = NULL;
+   list_inithead(&q->counting);
 
    if (q->type == PIPE_QUERY_PIPELINE_STATISTICS_SINGLE &&
        q->index == PIPE_STAT_QUERY_CS_INVOCATIONS)
@@ -529,6 +610,7 @@ crocus_destroy_query(struct pipe_context *ctx, struct pipe_query *p_query)
       crocus_syncobj_reference(screen, &query->syncobj, NULL);
       screen->base.fence_reference(ctx->screen, &query->fence, NULL);
    }
+   list_del(&query->counting);
    pipe_resource_reference(&query->query_state_ref.res, NULL);
    free(query);
 }
@@ -550,7 +632,7 @@ crocus_begin_query(struct pipe_context *ctx, struct pipe_query *query)
        q->type == PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE)
       size = sizeof(struct crocus_query_so_overflow);
    else
-      size = sizeof(struct crocus_query_snapshots);
+      size = sizeof(struct crocus_query_snapshots) * (is_occlusion(q) ? MAX_PARTS : 1);
 
    u_upload_alloc_ref(ice->query_buffer_uploader, 0,
                   size, util_next_power_of_two(size), &q->query_state_ref.offset,
@@ -567,6 +649,7 @@ crocus_begin_query(struct pipe_context *ctx, struct pipe_query *query)
 
    q->result = 0ull;
    q->ready = false;
+   q->part = 0;
    WRITE_ONCE(q->map->snapshots_landed, false);
 
    if (q->type == PIPE_QUERY_PRIMITIVES_GENERATED && q->index == 0) {
@@ -575,8 +658,9 @@ crocus_begin_query(struct pipe_context *ctx, struct pipe_query *query)
    }
 
 #if GFX_VER <= 5
-   if (q->type == PIPE_QUERY_OCCLUSION_COUNTER ||
-       q->type == PIPE_QUERY_OCCLUSION_PREDICATE) {
+   if (is_occlusion(q)) {
+      settle_queries(&ice->batches[q->batch_idx]);
+      list_addtail(&q->counting, &ice->state.counting);
       ice->state.stats_wm++;
       ice->state.dirty |= CROCUS_DIRTY_WM | CROCUS_DIRTY_COLOR_CALC_STATE;
    }
@@ -587,9 +671,7 @@ crocus_begin_query(struct pipe_context *ctx, struct pipe_query *query)
       write_overflow_values(ice, q, false);
    else
 #endif
-      write_value(ice, q,
-                  q->query_state_ref.offset +
-                  offsetof(struct crocus_query_snapshots, start));
+      write_snapshot(ice, q, false);
 
    return true;
 }
@@ -618,8 +700,9 @@ crocus_end_query(struct pipe_context *ctx, struct pipe_query *query)
    }
 
 #if GFX_VER <= 5
-   if (q->type == PIPE_QUERY_OCCLUSION_COUNTER ||
-       q->type == PIPE_QUERY_OCCLUSION_PREDICATE) {
+   if (is_occlusion(q)) {
+      settle_queries(batch);
+      list_delinit(&q->counting);
       ice->state.stats_wm--;
       ice->state.dirty |= CROCUS_DIRTY_WM | CROCUS_DIRTY_COLOR_CALC_STATE;
    }
@@ -635,9 +718,7 @@ crocus_end_query(struct pipe_context *ctx, struct pipe_query *query)
       write_overflow_values(ice, q, true);
    else
 #endif
-      write_value(ice, q,
-                  q->query_state_ref.offset +
-                  offsetof(struct crocus_query_snapshots, end));
+      write_snapshot(ice, q, true);
 
    crocus_batch_reference_signal_syncobj(batch, &q->syncobj);
    mark_available(ice, q);
@@ -999,6 +1080,10 @@ genX(crocus_init_screen_query)(struct crocus_screen *screen)
 #if GFX_VER >= 7
    screen->vtbl.emit_compute_predicate = crocus_emit_compute_predicate;
 #endif
+#if GFX_VER <= 5
+   screen->vtbl.pause_queries = crocus_pause_queries;
+   screen->vtbl.resume_queries = crocus_resume_queries;
+#endif
 }
 
 void
@@ -1006,6 +1091,7 @@ genX(crocus_init_query)(struct crocus_context *ice)
 {
    struct pipe_context *ctx = &ice->ctx;
 
+   list_inithead(&ice->state.counting);
    ctx->create_query = crocus_create_query;
    ctx->create_batch_query = crocus_create_batch_query;
    ctx->destroy_query = crocus_destroy_query;

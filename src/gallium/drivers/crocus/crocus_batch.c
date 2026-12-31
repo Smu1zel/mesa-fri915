@@ -750,6 +750,8 @@ crocus_finish_batch(struct crocus_batch *batch)
 {
 
    batch->no_wrap = true;
+   if (batch->screen->vtbl.pause_queries)
+      batch->screen->vtbl.pause_queries(batch);
    if (batch->screen->vtbl.finish_batch)
       batch->screen->vtbl.finish_batch(batch);
 

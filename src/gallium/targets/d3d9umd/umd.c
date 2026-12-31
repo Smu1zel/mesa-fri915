@@ -58,7 +58,7 @@ struct pipe_resource *
 softpipe_user_buffer_create(struct pipe_screen *screen, void *ptr,
                             unsigned bytes, unsigned bind_flags);
 
-enum { STREAMS = 16, TEXTURES = 16, COPIES = 16 };
+enum { STREAMS = 16, TEXTURES = 16, COPIES = 16, TARGETS = 4 };
 
 /* Bytes of a buffer. Empty if the end is zero. */
 struct range { unsigned begin, end; };
@@ -81,7 +81,7 @@ struct adapter {
    bool soft; /* Tests without the hardware */
    struct pipe_screen *screen; /* Answers questions only */
    D3DCAPS9 caps;
-   FORMATOP formats[48];
+   FORMATOP formats[64];
    unsigned nr_formats;
 };
 
@@ -126,7 +126,9 @@ struct device {
    struct picture_of { struct resource *r; unsigned sub; } target, front;
 };
 
-enum kind { SYSTEM, TEXTURE, CUBE, VOLUME, DEPTH, VERTICES, INDICES, YUV, DECODER_INPUT };
+/* NOTHING is a render target with the format NULL. Programs use it when they only want to draw to the
+ * depth buffer, since Direct3D 9 always requires a render target. It has no memory. */
+enum kind { SYSTEM, TEXTURE, CUBE, VOLUME, DEPTH, NOTHING, VERTICES, INDICES, YUV, DECODER_INPUT };
 
 struct resource {
    enum kind kind;
@@ -173,6 +175,8 @@ struct resource {
 struct query {
    D3DDDIQUERYTYPE type;
    unsigned sequence;
+   struct pipe_query *pixels; /* Counts visible pixels. Only occlusion queries have one. */
+   bool counting;
 };
 
 static HRESULT failed(const char *what, HRESULT hr)
@@ -203,6 +207,10 @@ static void flush(struct device *d) { d->pipe->flush(d->pipe, NULL, 0); }
 
 /* Or Gen 5. Vertices have to be in memory of the GPU there. */
 static bool gen4(const struct device *d) { return d->rt && d->adapter->info.Generation >= 4; }
+
+/* Whether the chip supports shader model 3.0, occlusion queries, and several render targets. Gen 3 has
+ * none of these, and neither does the software fallback claim them. */
+static bool modern(const struct adapter *a) { return !a->soft && a->info.Generation >= 4; }
 
 /* ---- Parts of Nine that need a window system elsewhere ------------------ */
 
@@ -364,21 +372,27 @@ static bool read_caps(struct adapter *a)
    c->Caps3 = D3DCAPS3_COPY_TO_VIDMEM | D3DCAPS3_COPY_TO_SYSTEMMEM;
    c->DevCaps2 = D3DDEVCAPS2_STREAMOFFSET | D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES |
                  D3DDEVCAPS2_VERTEXELEMENTSCANSHARESTREAMOFFSET;
-   c->PrimitiveMiscCaps &= ~(D3DPMISCCAPS_INDEPENDENTWRITEMASKS |
-                             D3DPMISCCAPS_MRTINDEPENDENTBITDEPTHS |
-                             D3DPMISCCAPS_MRTPOSTPIXELSHADERBLENDING);
    /* The runtime ignores drivers without vertex fog. It turns this into
     * D3DPMISCCAPS_FOGANDSPECULARALPHA for applications. */
    c->PrimitiveMiscCaps |= D3DPMISCCAPS_FOGINFVF;
    c->DevCaps |= D3DDEVCAPS_HWVERTEXBUFFER | D3DDEVCAPS_HWINDEXBUFFER | D3DDEVCAPS_SUBVOLUMELOCK;
-   c->NumSimultaneousRTs = 1;
-   c->VertexShaderVersion = D3DVS_VERSION(2, 0);
    c->MaxVertexShaderConst = 256;
-   c->VS20Caps = (D3DVSHADERCAPS2_0){.NumTemps = 12, .StaticFlowControlDepth = 1};
-   c->PixelShaderVersion = D3DPS_VERSION(2, 0);
-   c->PS20Caps = (D3DPSHADERCAPS2_0){.NumTemps = 12, .NumInstructionSlots = 96};
-   c->MaxVertexShader30InstructionSlots = c->MaxPixelShader30InstructionSlots = 0;
-   c->VertexTextureFilterCaps = 0;
+   if (modern(a)) {
+      /* The runtime rejects the whole driver if it reports shader model 3.0 without this mode. */
+      c->TextureAddressCaps |= D3DPTADDRESSCAPS_MIRRORONCE;
+      c->VolumeTextureAddressCaps |= D3DPTADDRESSCAPS_MIRRORONCE;
+   } else {
+      c->PrimitiveMiscCaps &= ~(D3DPMISCCAPS_INDEPENDENTWRITEMASKS |
+                                D3DPMISCCAPS_MRTINDEPENDENTBITDEPTHS |
+                                D3DPMISCCAPS_MRTPOSTPIXELSHADERBLENDING);
+      c->NumSimultaneousRTs = 1;
+      c->VertexShaderVersion = D3DVS_VERSION(2, 0);
+      c->VS20Caps = (D3DVSHADERCAPS2_0){.NumTemps = 12, .StaticFlowControlDepth = 1};
+      c->PixelShaderVersion = D3DPS_VERSION(2, 0);
+      c->PS20Caps = (D3DPSHADERCAPS2_0){.NumTemps = 12, .NumInstructionSlots = 96};
+      c->MaxVertexShader30InstructionSlots = c->MaxPixelShader30InstructionSlots = 0;
+      c->VertexTextureFilterCaps = 0;
+   }
    /* Windows 7 is the first with overlays in Direct3D 9. */
    if ((a->info.Features & IGFX_FEATURE_OVERLAY) && !is_vista()) c->Caps |= D3DCAPS_OVERLAY;
    if (!a->soft && a->info.Generation == 3) {
@@ -410,8 +424,14 @@ static void read_formats(struct adapter *a)
       D3DFMT_X8L8V8U8, D3DFMT_A2W10V10U10, D3DFMT_L6V5U5, D3DFMT_A4L4,
       D3DFMT_DXT1, D3DFMT_DXT2, D3DFMT_DXT3, D3DFMT_DXT4, D3DFMT_DXT5,
       D3DFMT_D16, D3DFMT_D24X8, D3DFMT_D24S8,
+      /* The formats from here on need Gen 4. */
+      D3DFMT_R16F, D3DFMT_G16R16F, D3DFMT_A16B16G16R16F, D3DFMT_R32F, D3DFMT_G32R32F, D3DFMT_A32B32G32R32F,
+      D3DFMT_A2B10G10R10, D3DFMT_A16B16G16R16, D3DFMT_ATI1, D3DFMT_ATI2, D3DFMT_INTZ, D3DFMT_DF16, D3DFMT_DF24,
    };
-   for (unsigned i = 0; i < ARRAY_SIZE(all); i++) {
+   unsigned nr = 0;
+   while (all[nr] != D3DFMT_R16F) nr++;
+   if (modern(a)) nr = ARRAY_SIZE(all);
+   for (unsigned i = 0; i < nr; i++) {
       const D3DFORMAT f = all[i];
       const enum pipe_format pf = d3d9_to_pipe_format_internal(f);
       const bool packed = util_format_is_compressed(pf);
@@ -419,6 +439,10 @@ static void read_formats(struct adapter *a)
       if (depth_stencil_format(f)) {
          if (usable(a, f, PIPE_TEXTURE_2D, PIPE_BIND_DEPTH_STENCIL, false))
             op = FORMATOP_ZSTENCIL | FORMATOP_ZSTENCIL_WITH_ARBITRARY_COLOR_DEPTH;
+         /* Shadow maps are depth buffers that a shader reads. INTZ, DF16, and DF24 return the depth,
+          * while the other formats return the result of a comparison. */
+         if (modern(a) && op && usable(a, f, PIPE_TEXTURE_2D, PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW, false))
+            op |= FORMATOP_TEXTURE;
       } else {
          if (usable(a, f, PIPE_TEXTURE_2D, PIPE_BIND_SAMPLER_VIEW, false))
             op |= FORMATOP_TEXTURE | FORMATOP_OFFSCREENPLAIN;
@@ -429,29 +453,42 @@ static void read_formats(struct adapter *a)
          if (util_format_srgb(pf) != pf &&
              usable(a, f, PIPE_TEXTURE_2D, PIPE_BIND_SAMPLER_VIEW, true))
             op |= FORMATOP_SRGBREAD;
+         if (modern(a) && (op & FORMATOP_TEXTURE)) op |= FORMATOP_VERTEXTEXTURE;
+         const bool wide = f == D3DFMT_R32F || f == D3DFMT_G32R32F || f == D3DFMT_A32B32G32R32F;
+         if (wide && a->info.Generation == 4) op |= FORMATOP_NOFILTER;
          const bool bump = f == D3DFMT_V8U8 || f == D3DFMT_Q8W8V8U8 || f == D3DFMT_V16U16 ||
                            f == D3DFMT_X8L8V8U8 || f == D3DFMT_A2W10V10U10 || f == D3DFMT_L6V5U5;
          if (bump && op) op |= FORMATOP_BUMPMAP;
-         if (!packed && !bump && f != D3DFMT_L16 && f != D3DFMT_G16R16 &&
+         const bool deep = wide || f == D3DFMT_R16F || f == D3DFMT_G16R16F || f == D3DFMT_A16B16G16R16F ||
+                           f == D3DFMT_G16R16 || f == D3DFMT_A16B16G16R16;
+         if (!packed && !bump && f != D3DFMT_L16 && (f != D3DFMT_G16R16 || modern(a)) &&
              usable(a, f, PIPE_TEXTURE_2D, PIPE_BIND_RENDER_TARGET, false)) {
             op |= FORMATOP_OFFSCREEN_RENDERTARGET | FORMATOP_SAME_FORMAT_RENDERTARGET |
-                  FORMATOP_SAME_FORMAT_UP_TO_ALPHA_RENDERTARGET | FORMATOP_AUTOGENMIPMAP;
+                  FORMATOP_SAME_FORMAT_UP_TO_ALPHA_RENDERTARGET;
+            if (!(op & FORMATOP_NOFILTER)) op |= FORMATOP_AUTOGENMIPMAP;
             if (util_format_srgb(pf) != pf &&
                 usable(a, f, PIPE_TEXTURE_2D, PIPE_BIND_RENDER_TARGET, true))
                op |= FORMATOP_SRGBWRITE;
-            if (f != D3DFMT_L8 && f != D3DFMT_A8)
+            if (f != D3DFMT_L8 && f != D3DFMT_A8 && !deep)
                op |= FORMATOP_CONVERT_TO_ARGB;
             /* The runtime turns the whole driver down for any other member. */
             if (f != D3DFMT_L8 && f != D3DFMT_A8 && f != D3DFMT_A8L8 && f != D3DFMT_A4R4G4B4 &&
-                f != D3DFMT_X4R4G4B4 && f != D3DFMT_A4L4)
+                f != D3DFMT_X4R4G4B4 && f != D3DFMT_A4L4 && !deep)
                op |= FORMATOP_MEMBEROFGROUP_ARGB;
          }
          /* What the kernel driver shows */
          if (f == D3DFMT_X8R8G8B8 || f == D3DFMT_R5G6B5) op |= FORMATOP_DISPLAYMODE | FORMATOP_3DACCELERATION;
       }
       if (op && (a->info.Features & IGFX_FEATURE_OVERLAY) && umd_overlay_format((D3DDDIFORMAT)f)) op |= FORMATOP_OVERLAY;
-      if (op) a->formats[a->nr_formats++] = (FORMATOP){(D3DDDIFORMAT)f, op, 0, 0, 0};
+      /* The runtime does not know the size of these two formats. Unless the driver reports it, the
+       * runtime cannot allocate system memory for managed textures, and locking them fails. */
+      const bool sized = op && (f == D3DFMT_ATI1 || f == D3DFMT_ATI2);
+      if (sized) op |= FORMATOP_PIXELSIZE;
+      if (op) a->formats[a->nr_formats++] = (FORMATOP){(D3DDDIFORMAT)f, op, 0, 0, sized ? 8 : 0};
    }
+   if (modern(a))
+      a->formats[a->nr_formats++] = (FORMATOP){
+         (D3DDDIFORMAT)D3DFMT_NULL, FORMATOP_OFFSCREEN_RENDERTARGET | FORMATOP_SAME_FORMAT_RENDERTARGET, 0, 0, 0};
    /* For video. Direct3D converts them only to RGB, and only when it copies. The chip can
     * also convert two of them while it samples a texture. */
    static const D3DFORMAT yuv[] = {
@@ -546,7 +583,8 @@ static HRESULT APIENTRY get_caps(HANDLE h, const D3DDDIARG_GETCAPS *arg)
    const void *from = NULL;
    unsigned bytes = 0;
    UINT count = 0;
-   D3DDDIQUERYTYPE event = D3DDDIQUERYTYPE_EVENT;
+   static const D3DDDIQUERYTYPE queries[] = {D3DDDIQUERYTYPE_EVENT, D3DDDIQUERYTYPE_OCCLUSION};
+   const unsigned nr_queries = modern(a) ? 2 : 1;
    HRESULT hr;
    /* Color keys, mirrors and any scale are drawn by blt() below. */
    enum { SOURCE_KEY = 0x200, MIRROR_AND_STRETCH = 0x3fcc0 }; /* DDCKEYCAPS_ and DDFXCAPS_ */
@@ -590,13 +628,13 @@ static HRESULT APIENTRY get_caps(HANDLE h, const D3DDDIARG_GETCAPS *arg)
       bytes = a->nr_formats * sizeof(a->formats[0]);
       break;
    case D3DDDICAPS_GETD3DQUERYCOUNT:
-      count = 1;
+      count = nr_queries;
       from = &count;
       bytes = sizeof(count);
       break;
    case D3DDDICAPS_GETD3DQUERYDATA:
-      from = &event;
-      bytes = sizeof(event);
+      from = queries;
+      bytes = nr_queries * sizeof(queries[0]);
       break;
    case D3DDDICAPS_GETMULTISAMPLEQUALITYLEVELS:
       if (arg->DataSize >= sizeof(DDIMULTISAMPLEQUALITYLEVELSDATA)) {
@@ -663,7 +701,7 @@ storage(const struct resource *r, unsigned sub, unsigned *level, unsigned *layer
 static IDirect3DSurface9 *surface(const struct resource *r, unsigned sub)
 {
    if (sub >= r->nr_info) return NULL;
-   if (r->kind == DEPTH) return (IDirect3DSurface9 *)r->nine[0];
+   if (r->kind == DEPTH || r->kind == NOTHING) return (IDirect3DSurface9 *)r->nine[0];
    if (r->kind == TEXTURE)
       return (IDirect3DSurface9 *)((struct NineTexture9 *)r->nine[sub / r->mips])->surfaces[sub % r->mips];
    IDirect3DSurface9 *s = NULL;
@@ -690,13 +728,18 @@ static void unbind(struct device *d, const struct resource *r)
    struct nine_state *s = &d->nine->state;
    for (unsigned n = 0; n < r->nr_nine; n++) {
       const void *object = r->nine[n];
-      for (unsigned i = 0; i < TEXTURES; i++)
-         if (s->texture[i] == object) NineDevice9_SetTexture(d->nine, i, NULL);
+      for (unsigned i = 0; i < NINE_MAX_SAMPLERS; i++)
+         if (s->texture[i] == object) NineDevice9_SetTexture(d->nine, i < TEXTURES ? i : D3DDMAPSAMPLER + i - TEXTURES, NULL);
       for (unsigned i = 0; i < STREAMS; i++)
          if (s->stream[i] == object) NineDevice9_SetStreamSource(d->nine, i, NULL, 0, 0);
       if (s->idxbuf == object) NineDevice9_SetIndices(d->nine, NULL);
       if (s->ds == object) NineDevice9_SetDepthStencilSurface(d->nine, NULL);
-      if (s->rt[0] && NineUnknown(s->rt[0])->container == object) set_target(d, NULL);
+      if (s->ds && NineUnknown(s->ds)->container == object) NineDevice9_SetDepthStencilSurface(d->nine, NULL);
+      for (unsigned i = 0; i < TARGETS; i++) {
+         if (!s->rt[i] || (s->rt[i] != object && NineUnknown(s->rt[i])->container != object)) continue;
+         if (i) NineDevice9_SetRenderTarget(d->nine, i, NULL);
+         else set_target(d, NULL);
+      }
    }
 }
 
@@ -899,7 +942,7 @@ import(struct device *d, const struct resource *r, D3DKMT_HANDLE handle,
 static DWORD nine_usage(const struct resource *r)
 {
    return (r->flags.RenderTarget || r->attached ? D3DUSAGE_RENDERTARGET : 0) |
-          (r->flags.Dynamic ? D3DUSAGE_DYNAMIC : 0);
+          (r->flags.ZBuffer ? D3DUSAGE_DEPTHSTENCIL : 0) | (r->flags.Dynamic ? D3DUSAGE_DYNAMIC : 0);
 }
 
 static HRESULT wrap_texture(struct device *d, const struct resource *r, struct NineUnknown **out,
@@ -1052,7 +1095,7 @@ static HRESULT APIENTRY create_resource(HANDLE h, D3DDDIARG_CREATERESOURCE *arg)
    if (arg->MultisampleType > D3DDDIMULTISAMPLE_NONE) return D3DERR_NOTAVAILABLE;
 
    const unsigned mips = CLAMP(arg->MipLevels, 1, arg->SurfCount);
-   const bool plain = !f.VertexBuffer && !f.IndexBuffer && !f.ZBuffer && !f.CubeMap && !f.Volume;
+   const bool plain = !f.VertexBuffer && !f.IndexBuffer && (!f.ZBuffer || f.Texture) && !f.CubeMap && !f.Volume;
    struct resource *r = new_resource(arg->SurfCount, plain ? arg->SurfCount / mips : 1);
    if (!r) return E_OUTOFMEMORY;
    memcpy(r->info, arg->pSurfList, arg->SurfCount * sizeof(*r->info));
@@ -1083,7 +1126,11 @@ static HRESULT APIENTRY create_resource(HANDLE h, D3DDDIARG_CREATERESOURCE *arg)
       if (arg->Pool == D3DDDIPOOL_SYSTEMMEM) {
          r->kind = SYSTEM;
          r->nr_nine = 0;
-      } else if (f.ZBuffer) {
+      } else if (r->format == D3DFMT_NULL) {
+         r->kind = NOTHING;
+         hr = NineDevice9_CreateRenderTarget(d->nine, s->Width, s->Height, r->format, D3DMULTISAMPLE_NONE, 0, FALSE,
+                                             (IDirect3DSurface9 **)&r->nine[0], NULL);
+      } else if (f.ZBuffer && !f.Texture) {
          r->kind = DEPTH;
          hr = NineDevice9_CreateDepthStencilSurface(d->nine, s->Width, s->Height, r->format,
                                                     D3DMULTISAMPLE_NONE, 0, FALSE,
@@ -1189,6 +1236,14 @@ static unsigned offset_of(enum pipe_format f, int x, int y, int z, unsigned pitc
 {
    return z * slice + util_format_get_nblocksy(f, y) * pitch +
           util_format_get_nblocksx(f, x) * util_format_get_blocksize(f);
+}
+
+/* The runtime treats ATI1 and ATI2 like uncompressed formats, so the pitch that it reports is wrong for
+ * them. Programs are aware of this and write the rows of blocks without gaps. */
+static unsigned memory_pitch(const struct resource *r, unsigned sub)
+{
+   return r->format == D3DFMT_ATI1 || r->format == D3DFMT_ATI2 ? util_format_get_stride(r->pf, r->info[sub].Width) :
+                                                                 r->info[sub].SysMemPitch;
 }
 
 /* Slices of volumes are not adjacent in i915 memory. For compressed surfaces the runtime
@@ -1429,11 +1484,11 @@ static HRESULT copy(struct device *d, struct resource *dst, unsigned dst_sub, in
    if (from->width <= 0 || from->height <= 0 || from->depth <= 0) return S_OK;
    if (to && !res) {
       const uint8_t *data = (const uint8_t *)si->pSysMem +
-         offset_of(src->pf, from->x, from->y, from->z, si->SysMemPitch, si->SysMemSlicePitch);
+         offset_of(src->pf, from->x, from->y, from->z, memory_pitch(src, src_sub), si->SysMemSlicePitch);
       u_box_3d(x, y, z + dst_layer, from->width, from->height, from->depth, &box);
       const int64_t begin = umd_begin();
       d->pipe->texture_subdata(d->pipe, to, dst_level, PIPE_MAP_WRITE, &box, data,
-                               si->SysMemPitch, si->SysMemSlicePitch);
+                               memory_pitch(src, src_sub), si->SysMemSlicePitch);
       umd_end(UMD_UPLOAD, begin);
       return S_OK;
    }
@@ -1457,11 +1512,11 @@ static HRESULT copy(struct device *d, struct resource *dst, unsigned dst_sub, in
          pitch = t->stride;
       } else {
          data = (const uint8_t *)si->pSysMem +
-            offset_of(src->pf, from->x, from->y, from->z + i, si->SysMemPitch, si->SysMemSlicePitch);
-         pitch = si->SysMemPitch;
+            offset_of(src->pf, from->x, from->y, from->z + i, memory_pitch(src, src_sub), si->SysMemSlicePitch);
+         pitch = memory_pitch(src, src_sub);
       }
       util_copy_rect((uint8_t *)di->pSysMem + (z + i) * di->SysMemSlicePitch, dst->pf,
-                     di->SysMemPitch, x, y, from->width, from->height, data, pitch, 0, 0);
+                     memory_pitch(dst, dst_sub), x, y, from->width, from->height, data, pitch, 0, 0);
       if (t) d->pipe->texture_unmap(d->pipe, t);
    }
    return S_OK;
@@ -1793,9 +1848,10 @@ static HRESULT APIENTRY depth_fill(HANDLE h, const D3DDDIARG_DEPTHFILL *arg)
    struct resource *r = arg->hResource;
    const RECT *t = &arg->DstRect;
    TRACE("DepthFill %p", r);
-   if (r->kind != DEPTH) return E_INVALIDARG;
-   struct pipe_resource *res = NineResource9(r->nine[0])->resource;
-   struct pipe_surface s = {.format = res->format, .texture = res};
+   unsigned level, layer;
+   struct pipe_resource *res = storage(r, arg->SubResourceIndex, &level, &layer);
+   if (!res || !util_format_is_depth_or_stencil(res->format)) return E_INVALIDARG;
+   struct pipe_surface s = {.format = res->format, .level = level, .first_layer = layer, .last_layer = layer, .texture = res};
    const bool d16 = r->format == D3DFMT_D16;
    const double depth = d16 ? (arg->Depth & 0xffff) / 65535.0 :
                         r->format == D3DFMT_D24S8 ? (arg->Depth >> 8) / 16777215.0 :
@@ -1877,6 +1933,12 @@ static HRESULT APIENTRY set_render_state(HANDLE h, const D3DDDIARG_RENDERSTATE *
    return S_OK;
 }
 
+/* The samplers for vertex textures do not follow those for pixels. They have separate numbers. */
+static bool sampler_exists(const struct device *d, UINT stage)
+{
+   return stage < TEXTURES || (modern(d->adapter) && stage >= D3DVERTEXTEXTURESAMPLER0 && stage <= D3DVERTEXTEXTURESAMPLER3);
+}
+
 static HRESULT APIENTRY set_stage_state(HANDLE h, const D3DDDIARG_TEXTURESTAGESTATE *arg)
 {
    struct device *d = h;
@@ -1890,8 +1952,9 @@ static HRESULT APIENTRY set_stage_state(HANDLE h, const D3DDDIARG_TEXTURESTAGEST
       [D3DDDITSS_DMAPOFFSET] = D3DSAMP_DMAPOFFSET,
    };
    TRACE("StageState %u.%d = %08x", arg->Stage, arg->State, arg->Value);
-   if (arg->Stage >= TEXTURES || arg->State <= 0 || arg->State > D3DDDITSS_TEXTURECOLORKEYVAL) return S_OK;
+   if (!sampler_exists(d, arg->Stage) || arg->State <= 0 || arg->State > D3DDDITSS_TEXTURECOLORKEYVAL) return S_OK;
    if (arg->State == D3DDDITSS_DISABLETEXTURECOLORKEY || arg->State == D3DDDITSS_TEXTURECOLORKEYVAL) {
+      if (arg->Stage >= TEXTURES) return S_OK;
       /* These belong to the texture that is bound. */
       struct NineBaseTexture9 *t = d->nine->state.texture[arg->Stage];
       if (t) {
@@ -1912,7 +1975,7 @@ static HRESULT APIENTRY set_texture(HANDLE h, UINT stage, HANDLE texture)
    struct device *d = h;
    struct resource *r = texture;
    TRACE("SetTexture %u = %p", stage, r);
-   if (stage >= TEXTURES) return S_OK; /* No vertex textures */
+   if (!sampler_exists(d, stage)) return S_OK;
    if (r && r->kind != TEXTURE && r->kind != CUBE && r->kind != VOLUME) {
       umd_log("SetTexture: kind %d", r->kind);
       r = NULL;
@@ -1923,11 +1986,15 @@ static HRESULT APIENTRY set_texture(HANDLE h, UINT stage, HANDLE texture)
 
 static HRESULT APIENTRY set_render_target(HANDLE h, const D3DDDIARG_SETRENDERTARGET *arg)
 {
+   struct device *d = h;
    struct resource *r = arg->hRenderTarget;
    TRACE("SetRenderTarget %u = %p.%u", arg->RenderTargetIndex, r, arg->SubResourceIndex);
-   if (arg->RenderTargetIndex) return S_OK;
-   ((struct device *)h)->target = (struct picture_of){r, arg->SubResourceIndex};
-   set_target(h, r ? surface(r, arg->SubResourceIndex) : NULL);
+   if (arg->RenderTargetIndex >= d->adapter->caps.NumSimultaneousRTs) return S_OK;
+   if (arg->RenderTargetIndex)
+      return failed("SetRenderTarget", NineDevice9_SetRenderTarget(d->nine, arg->RenderTargetIndex,
+                                                                   r ? surface(r, arg->SubResourceIndex) : NULL));
+   d->target = (struct picture_of){r, arg->SubResourceIndex};
+   set_target(d, r ? surface(r, arg->SubResourceIndex) : NULL);
    return S_OK;
 }
 
@@ -1936,7 +2003,7 @@ static HRESULT APIENTRY set_depth_stencil(HANDLE h, const D3DDDIARG_SETDEPTHSTEN
    struct device *d = h;
    struct resource *r = arg->hZBuffer;
    TRACE("SetDepthStencil %p", r);
-   return NineDevice9_SetDepthStencilSurface(d->nine, r && r->kind == DEPTH ? surface(r, 0) : NULL);
+   return NineDevice9_SetDepthStencilSurface(d->nine, r && (r->kind == DEPTH || r->flags.ZBuffer) ? surface(r, 0) : NULL);
 }
 
 /* Windows sets one half of it at a time, also while it records a state block. */
@@ -2104,23 +2171,25 @@ static HRESULT APIENTRY delete_object(HANDLE h, HANDLE object)
    return S_OK;
 }
 
-static void trace_code(const char *what, const void *shader, const UINT *code, UINT bytes)
+/* Called before the translation of a shader, so that the log also contains those that fail. */
+static void trace_code(const char *what, const UINT *code, UINT bytes)
 {
    char line[16 * 9 + 1];
    if (!umd_trace && !umd_shaders) return;
    for (UINT i = 0; i < bytes / 4; i += 16) {
       for (UINT k = 0; k < 16 && i + k < bytes / 4; k++) sprintf(line + k * 9, " %08x", code[i + k]);
-      umd_log("%s %p:%s", what, shader, line);
+      umd_log("%s:%s", what, line);
    }
 }
 
 static HRESULT APIENTRY create_vs(HANDLE h, D3DDDIARG_CREATEVERTEXSHADERFUNC *arg, const UINT *code)
 {
-   struct NineVertexShader9 *vs;
+   struct NineVertexShader9 *vs = NULL;
    TRACE("CreateVertexShaderFunc %u bytes", arg->Size);
+   trace_code("vs", code, arg->Size);
    const HRESULT hr = NineVertexShader9_new(((struct device *)h)->nine, &vs, (const DWORD *)code, NULL);
    if (SUCCEEDED(hr)) arg->ShaderHandle = vs;
-   trace_code("vs", vs, code, arg->Size);
+   TRACE(" = %p", vs);
    return failed("CreateVertexShaderFunc", hr);
 }
 
@@ -2133,11 +2202,12 @@ static HRESULT APIENTRY set_vs(HANDLE h, HANDLE vs)
 
 static HRESULT APIENTRY create_ps(HANDLE h, D3DDDIARG_CREATEPIXELSHADER *arg, const UINT *code)
 {
-   struct NinePixelShader9 *ps;
+   struct NinePixelShader9 *ps = NULL;
    TRACE("CreatePixelShader %u bytes", arg->CodeSize);
+   trace_code("ps", code, arg->CodeSize);
    const HRESULT hr = NinePixelShader9_new(((struct device *)h)->nine, &ps, (const DWORD *)code, NULL);
    if (SUCCEEDED(hr)) arg->ShaderHandle = ps;
-   trace_code("ps", ps, code, arg->CodeSize);
+   TRACE(" = %p", ps);
    return failed("CreatePixelShader", hr);
 }
 
@@ -2272,11 +2342,18 @@ static struct NineUnknown *upload(struct device *d, struct NineUnknown **b, bool
 }
 
 /* Gives Nine the application's memory for the length of one draw. */
-static HRESULT attach_streams(struct device *d, unsigned first, unsigned vertices)
+static HRESULT attach_streams(struct device *d, unsigned first_vertex, unsigned last_vertex)
 {
+   const UINT *freq = d->nine->state.stream_freq;
    HRESULT hr = S_OK;
    for (unsigned i = 0; i < STREAMS; i++) {
       if (!d->um[i].data) continue;
+      unsigned first = first_vertex, vertices = last_vertex;
+      /* Streams with data for instances advance once per a number of instances, not per vertex. */
+      if (freq[i] & D3DSTREAMSOURCE_INSTANCEDATA) {
+         first = 0;
+         vertices = DIV_ROUND_UP(MAX2(freq[0] & 0x7fffff, 1), MAX2(freq[i] & 0x7fffff, 1));
+      }
       if (gen4(d)) {
          const unsigned stride = d->um[i].stride;
          unsigned offset;
@@ -2608,18 +2685,30 @@ static HRESULT APIENTRY destroy_overlay(HANDLE h, const D3DDDIARG_DESTROYOVERLAY
 
 static HRESULT APIENTRY create_query(HANDLE h, D3DDDIARG_CREATEQUERY *arg)
 {
+   struct device *d = h;
+   const bool pixels = arg->QueryType == D3DDDIQUERYTYPE_OCCLUSION && modern(d->adapter);
    TRACE("CreateQuery %d", arg->QueryType);
-   if (arg->QueryType != D3DDDIQUERYTYPE_EVENT) return D3DERR_NOTAVAILABLE;
+   if (arg->QueryType != D3DDDIQUERYTYPE_EVENT && !pixels) return D3DERR_NOTAVAILABLE;
    struct query *q = calloc(1, sizeof(*q));
    if (!q) return E_OUTOFMEMORY;
    q->type = arg->QueryType;
+   if (pixels && !(q->pixels = d->pipe->create_query(d->pipe, PIPE_QUERY_OCCLUSION_COUNTER, 0))) {
+      free(q);
+      return E_OUTOFMEMORY;
+   }
    arg->hQuery = q;
    return S_OK;
 }
 
 static HRESULT APIENTRY destroy_query(HANDLE h, const HANDLE query)
 {
-   free(query);
+   struct device *d = h;
+   struct query *q = query;
+   if (q && q->pixels) {
+      if (q->counting) d->pipe->end_query(d->pipe, q->pixels);
+      d->pipe->destroy_query(d->pipe, q->pixels);
+   }
+   free(q);
    return S_OK;
 }
 
@@ -2627,18 +2716,35 @@ static HRESULT APIENTRY issue_query(HANDLE h, const D3DDDIARG_ISSUEQUERY *arg)
 {
    struct device *d = h;
    struct query *q = arg->hQuery;
+   TRACE("IssueQuery %p flags %x", q, arg->Flags.Value);
+   if (q->pixels) {
+      if (q->counting) d->pipe->end_query(d->pipe, q->pixels);
+      else if (!arg->Flags.Begin && !d->pipe->begin_query(d->pipe, q->pixels)) return E_OUTOFMEMORY;
+      else if (!arg->Flags.Begin) d->pipe->end_query(d->pipe, q->pixels); /* The query was never begun, so its result is zero. */
+      q->counting = arg->Flags.Begin && d->pipe->begin_query(d->pipe, q->pixels);
+      if (arg->Flags.Begin && !q->counting) return failed("Pixel count", E_OUTOFMEMORY);
+   }
    if (!arg->Flags.End) return S_OK;
    flush(d);
    if (d->rt) q->sequence = umd_runtime_sequence(d->rt);
    return S_OK;
 }
 
+/* May run in another thread than the drawing. That is safe, because issue_query has already submitted
+ * all commands of the query, and the context has nothing left to do for it. */
 static HRESULT APIENTRY get_query_data(HANDLE h, const D3DDDIARG_GETQUERYDATA *arg)
 {
    struct device *d = h;
    const struct query *q = arg->hQuery;
+   union pipe_query_result result = {0};
    if (d->rt && !umd_runtime_passed(d->rt, q->sequence)) return S_FALSE;
-   if (arg->pData) *(BOOL *)arg->pData = TRUE;
+   if (!arg->pData) return S_OK;
+   if (q->pixels) {
+      d->pipe->get_query_result(d->pipe, q->pixels, true, &result);
+      *(UINT *)arg->pData = MIN2(result.u64, UINT32_MAX);
+   } else {
+      *(BOOL *)arg->pData = TRUE;
+   }
    return S_OK;
 }
 

@@ -529,6 +529,7 @@ crocus_is_format_supported(struct pipe_screen *pscreen,
 
       /* I said them, but I lied them. */
       if (devinfo->ver < 5 && (format == ISL_FORMAT_R32G32B32A32_FLOAT ||
+                               format == ISL_FORMAT_R32G32_FLOAT ||
                                format == ISL_FORMAT_R24_UNORM_X8_TYPELESS ||
                                format == ISL_FORMAT_R32_FLOAT ||
                                format == ISL_FORMAT_R32_FLOAT_X8X24_TYPELESS))

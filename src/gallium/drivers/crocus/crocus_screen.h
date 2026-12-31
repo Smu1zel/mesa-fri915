@@ -142,6 +142,8 @@ struct crocus_vtable {
    void (*lost_genx_state)(struct crocus_context *ice, struct crocus_batch *batch);
 
    void (*finish_batch)(struct crocus_batch *batch); /* haswell only */
+   void (*pause_queries)(struct crocus_batch *batch); /* gfx4-5 only */
+   void (*resume_queries)(struct crocus_batch *batch);
 
    void (*upload_urb_fence)(struct crocus_batch *batch); /* gen4/5 only */
 
