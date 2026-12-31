@@ -18,6 +18,7 @@
 #include <d3d9caps.h>
 #include <initguid.h>
 #include "ddi.h"
+#include "media.h"
 #include "memory.h"
 #include "video.h"
 
@@ -34,6 +35,7 @@
 #include "i915/i915_resource.h"
 #include "i915/i915_screen.h"
 #include "i915/i915_winsys.h"
+#include "i915/wddm/driver.h"
 #include "i915/wddm/settings.h"
 
 /* The processor that looks at the picture before to deinterlace */
@@ -156,6 +158,13 @@ struct umd_yuv *umd_yuv_create(struct umd_runtime *rt, struct pipe_screen *scree
 
 struct umd_memory *umd_yuv_memory(const struct umd_yuv *s) { return s->memory; }
 
+struct umd_yuv_planes umd_yuv_planes(const struct umd_yuv *s)
+{
+   return (struct umd_yuv_planes){
+      .offset = {0, plane_at(s->f, 2, s->pitch, s->height).offset, plane_at(s->f, 1, s->pitch, s->height).offset}, .pitch = s->pitch,
+   };
+}
+
 void umd_yuv_describe(const struct umd_yuv *s, IGFX_OVERLAY *o)
 {
    o->Format = s->f->format == YUY2 ? IGFX_OVERLAY_YUY2 : s->f->format == UYVY ? IGFX_OVERLAY_UYVY : IGFX_OVERLAY_PLANAR;
@@ -269,6 +278,14 @@ void umd_yuv_fill_memory(D3DDDIFORMAT format, struct umd_pixels dst, const RECT 
 struct picture {
    uint16_t decoded, deblocked, forward, backward, width_minus1, height_minus1;
    uint8_t macroblock[2], block[2], bpp, structure, second, intra, backward_prediction;
+   uint8_t averaging, precision, chroma, scan_fixed, scan, readback, rounding, residual8, overflow, extrapolation;
+   uint8_t deblocked_too, confined, vectors4, overlapped, binary, resampling, reserved;
+   uint16_t codes, elements; /* Of the bits, if the chip reads them */
+   uint8_t concealment[2];
+};
+struct matrices {
+   uint8_t new[4]; /* Of the intra and other macroblocks for Y, and then for the colors, which 4:2:0 does not have */
+   uint16_t values[4][64];
 };
 struct macroblock {
    uint16_t address, type;
@@ -278,7 +295,9 @@ struct macroblock {
    int16_t vectors[4][2]; /* Missing in I pictures */
 };
 #pragma pack(pop)
-_Static_assert(offsetof(struct picture, structure) == 17 && sizeof(struct macroblock) == 32, "DXVA structures");
+_Static_assert(offsetof(struct picture, structure) == 17 && offsetof(struct picture, codes) == 38 &&
+               sizeof(struct picture) == 44 && sizeof(struct macroblock) == 32 && sizeof(struct matrices) == 516 &&
+               sizeof(struct umd_media_slice) == 22, "DXVA structures");
 
 enum { MB_INTRA = 1, MB_FORWARD = 2, MB_BACKWARD = 4, MB_FIELD_DCT = 32 };
 enum { MOTION_FIELD = 1, MOTION_FRAME = 2, MOTION_DUAL = 3 }; /* In a field 2 means 16x8. */
@@ -287,7 +306,8 @@ enum { SURFACES = 64, NONE = 0xffff };
 struct umd_decoder {
    struct umd_runtime *rt;
    struct i915_winsys *ws;
-   struct umd_yuv *target;
+   struct umd_media *media; /* Reads the slices by itself. Only the members up to "before" are in use then. */
+   struct umd_yuv *target, *references[2];
    struct umd_yuv *surfaces[SURFACES]; /* By their number in the picture parameters */
    struct picture picture;
    bool known;               /* The picture parameters of this frame have arrived */
@@ -303,18 +323,24 @@ static void drop_residual(struct umd_decoder *);
 
 struct umd_decoder *umd_decoder_create(struct umd_runtime *rt, struct pipe_screen *screen, const GUID *id)
 {
-   if (!IsEqualGUID(id, &DXVADDI_ModeMPEG2_MoComp)) return NULL;
+   const bool slices = fri915_screen_transport(screen)->generation >= 4;
+   if (!IsEqualGUID(id, slices ? &DXVADDI_ModeMPEG2_VLD : &DXVADDI_ModeMPEG2_MoComp)) return NULL;
    struct umd_decoder *d = calloc(1, sizeof(*d));
    if (!d) return NULL;
    d->rt = rt;
-   d->ws = i915_screen(screen)->iws;
    d->last = d->before = NONE;
+   if (!slices) d->ws = i915_screen(screen)->iws;
+   else if (!(d->media = umd_media_create(rt, screen))) {
+      free(d);
+      return NULL;
+   }
    return d;
 }
 
 void umd_decoder_destroy(struct umd_decoder *d)
 {
    drop_residual(d);
+   umd_media_destroy(d->media);
    free(d);
 }
 
@@ -384,6 +410,8 @@ static HRESULT start_picture(struct umd_decoder *d)
       from[0] = p->forward;
       from[1] = p->backward;
    }
+   for (unsigned i = 0; i < 2; i++) d->references[i] = reference(d, from[i]);
+   if (d->media) return S_OK;
    d->nr_handles = 0;
    d->video = (IGFX_EXEC_VIDEO){
       .Width = width, .Height = height, .Pitch = d->target->pitch,
@@ -392,8 +420,8 @@ static HRESULT start_picture(struct umd_decoder *d)
                (p->intra ? IGFX_VIDEO_INTRA8 : 0),
    };
    d->video.Target = planes(d, d->target);
-   d->video.Forward = planes(d, reference(d, from[0]));
-   d->video.Backward = planes(d, reference(d, from[1]));
+   d->video.Forward = planes(d, d->references[0]);
+   d->video.Backward = planes(d, d->references[1]);
    d->video.Residual = d->nr_handles;
    return S_OK;
 }
@@ -510,9 +538,29 @@ static HRESULT upload(struct umd_decoder *d, const void *data, unsigned bytes)
    return S_OK;
 }
 
+/* The chip decodes the slices by itself. */
+static HRESULT decode_slices(struct umd_decoder *d, const struct umd_decode_data *slices, const struct umd_decode_data *bits)
+{
+   const struct picture *p = &d->picture;
+   struct umd_media_picture picture = {
+      .width = p->width_minus1 + 1, .height = (p->height_minus1 + 1) << (p->structure != IGFX_VIDEO_FRAME),
+      .structure = p->structure, .type = p->intra ? 1 : p->backward_prediction ? 3 : 2, .codes = p->codes,
+      .elements = p->elements, .target = d->target, .forward = {d->references[0], d->references[0]},
+      .backward = {d->references[1], d->references[1]},
+   };
+   if (picture.type == 2) {
+      /* The second field finds the first one in the target itself, and dual prime reads both fields of one picture. */
+      const unsigned other = p->structure == IGFX_VIDEO_TOP;
+      if (p->second) picture.forward[other] = d->target;
+      memcpy(picture.backward, picture.forward, sizeof(picture.backward));
+   }
+   return umd_media_decode(d->media, &picture, (const struct umd_media_slice *)slices->data,
+                           slices->bytes / sizeof(struct umd_media_slice), bits->data, bits->bytes) ? S_OK : D3DERR_DRIVERINTERNALERROR;
+}
+
 HRESULT umd_decoder_execute(struct umd_decoder *d, const struct umd_decode_data *data, unsigned count)
 {
-   const struct umd_decode_data *control = NULL;
+   const struct umd_decode_data *control = NULL, *bits = NULL;
    HRESULT hr = S_OK;
    if (!d->target || d->target->f->format != IMC3) return E_INVALIDARG;
    for (unsigned i = 0; i < count && SUCCEEDED(hr); i++) {
@@ -528,14 +576,29 @@ HRESULT umd_decoder_execute(struct umd_decoder *d, const struct umd_decode_data 
          control = b;
          break;
       case D3DDDIFMT_RESIDUALDIFFERENCEDATA:
-         hr = upload(d, b->data, b->bytes);
+         if (d->ws) hr = upload(d, b->data, b->bytes);
+         break;
+      case D3DDDIFMT_INVERSEQUANTIZATIONDATA: {
+         struct matrices matrices;
+         if (!d->media) break;
+         if (b->bytes < sizeof(matrices)) return E_INVALIDARG;
+         memcpy(&matrices, b->data, sizeof(matrices));
+         umd_media_matrices(d->media, matrices.new[0] ? matrices.values[0] : NULL, matrices.new[1] ? matrices.values[1] : NULL);
+         break;
+      }
+      case D3DDDIFMT_SLICECONTROLDATA:
+         control = b;
+         break;
+      case D3DDDIFMT_BITSTREAMDATA:
+         bits = b;
          break;
       default:
          break;
       }
    }
    if (FAILED(hr) || !control) return hr;
-   if (!d->known) return E_INVALIDARG;
+   if (!d->known || !d->media != !bits) return E_INVALIDARG;
+   if (d->media) return decode_slices(d, control, bits);
    if (!d->residual && FAILED(hr = upload(d, "", 0))) return hr; /* Only motion */
    return decode(d, control->data, control->bytes, control->macroblocks);
 }
@@ -1315,8 +1378,9 @@ static bool give(const D3DDDIARG_GETCAPS *arg, const void *data, size_t bytes)
 
 static bool count(const D3DDDIARG_GETCAPS *arg, UINT n) { return give(arg, &n, sizeof(n)); }
 
-bool umd_video_caps(const D3DDDIARG_GETCAPS *arg, bool decoder)
+bool umd_video_caps(const D3DDDIARG_GETCAPS *arg, enum umd_mpeg2 decoder)
 {
+   const GUID *mode = decoder == UMD_MPEG2_SLICES ? &DXVADDI_ModeMPEG2_VLD : &DXVADDI_ModeMPEG2_MoComp;
    static const D3DDDIFORMAT outputs[] = {D3DDDIFMT_X8R8G8B8, D3DDDIFMT_A8R8G8B8, YUY2}, target = IMC3;
    static const D3DDDIFORMAT substreams[] = {AYUV, AI44, D3DDDIFMT_A8R8G8B8};
    /* Programs take the first one that fits. Only YUV surfaces have views of a single field. */
@@ -1327,21 +1391,29 @@ bool umd_video_caps(const D3DDDIARG_GETCAPS *arg, bool decoder)
                             arg->Type <= D3DDDICAPS_GETDECODECONFIGURATIONS ? (in->VideoDesc.SampleWidth + 15) / 16 : 0;
    const unsigned rows = columns ? align(in->VideoDesc.SampleHeight, 32) / 16 : 0;
    const bool decodes = decoder && columns && columns <= 127 && rows && rows <= 128 &&
-                        IsEqualGUID(in->pGuid, &DXVADDI_ModeMPEG2_MoComp);
+                        IsEqualGUID(in->pGuid, mode);
    const DXVADDI_VIDEOPROCESSORINPUT *process = arg->pInfo;
 
    switch (arg->Type) {
    case D3DDDICAPS_GETDECODEGUIDCOUNT:
-      return count(arg, decoder);
+      return count(arg, decoder != UMD_MPEG2_NONE);
    case D3DDDICAPS_GETDECODEGUIDS:
-      return give(arg, &DXVADDI_ModeMPEG2_MoComp, decoder ? sizeof(GUID) : 0);
+      return give(arg, mode, decoder ? sizeof(GUID) : 0);
    case D3DDDICAPS_GETDECODERTFORMATCOUNT:
-      return count(arg, decoder && IsEqualGUID(arg->pInfo, &DXVADDI_ModeMPEG2_MoComp));
+      return count(arg, decoder && IsEqualGUID(arg->pInfo, mode));
    case D3DDDICAPS_GETDECODERTFORMATS:
       return give(arg, &target, sizeof(target));
    case D3DDDICAPS_GETDECODECOMPRESSEDBUFFERINFOCOUNT:
-      return count(arg, decodes ? 3 : 0);
+      return count(arg, !decodes ? 0 : decoder == UMD_MPEG2_SLICES ? 4 : 3);
    case D3DDDICAPS_GETDECODECOMPRESSEDBUFFERINFO: {
+      /* At the highest profile, a macroblock has up to 4608 bits, and it may be alone in a slice. */
+      const DXVADDI_DECODEBUFFERINFO slices[] = {
+         {D3DDDIFMT_PICTUREPARAMSDATA, 256, 1, D3DDDIPOOL_SYSTEMMEM},
+         {D3DDDIFMT_INVERSEQUANTIZATIONDATA, sizeof(struct matrices), 1, D3DDDIPOOL_SYSTEMMEM},
+         {D3DDDIFMT_SLICECONTROLDATA, columns * sizeof(struct umd_media_slice), rows, D3DDDIPOOL_SYSTEMMEM},
+         {D3DDDIFMT_BITSTREAMDATA, columns * 576, rows, D3DDDIPOOL_SYSTEMMEM},
+      };
+      if (decoder == UMD_MPEG2_SLICES) return give(arg, slices, decodes ? sizeof(slices) : 0);
       const DXVADDI_DECODEBUFFERINFO info[] = {
          {D3DDDIFMT_PICTUREPARAMSDATA, 256, 1, D3DDDIPOOL_SYSTEMMEM},
          {D3DDDIFMT_MACROBLOCKDATA, columns * 32, rows, D3DDDIPOOL_SYSTEMMEM},
@@ -1357,7 +1429,11 @@ bool umd_video_caps(const D3DDDIARG_GETCAPS *arg, bool decoder)
          .guidConfigResidDiffEncryption = DXVADDI_NoEncrypt, .ConfigMBcontrolRasterOrder = 1,
          .ConfigResidDiffHost = 1, .ConfigSpatialHost8or9Clipping = 1,
       };
-      return give(arg, &config, decodes ? sizeof(config) : 0);
+      const DXVADDI_CONFIGPICTUREDECODE slices = {
+         .guidConfigBitstreamEncryption = DXVADDI_NoEncrypt, .guidConfigMBcontrolEncryption = DXVADDI_NoEncrypt,
+         .guidConfigResidDiffEncryption = DXVADDI_NoEncrypt, .ConfigBitstreamRaw = 1,
+      };
+      return give(arg, decoder == UMD_MPEG2_SLICES ? &slices : &config, decodes ? sizeof(config) : 0);
    }
    case D3DDDICAPS_GETVIDEOPROCESSORDEVICEGUIDCOUNT:
    case D3DDDICAPS_GETVIDEOPROCESSORDEVICEGUIDS: {

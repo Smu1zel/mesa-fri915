@@ -20,6 +20,9 @@ bool umd_yuv_format(D3DDDIFORMAT format);
 struct umd_yuv *umd_yuv_create(struct umd_runtime *, struct pipe_screen *, D3DDDIFORMAT, unsigned width,
                                unsigned height, bool overlay);
 struct umd_memory *umd_yuv_memory(const struct umd_yuv *);
+/* Where Y, U, and V of an IMC3 surface begin. All of them have the same pitch. */
+struct umd_yuv_planes { unsigned offset[3], pitch; };
+struct umd_yuv_planes umd_yuv_planes(const struct umd_yuv *);
 /* Where the display finds the picture */
 void umd_yuv_describe(const struct umd_yuv *, IGFX_OVERLAY *);
 void umd_yuv_destroy(struct umd_yuv *);
@@ -43,7 +46,7 @@ void umd_yuv_fill_memory(D3DDDIFORMAT format, struct umd_pixels dst, const RECT 
 struct umd_decoder;
 
 struct umd_decode_data {
-   D3DDDIFORMAT type; /* Picture parameters, macroblocks or residuals */
+   D3DDDIFORMAT type; /* Picture parameters, macroblocks, residuals, matrices, slices, or their bits */
    const uint8_t *data;
    unsigned bytes, macroblocks;
 };
@@ -83,5 +86,8 @@ HRESULT umd_blender_turn(struct umd_blender *, const struct umd_picture *target,
 
 /* ---- Capabilities ---- */
 
+/* What the chip does of MPEG-2: nothing, motion compensation, or everything from the slices on */
+enum umd_mpeg2 { UMD_MPEG2_NONE, UMD_MPEG2_MOTION, UMD_MPEG2_SLICES };
+
 /* False if the question is about something else */
-bool umd_video_caps(const D3DDDIARG_GETCAPS *arg, bool decoder);
+bool umd_video_caps(const D3DDDIARG_GETCAPS *arg, enum umd_mpeg2);

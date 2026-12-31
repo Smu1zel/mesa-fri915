@@ -206,6 +206,12 @@ static bool is_vista(void)
    return v.dwMajorVersion == 6 && v.dwMinorVersion == 0;
 }
 
+static enum umd_mpeg2 mpeg2_of(const struct adapter *a)
+{
+   return a->info.Features & IGFX_FEATURE_MEDIA ? UMD_MPEG2_SLICES :
+          a->info.Features & IGFX_FEATURE_VIDEO ? UMD_MPEG2_MOTION : UMD_MPEG2_NONE;
+}
+
 static void flush(struct device *d) { d->pipe->flush(d->pipe, NULL, 0); }
 
 /* Or Gen 5. Vertices have to be in memory of the GPU there. */
@@ -652,7 +658,7 @@ static HRESULT APIENTRY get_caps(HANDLE h, const D3DDDIARG_GETCAPS *arg)
       break;
    default: /* No encryption */
       if ((a->info.Features & IGFX_FEATURE_OVERLAY) && umd_overlay_caps(arg, &hr)) return hr;
-      if (!a->soft && umd_video_caps(arg, (a->info.Features & IGFX_FEATURE_VIDEO) != 0)) return S_OK;
+      if (!a->soft && umd_video_caps(arg, mpeg2_of(a))) return S_OK;
       memset(arg->pData, 0, arg->DataSize);
       return S_OK;
    }
@@ -2760,7 +2766,7 @@ static HRESULT APIENTRY create_decoder(HANDLE h, D3DDDIARG_CREATEDECODEDEVICE *a
    struct device *d = h;
    TRACE("CreateDecodeDevice %08lx format %x %ux%u", arg->pGuid->Data1, arg->VideoDesc.Format,
          arg->VideoDesc.SampleWidth, arg->VideoDesc.SampleHeight);
-   if (!d->rt || !(d->adapter->info.Features & IGFX_FEATURE_VIDEO)) return D3DERR_NOTAVAILABLE;
+   if (!d->rt || !mpeg2_of(d->adapter)) return D3DERR_NOTAVAILABLE;
    if (arg->VideoDesc.Format != (D3DDDIFORMAT)MAKEFOURCC('I', 'M', 'C', '3')) return E_INVALIDARG;
    struct decoder *q = calloc(1, sizeof(*q));
    if (!q) return E_OUTOFMEMORY;
