@@ -49,6 +49,7 @@ enum {
    MB_FIELD_TRANSFORM = 1 << 5, MB_SWITCH = 1 << 6, MB_FIELD_MOTION = 1 << 8, MB_BOTTOM_CHROMA = 1 << 10,
    MB_BOTTOM = 1 << 12,         /* For the first vector. The bits for the others are above. */
    MB_X = 4, MB_Y = 5,          /* In macroblocks */
+   MB_EDGES = 6,                /* Those of the blocks of Y that overlap smoothing may change. The first four are above them. */
    MB_VECTORS = 8,              /* Four of them, horizontal and vertical, in quarters of samples */
    MB_CHROMA_VECTOR = 24,
 };
@@ -1094,7 +1095,8 @@ static void place_differences(struct elk_codegen *p, bool chroma, int left, int 
    emit(p, ELK_OPCODE_ADD, 1, y, y, elk_imm_d(-up));
 }
 
-/* The edge on the left or above, and for Y the one in the middle. The first one is not there at the border of the picture. */
+/* The edge on the left or above, and for Y the one in the middle. The first one is not there at the border of the picture. The one above is
+ * also not there at the start of a slice, so the command says whether to smooth it. */
 static void smooth_edges(struct elk_codegen *p, bool rows)
 {
    if_bits(p, one(COMMAND, MB_FLAGS, UW), MB_OVERLAP);
@@ -1104,8 +1106,8 @@ static void smooth_edges(struct elk_codegen *p, bool rows)
       const unsigned surface = VC1_DIFFERENCES + chroma, width = rows ? 32 : chroma ? 16 : 8, lines = rows ? 4 : chroma ? 8 : 16;
       const int left = rows ? 0 : middle ? 4 - 16 : chroma ? 8 : 4, up = !rows ? 0 : middle ? 2 - 8 : 2;
       if (!middle) {
-         move(p, 1, one(CHANGE, 0, UW), one(COMMAND, rows ? MB_Y : MB_X, UB));
-         if_bits(p, one(CHANGE, 0, UW), 0xffff);
+         move(p, 1, one(CHANGE, 0, UW), one(COMMAND, rows ? MB_EDGES : MB_X, UB));
+         if_bits(p, one(CHANGE, 0, UW), rows ? 3 : 0xffff); /* Those above the two upper blocks */
       }
       place_differences(p, chroma, left, up);
       move_block(p, false, READ_LUMA, surface, width, lines);
@@ -1173,8 +1175,8 @@ static void copy(struct elk_codegen *p)
       move_block(p, false, READ_LUMA, VC1_SOURCE + chroma, 16, lines);
       for (unsigned i = 0; i < lines; i++) {
          const struct elk_reg line = at(READ_LUMA, i * 16, UB);
-         emit(p, ELK_OPCODE_MUL, 16, result, line, one(ALONG_LUMA, 0, W));
-         emit(p, ELK_OPCODE_ADD, 16, result, result, one(ALONG_LUMA, 2 + chroma * 2, W));
+         emit(p, ELK_OPCODE_MUL, 16, result, line, one(ALONG_LUMA, chroma * 2, W));
+         emit(p, ELK_OPCODE_ADD, 16, result, result, one(ALONG_LUMA, 4 + chroma * 2, W));
          emit(p, ELK_OPCODE_ASR, 16, result, result, elk_imm_uw(6));
          saturate(p, move(p, 16, loose(BYTES, 0, UB), result));
          move(p, 16, line, loose(BYTES, 0, UB));

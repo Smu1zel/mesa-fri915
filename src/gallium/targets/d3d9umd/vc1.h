@@ -68,17 +68,39 @@ enum {
    UMD_VC1_POSTPROCESSING = 1 << 7,
 };
 
+/* In the older mode, the program undoes the variable-length codes with the processor, and sends macroblocks instead of slices. Such a picture
+ * has the same structure, but these members have another meaning. */
+enum {
+   UMD_VC1_INTENSITY = 1 << 4,      /* In the profile */
+   UMD_VC1_HALF_CHROMA = 1 << 0,    /* In the precision */
+   UMD_VC1_BILINEAR = 1 << 3,
+   UMD_VC1_FRAME_OF_FIELDS = 2,     /* In "interlaced" */
+   UMD_VC1_FILTER_EDGES = 1 << 1,   /* In the filters */
+   UMD_VC1_STRENGTH = 31,           /* In the step. The strength of the loop filter */
+};
+/* The sizes for a macroblock at most, in bytes */
+enum { UMD_VC1_COMMAND_BYTES = 32, UMD_VC1_COEFFICIENT_BYTES = 1536, UMD_VC1_EDGE_BYTES = 6 };
+
 /* The commands of the engine have room for 128 macroblocks side by side. */
 enum { UMD_VC1_MAX_COLUMNS = 128, UMD_VC1_MAX_ROWS = 80 };
 
-struct umd_vc1 *umd_vc1_create(struct umd_runtime *, struct pipe_screen *);
+/* The last one chooses the older mode. */
+struct umd_vc1 *umd_vc1_create(struct umd_runtime *, struct pipe_screen *, bool macroblocks);
 void umd_vc1_destroy(struct umd_vc1 *);
 /* What the program sends for one picture, which may arrive in several parts */
 void umd_vc1_begin(struct umd_vc1 *);
 void umd_vc1_picture(struct umd_vc1 *, const struct umd_vc1_picture *);
 bool umd_vc1_slices(struct umd_vc1 *, const struct umd_vc1_slice *, unsigned count, const uint8_t *data, unsigned bytes);
+/* The same for the older mode. The macroblocks count their coefficients from the start of the ones that come with them. The edges for the loop
+ * filter are optional, and belong to the macroblocks of the picture from the first one on. */
+struct umd_vc1_macroblocks {
+   const uint8_t *macroblocks, *coefficients, *edges;
+   unsigned count, macroblock_bytes, coefficient_bytes, edge_bytes;
+};
+bool umd_vc1_macroblocks(struct umd_vc1 *, const struct umd_vc1_macroblocks *);
 /* Draws it. The surfaces are those that the numbers of the references mean, and some may be missing.
- * Everything that was drawn has to be on its way to the GPU already. */
+ * Everything that was drawn has to be on its way to the GPU already. In the older mode, the picture names its targets itself, and nothing
+ * happens if there is no new picture. */
 bool umd_vc1_end(struct umd_vc1 *, struct umd_yuv *target, struct umd_yuv *const *surfaces, unsigned count);
 void umd_vc1_forget(struct umd_vc1 *, const struct umd_yuv *);
 /* Fills the list with the pictures that the chip has finished since the last call, the oldest first. */

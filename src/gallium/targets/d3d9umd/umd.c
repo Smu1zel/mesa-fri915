@@ -209,7 +209,7 @@ static bool is_vista(void)
 static unsigned decoders_of(const struct adapter *a)
 {
    return (a->info.Features & IGFX_FEATURE_MEDIA ? UMD_MPEG2_SLICES : a->info.Features & IGFX_FEATURE_VIDEO ? UMD_MPEG2_MOTION : 0) |
-          (a->info.Features & IGFX_FEATURE_BITSTREAM ? UMD_H264 : 0) | (a->info.Features & IGFX_FEATURE_VC1 ? UMD_VC1 : 0);
+          (a->info.Features & IGFX_FEATURE_BITSTREAM ? UMD_H264 : 0) | (a->info.Features & IGFX_FEATURE_VC1 ? UMD_VC1 | UMD_VC1_MACROBLOCKS : 0);
 }
 
 static void flush(struct device *d) { d->pipe->flush(d->pipe, NULL, 0); }

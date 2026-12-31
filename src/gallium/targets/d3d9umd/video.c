@@ -312,6 +312,7 @@ struct umd_decoder {
    struct umd_media *media; /* Reads the slices by itself. Only the members up to "before" are in use then. */
    struct umd_h264 *h264;   /* Only the target and the surfaces are in use with one of these two. */
    struct umd_vc1 *vc1;
+   bool macroblocks;        /* The older mode of VC-1 */
    struct umd_yuv *target, *references[2];
    struct umd_yuv *surfaces[SURFACES]; /* By their number in the picture parameters */
    struct picture picture;
@@ -328,14 +329,15 @@ static void drop_residual(struct umd_decoder *);
 
 struct umd_decoder *umd_decoder_create(struct umd_runtime *rt, struct pipe_screen *screen, const GUID *id)
 {
-   const bool h264 = IsEqualGUID(id, &DXVADDI_ModeH264_VLD_NoFGT), vc1 = IsEqualGUID(id, &DXVADDI_ModeVC1_VLD),
-              slices = IsEqualGUID(id, &DXVADDI_ModeMPEG2_VLD);
+   const bool h264 = IsEqualGUID(id, &DXVADDI_ModeH264_VLD_NoFGT), macroblocks = IsEqualGUID(id, &DXVADDI_ModeVC1_IDCT),
+              vc1 = macroblocks || IsEqualGUID(id, &DXVADDI_ModeVC1_VLD), slices = IsEqualGUID(id, &DXVADDI_ModeMPEG2_VLD);
    struct umd_decoder *d = calloc(1, sizeof(*d));
    if (!d) return NULL;
    d->rt = rt;
    d->last = d->before = NONE;
+   d->macroblocks = macroblocks;
    if (h264) d->h264 = umd_h264_create(rt, screen);
-   else if (vc1) d->vc1 = umd_vc1_create(rt, screen);
+   else if (vc1) d->vc1 = umd_vc1_create(rt, screen, macroblocks);
    else if (slices) d->media = umd_media_create(rt, screen);
    else d->ws = i915_screen(screen)->iws;
    if (!d->h264 && !d->vc1 && !d->media && !d->ws) {
@@ -611,6 +613,29 @@ static HRESULT collect_vc1(struct umd_decoder *d, const struct umd_decode_data *
                          bits->data, bits->bytes) ? S_OK : E_INVALIDARG;
 }
 
+static HRESULT collect_macroblocks(struct umd_decoder *d, const struct umd_decode_data *data, unsigned count)
+{
+   struct umd_vc1_macroblocks m = {0};
+   for (unsigned i = 0; i < count; i++) {
+      const struct umd_decode_data *b = &data[i];
+      if (b->type == D3DDDIFMT_PICTUREPARAMSDATA) {
+         if (b->bytes < sizeof(struct umd_vc1_picture)) return E_INVALIDARG;
+         umd_vc1_picture(d->vc1, (const struct umd_vc1_picture *)b->data);
+      } else if (b->type == D3DDDIFMT_MACROBLOCKDATA) {
+         m.macroblocks = b->data;
+         m.macroblock_bytes = b->bytes;
+         m.count = b->macroblocks;
+      } else if (b->type == D3DDDIFMT_RESIDUALDIFFERENCEDATA) {
+         m.coefficients = b->data;
+         m.coefficient_bytes = b->bytes;
+      } else if (b->type == D3DDDIFMT_DEBLOCKINGDATA) {
+         m.edges = b->data;
+         m.edge_bytes = b->bytes;
+      }
+   }
+   return !m.macroblocks && !m.edges ? S_OK : umd_vc1_macroblocks(d->vc1, &m) ? S_OK : E_INVALIDARG;
+}
+
 HRESULT umd_decoder_end(struct umd_decoder *d)
 {
    bool done;
@@ -629,7 +654,7 @@ HRESULT umd_decoder_end(struct umd_decoder *d)
 HRESULT umd_decoder_extension(struct umd_decoder *d, unsigned function, void *out, unsigned bytes)
 {
    enum { REPORT_STATUS = 7 }; /* DXVA_STATUS_REPORTING_FUNCTION in dxva.h */
-   if ((!d->h264 && !d->vc1) || function != REPORT_STATUS || !out) return E_INVALIDARG;
+   if ((!d->h264 && !d->vc1) || d->macroblocks || function != REPORT_STATUS || !out) return E_INVALIDARG;
    if (d->h264) umd_h264_report(d->h264, out, bytes / sizeof(struct umd_h264_status));
    else umd_vc1_report(d->vc1, out, bytes / sizeof(struct umd_vc1_status));
    return S_OK;
@@ -638,6 +663,7 @@ HRESULT umd_decoder_extension(struct umd_decoder *d, unsigned function, void *ou
 HRESULT umd_decoder_execute(struct umd_decoder *d, const struct umd_decode_data *data, unsigned count)
 {
    if (d->h264) return collect_h264(d, data, count);
+   if (d->macroblocks) return collect_macroblocks(d, data, count);
    if (d->vc1) return collect_vc1(d, data, count);
    const struct umd_decode_data *control = NULL, *bits = NULL;
    HRESULT hr = S_OK;
@@ -1462,6 +1488,7 @@ static const struct { unsigned decoder; const GUID *id; D3DDDIFORMAT format; } m
    {UMD_MPEG2_SLICES, &DXVADDI_ModeMPEG2_VLD, IMC3},
    {UMD_H264, &DXVADDI_ModeH264_VLD_NoFGT, NV12},
    {UMD_VC1, &DXVADDI_ModeVC1_VLD, NV12},
+   {UMD_VC1_MACROBLOCKS, &DXVADDI_ModeVC1_IDCT, NV12},
 };
 
 /* The one of these decoders with this ID, or 0 */
@@ -1494,7 +1521,7 @@ bool umd_video_caps(const D3DDDIARG_GETCAPS *arg, unsigned decoders)
    const unsigned decoder = !columns || !rows ? 0 : find_decoder(in->pGuid, decoders &
       ((columns <= 127 && rows <= 128 ? UMD_MPEG2_MOTION | UMD_MPEG2_SLICES : 0) |
        (columns <= UMD_H264_MAX_COLUMNS && rows <= UMD_H264_MAX_ROWS && columns * rows <= UMD_H264_MAX_MACROBLOCKS ? UMD_H264 : 0) |
-       (columns <= UMD_VC1_MAX_COLUMNS && rows <= UMD_VC1_MAX_ROWS ? UMD_VC1 : 0)));
+       (columns <= UMD_VC1_MAX_COLUMNS && rows <= UMD_VC1_MAX_ROWS ? UMD_VC1 | UMD_VC1_MACROBLOCKS : 0)));
    const DXVADDI_VIDEOPROCESSORINPUT *process = arg->pInfo;
 
    switch (arg->Type) {
@@ -1538,6 +1565,13 @@ bool umd_video_caps(const D3DDDIARG_GETCAPS *arg, unsigned decoders)
          {D3DDDIFMT_BITSTREAMDATA, columns * 384, rows, D3DDDIPOOL_SYSTEMMEM},
       };
       if (decoder == UMD_VC1) return give(arg, vc1, sizeof(vc1));
+      const DXVADDI_DECODEBUFFERINFO macroblocks[] = {
+         {D3DDDIFMT_PICTUREPARAMSDATA, sizeof(struct umd_vc1_picture), 1, D3DDDIPOOL_SYSTEMMEM},
+         {D3DDDIFMT_MACROBLOCKDATA, columns * UMD_VC1_COMMAND_BYTES, rows, D3DDDIPOOL_SYSTEMMEM},
+         {D3DDDIFMT_RESIDUALDIFFERENCEDATA, columns * UMD_VC1_COEFFICIENT_BYTES, rows, D3DDDIPOOL_SYSTEMMEM},
+         {D3DDDIFMT_DEBLOCKINGDATA, columns * UMD_VC1_EDGE_BYTES, rows, D3DDDIPOOL_SYSTEMMEM},
+      };
+      if (decoder == UMD_VC1_MACROBLOCKS) return give(arg, macroblocks, sizeof(macroblocks));
       const DXVADDI_DECODEBUFFERINFO info[] = {
          {D3DDDIFMT_PICTUREPARAMSDATA, 256, 1, D3DDDIPOOL_SYSTEMMEM},
          {D3DDDIFMT_MACROBLOCKDATA, columns * 32, rows, D3DDDIPOOL_SYSTEMMEM},
@@ -1557,6 +1591,13 @@ bool umd_video_caps(const D3DDDIARG_GETCAPS *arg, unsigned decoders)
          .guidConfigBitstreamEncryption = DXVADDI_NoEncrypt, .guidConfigMBcontrolEncryption = DXVADDI_NoEncrypt,
          .guidConfigResidDiffEncryption = DXVADDI_NoEncrypt, .ConfigBitstreamRaw = 1,
       };
+      /* The chip transforms coefficients in any order. The last member is a number that the specification for VC-1 asks for. */
+      const DXVADDI_CONFIGPICTUREDECODE macroblocks = {
+         .guidConfigBitstreamEncryption = DXVADDI_NoEncrypt, .guidConfigMBcontrolEncryption = DXVADDI_NoEncrypt,
+         .guidConfigResidDiffEncryption = DXVADDI_NoEncrypt, .ConfigMBcontrolRasterOrder = 1, .ConfigResidDiffAccelerator = 1,
+         .ConfigHostInverseScan = 1, .ConfigDecoderSpecific = 3,
+      };
+      if (decoder == UMD_VC1_MACROBLOCKS) return give(arg, &macroblocks, sizeof(macroblocks));
       return give(arg, decoder == UMD_MPEG2_MOTION ? &config : &slices, decoder ? sizeof(config) : 0);
    }
    case D3DDDICAPS_GETVIDEOPROCESSORDEVICEGUIDCOUNT:

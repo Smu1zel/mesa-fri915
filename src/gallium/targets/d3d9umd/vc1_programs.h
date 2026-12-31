@@ -21,7 +21,7 @@ enum vc1_program {
    VC1_OVERLAP_COLUMNS,      /* Overlap smoothing of the differences, first across the edges between columns of blocks */
    VC1_OVERLAP_ROWS,
    VC1_OVERLAP_FINISH,       /* And then the picture gets them. */
-   VC1_COPY,                 /* Copies a picture, and can change its brightness */
+   VC1_COPY,                 /* Copies a picture, and can change the range of its samples */
    VC1_PROGRAMS,
    VC1_PASSES = VC1_PROGRAMS - VC1_FILTER_ROWS,
 };
@@ -83,8 +83,8 @@ struct vc1_overlap_constants {
 };
 
 struct vc1_copy_constants {
-   int16_t scale, shift[2];       /* For Y and for the colors, in units of 1/64, with half of one for rounding */
-   int16_t reserved[61];
+   int16_t scale[2], shift[2];    /* For Y and for the colors, in units of 1/64. The second ones have half of a unit for rounding. */
+   int16_t reserved[60];
 };
 
 struct vc1_programs {
