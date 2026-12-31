@@ -30,6 +30,13 @@ bool umd_stream_submit(struct umd_stream *, unsigned commands, unsigned state_wo
 /* Commands for the bitstream engine */
 bool umd_stream_submit_bitstream(struct umd_stream *, unsigned commands);
 
+/* The first commands of a stream for the 3D engine that runs programs in its media pipeline. Returns how many words they take. The
+ * kernel driver only takes a stream that sets up everything by itself. The places in the tables are in bytes, and the state of
+ * the picture is at their start if there is one. The lines are those of the chip's buffer for what the programs get: first the
+ * entries, and then the constants. The data that the commands name may be in a buffer with this slot, or it is -1. */
+unsigned umd_stream_set_up(struct umd_stream *, bool picture, unsigned unit, unsigned lines, unsigned constants,
+                           unsigned constant_lines, int data);
+
 /* The last buffers with compressed data. The chip still reads them while the next picture is prepared. */
 enum { UMD_UPLOADS = 6 };
 
@@ -52,3 +59,20 @@ struct umd_programs {
 /* Does nothing if they are still there. A reset empties all buffers, so they have to be written again after one. */
 bool umd_programs_write(struct umd_programs *, struct umd_runtime *, struct pipe_screen *, const void *words,
                         unsigned bytes);
+
+/* Makes room for more in an array. */
+bool umd_grow(void **array, unsigned *max, unsigned count, size_t size);
+
+/* What the driver remembers of finished pictures for a program that asks late. The oldest ones are lost first. All the structures
+ * for them in DXVA 2 have the same size, and one that begins with a zero means that there is no report. */
+enum { UMD_REPORTS = 512, UMD_REPORT_BYTES = 12 };
+
+struct umd_reports {
+   struct { uint8_t status[UMD_REPORT_BYTES]; unsigned sequence; } list[UMD_REPORTS];
+   unsigned first, last; /* Both only grow. */
+};
+
+/* Adds one for the picture that was just sent to the chip. */
+void umd_reports_add(struct umd_reports *, struct umd_runtime *, const void *status);
+/* Fills the list with the pictures that the chip has finished since the last call, the oldest first. */
+void umd_reports_read(struct umd_reports *, struct umd_runtime *, void *list, unsigned count);

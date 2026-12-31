@@ -1,12 +1,14 @@
 /* SPDX-License-Identifier: MIT */
 #include <assert.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <windows.h>
 #include <d3d9types.h>
 #include <d3d9caps.h>
 #include "ddi.h"
 #include "stream.h"
+#include "util/macros.h"
 #include "util/u_math.h"
 #include "i915/wddm/driver.h"
 
@@ -46,6 +48,29 @@ bool umd_stream_submit_bitstream(struct umd_stream *s, unsigned commands)
                                   s->nr_handles) != 0;
 }
 
+unsigned umd_stream_set_up(struct umd_stream *s, bool picture, unsigned unit, unsigned lines, unsigned constants,
+                           unsigned constant_lines, int data)
+{
+   const uint32_t setup[] = {
+      0x79050004, 0xe0040000, 0, 0, 0, 0, /* 3DSTATE_DEPTH_BUFFER without one */
+      0x02000000, /* MI_FLUSH */
+      0x69040001, /* PIPELINE_SELECT */
+      0x61010004, 1, 0, 1, 0, 0, /* STATE_BASE_ADDRESS */
+      0, 0, /* The next command must not cross a boundary of 16 words. */
+      0x60003001, 0, lines << 10 | (uint32_t)(lines + constant_lines) << 20, /* URB_FENCE */
+      0x70000001, 0, 0, /* MEDIA_STATE_POINTERS */
+      0x60010000, (constant_lines - 1) << 4 | 1, /* CS_URB_STATE */
+      0x60020100, 0, /* CONSTANT_BUFFER */
+   };
+   memcpy(s->words, setup, sizeof(setup));
+   umd_stream_reloc(s, 10, I915_BUFFER_STATE, 1, false);
+   if (data >= 0) umd_stream_reloc(s, 11, data, 1, false);
+   if (picture) umd_stream_reloc(s, 20, I915_BUFFER_STATE, 1, false);
+   umd_stream_reloc(s, 21, I915_BUFFER_STATE, unit, false);
+   umd_stream_reloc(s, 25, I915_BUFFER_STATE, constants | (constant_lines - 1), false);
+   return ARRAY_SIZE(setup);
+}
+
 struct umd_memory *umd_upload(struct umd_uploads *u, struct umd_runtime *rt, struct pipe_screen *screen, const void *data,
                               unsigned bytes)
 {
@@ -82,4 +107,31 @@ bool umd_programs_write(struct umd_programs *p, struct umd_runtime *rt, struct p
    umd_memory_unmap(p->memory);
    p->resets = resets;
    return true;
+}
+
+bool umd_grow(void **array, unsigned *max, unsigned count, size_t size)
+{
+   if (count <= *max) return true;
+   const unsigned room = count + count / 2;
+   void *p = realloc(*array, room * size);
+   if (!p) return false;
+   *array = p;
+   *max = room;
+   return true;
+}
+
+void umd_reports_add(struct umd_reports *r, struct umd_runtime *rt, const void *status)
+{
+   if (r->last - r->first == UMD_REPORTS) r->first++;
+   memcpy(r->list[r->last % UMD_REPORTS].status, status, UMD_REPORT_BYTES);
+   r->list[r->last++ % UMD_REPORTS].sequence = umd_runtime_sequence(rt);
+}
+
+void umd_reports_read(struct umd_reports *r, struct umd_runtime *rt, void *list, unsigned count)
+{
+   memset(list, 0, count * UMD_REPORT_BYTES);
+   for (unsigned i = 0; i < count && r->first != r->last; i++, r->first++) {
+      if (!umd_runtime_passed(rt, r->list[r->first % UMD_REPORTS].sequence)) break;
+      memcpy((uint8_t *)list + i * UMD_REPORT_BYTES, r->list[r->first % UMD_REPORTS].status, UMD_REPORT_BYTES);
+   }
 }

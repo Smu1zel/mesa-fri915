@@ -62,7 +62,7 @@ void umd_decoder_forget(struct umd_decoder *, const struct umd_yuv *);
 HRESULT umd_decoder_execute(struct umd_decoder *, const struct umd_decode_data *, unsigned count);
 /* The picture is complete. */
 HRESULT umd_decoder_end(struct umd_decoder *);
-/* Functions beyond decoding. The only one so far tells which pictures of H.264 are done. */
+/* Functions beyond decoding. The only one so far tells which pictures of H.264 and VC-1 are done. */
 HRESULT umd_decoder_extension(struct umd_decoder *, unsigned function, void *out, unsigned bytes);
 
 /* ---- Drawing ---- */
@@ -92,7 +92,7 @@ HRESULT umd_blender_turn(struct umd_blender *, const struct umd_picture *target,
 /* ---- Capabilities ---- */
 
 /* What the chip can decode. Of MPEG-2, it does either the motion compensation or everything from the slices on. */
-enum { UMD_MPEG2_MOTION = 1, UMD_MPEG2_SLICES = 2, UMD_H264 = 4 };
+enum { UMD_MPEG2_MOTION = 1, UMD_MPEG2_SLICES = 2, UMD_H264 = 4, UMD_VC1 = 8 };
 
 /* False if the question is about something else */
 bool umd_video_caps(const D3DDDIARG_GETCAPS *arg, unsigned decoders);

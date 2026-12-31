@@ -60,7 +60,7 @@
 _Static_assert(offsetof(struct umd_h264_picture, reference_order) == 40 && offsetof(struct umd_h264_picture, used_fields) == 208 &&
                sizeof(struct umd_h264_picture) == 1040 && sizeof(struct umd_h264_matrices) == 224 &&
                offsetof(struct umd_h264_slice, lists) == 24 && sizeof(struct umd_h264_slice) == 864 &&
-               sizeof(struct umd_h264_status) == 12, "DXVA structures");
+               sizeof(struct umd_h264_status) == UMD_REPORT_BYTES, "DXVA structures");
 
 enum { SLICE_P, SLICE_B, SLICE_I };        /* As the engine and the lowest numbers of the standard have it */
 enum { FRAMES = 16, SURFACES = 64 };
@@ -93,7 +93,7 @@ enum { EDGES, SOURCE_Y, SOURCE_UV, RESULT_Y, RESULT_UV, EDGE_SURFACES };
 /* Where the tables are, in bytes. The addresses of most of them have no room for the lowest five bits. */
 enum { SURFACE_STRIDE = 32 };
 enum {
-   BLOCK_PICTURE = 0, BLOCK_UNIT = 32, BLOCK_DESCRIPTORS = 64,
+   BLOCK_PICTURE = 0 /* As umd_stream_set_up expects */, BLOCK_UNIT = 32, BLOCK_DESCRIPTORS = 64,
    BLOCK_TABLE = ALIGN_POT(BLOCK_DESCRIPTORS + BLOCK_PROGRAMS * 16, 32), BLOCK_STATES = ALIGN_POT(BLOCK_TABLE + BLOCK_SURFACES * 4, 32),
    BLOCK_CONSTANTS = ALIGN_POT(BLOCK_STATES + BLOCK_SURFACES * SURFACE_STRIDE, 64), BLOCK_BYTES = BLOCK_CONSTANTS + CONSTANT_LINES * 64,
 };
@@ -101,9 +101,6 @@ enum {
    EDGE_UNIT = 0, EDGE_DESCRIPTORS = 32, EDGE_TABLE = EDGE_DESCRIPTORS + 16 * 16, EDGE_STATES = EDGE_TABLE + 128,
    EDGE_CONSTANTS = ALIGN_POT(EDGE_STATES + EDGE_SURFACES * SURFACE_STRIDE, 64), EDGE_STATE_BYTES = EDGE_CONSTANTS + 64,
 };
-
-/* How many pictures the driver remembers for a program that asks late. The oldest ones are lost first. */
-enum { REPORTS = 512 };
 
 /* What the chip writes in one stream and reads in the next ones. The engine can work on one picture while the
  * programs still draw the one before, so there are several of them. */
@@ -138,9 +135,7 @@ struct umd_h264 {
    uint8_t *data;
    unsigned nr_slices, max_slices, bytes, max_bytes;
 
-   /* The pictures that the program can still ask about. Both numbers only grow. */
-   struct { struct umd_h264_status status; unsigned sequence; } reports[REPORTS];
-   unsigned first_report, last_report;
+   struct umd_reports reports; /* The pictures that the program can still ask about */
 };
 
 struct umd_h264 *umd_h264_create(struct umd_runtime *rt, struct pipe_screen *screen)
@@ -192,23 +187,11 @@ void umd_h264_picture(struct umd_h264 *h, const struct umd_h264_picture *p)
 
 void umd_h264_matrices(struct umd_h264 *h, const struct umd_h264_matrices *m) { h->matrices = *m; }
 
-/* Makes room for more in an array. */
-static bool grow(void **array, unsigned *max, unsigned count, size_t size)
-{
-   if (count <= *max) return true;
-   const unsigned room = count + count / 2;
-   void *p = realloc(*array, room * size);
-   if (!p) return false;
-   *array = p;
-   *max = room;
-   return true;
-}
-
 bool umd_h264_slices(struct umd_h264 *h, const struct umd_h264_slice *slices, unsigned count, const uint8_t *data, unsigned bytes)
 {
    if (count > UMD_H264_MAX_MACROBLOCKS || h->nr_slices + count > UMD_H264_MAX_MACROBLOCKS || bytes > (64u << 20) - h->bytes ||
-       !grow((void **)&h->slices, &h->max_slices, h->nr_slices + count, sizeof(*slices)) ||
-       !grow((void **)&h->data, &h->max_bytes, h->bytes + bytes, 1)) return false;
+       !umd_grow((void **)&h->slices, &h->max_slices, h->nr_slices + count, sizeof(*slices)) ||
+       !umd_grow((void **)&h->data, &h->max_bytes, h->bytes + bytes, 1)) return false;
    unsigned total = h->nr_slices; /* Nothing counts until all of them are known to be good. */
    for (unsigned i = 0; i < count; i++) {
       struct umd_h264_slice s = slices[i];
@@ -560,29 +543,6 @@ static bool read_slices(struct umd_h264 *h, const struct layout *l, const struct
    return umd_stream_submit_bitstream(s, n + ARRAY_SIZE(last));
 }
 
-/* The first commands of both streams for the 3D engine. The kernel driver only takes a stream that sets up everything by
- * itself. The first table may be the state of the picture, or none. */
-static unsigned set_up(struct umd_stream *s, bool picture, unsigned unit, unsigned lines, unsigned constants, unsigned constant_lines)
-{
-   const uint32_t setup[] = {
-      0x79050004, 0xe0040000, 0, 0, 0, 0, /* 3DSTATE_DEPTH_BUFFER without one */
-      0x02000000, /* MI_FLUSH */
-      0x69040001, /* PIPELINE_SELECT */
-      0x61010004, 1, 0, 1, 0, 0, /* STATE_BASE_ADDRESS */
-      0, 0, /* The next command must not cross a boundary of 16 words. */
-      0x60003001, 0, lines << 10 | (uint32_t)(lines + constant_lines) << 20, /* URB_FENCE */
-      0x70000001, 0, 0, /* MEDIA_STATE_POINTERS */
-      0x60010000, (constant_lines - 1) << 4 | 1, /* CS_URB_STATE */
-      0x60020100, 0, /* CONSTANT_BUFFER */
-   };
-   memcpy(s->words, setup, sizeof(setup));
-   umd_stream_reloc(s, 10, I915_BUFFER_STATE, 1, false);
-   if (picture) umd_stream_reloc(s, 20, I915_BUFFER_STATE, BLOCK_PICTURE | 1, false);
-   umd_stream_reloc(s, 21, I915_BUFFER_STATE, unit, false);
-   umd_stream_reloc(s, 25, I915_BUFFER_STATE, constants | (constant_lines - 1), false);
-   return ARRAY_SIZE(setup);
-}
-
 /* Which program it is and what it gets: a part of the constants, in half lines */
 static void descriptor(struct umd_stream *s, unsigned word, unsigned slot, unsigned program, unsigned first, unsigned count, unsigned table)
 {
@@ -616,13 +576,7 @@ static bool draw_blocks(struct umd_h264 *h, const struct layout *l, const struct
    const unsigned commands = umd_stream_slot(s, work->commands, false), data = umd_stream_slot(s, work->data, false);
    const unsigned programs = umd_stream_slot(s, h->programs.memory, false);
 
-   /* The base of the data comes between two addresses of the setup, and they have to be in order. */
-   unsigned n = set_up(s, true, BLOCK_UNIT, ENTRIES * ENTRY_LINES, BLOCK_CONSTANTS, CONSTANT_LINES);
-   memmove(s->relocs + 2, s->relocs + 1, (s->nr_relocs - 1) * sizeof(*s->relocs));
-   s->relocs[1] = (struct i915_reloc){11, data, 1, false};
-   s->nr_relocs++;
-   w[11] = 0;
-
+   unsigned n = umd_stream_set_up(s, true, BLOCK_UNIT, ENTRIES * ENTRY_LINES, BLOCK_CONSTANTS, CONSTANT_LINES, data);
    const uint32_t director[] = {
       0x7102000a, 0, DIRECTOR << 24 | 1 << 23 /* No other program starts before this one says so. */, 0,
       (l->width - 1) | ((l->kind == MBAFF ? l->height / 2 : l->height) - 1) << 16, l->count, 0, 0, 0, 0, 0, 0, /* MEDIA_OBJECT_PRT */
@@ -678,7 +632,7 @@ static bool draw_edges(struct umd_h264 *h, const struct layout *l, const struct 
    uint32_t *w = s->words;
    umd_stream_start(s);
    _Static_assert(EDGE_LINES + 1 <= BUFFER_LINES, "room in the buffer of the chip");
-   unsigned n = set_up(s, false, EDGE_UNIT, EDGE_LINES, EDGE_CONSTANTS, 1);
+   unsigned n = umd_stream_set_up(s, false, EDGE_UNIT, EDGE_LINES, EDGE_CONSTANTS, 1, -1);
    const uint32_t object[] = {
       0x71000004, l->kind * 4, 0, 0, 0, 0, /* MEDIA_OBJECT */
       0x02000000, /* MI_FLUSH */
@@ -750,21 +704,15 @@ bool umd_h264_end(struct umd_h264 *h, struct umd_yuv *target, struct umd_yuv *co
    const bool done = decode(h, target, surfaces, count);
    /* The chip does not tell which macroblocks were damaged, so only a picture that was not decoded at all is reported
     * as bad. */
-   if (h->last_report - h->first_report == REPORTS) h->first_report++;
-   h->reports[h->last_report % REPORTS].status = (struct umd_h264_status){
+   const struct umd_h264_status status = {
       .report = h->picture.report, .current = h->picture.current, .field = h->picture.flags & UMD_H264_FIELD, .function = 1,
       .buffer = 0xff, .status = done ? 0 : 2, .macroblocks = 0xffff,
    };
-   h->reports[h->last_report % REPORTS].sequence = umd_runtime_sequence(h->rt);
-   h->last_report++;
+   umd_reports_add(&h->reports, h->rt, &status);
    return done;
 }
 
 void umd_h264_report(struct umd_h264 *h, struct umd_h264_status *list, unsigned count)
 {
-   memset(list, 0, count * sizeof(*list));
-   for (unsigned i = 0; i < count && h->first_report != h->last_report; i++, h->first_report++) {
-      if (!umd_runtime_passed(h->rt, h->reports[h->first_report % REPORTS].sequence)) break;
-      list[i] = h->reports[h->first_report % REPORTS].status;
-   }
+   umd_reports_read(&h->reports, h->rt, list, count);
 }
