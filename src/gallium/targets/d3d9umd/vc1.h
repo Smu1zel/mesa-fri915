@@ -1,13 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
-#include "video.h"
+#include <stdint.h>
 
-/* VC-1 in the Advanced Profile for the 4 series. The driver reads the headers, the bitstream engine of the chip reads the
- * macroblocks, and programs on the 3D engine draw them and smooth their edges. Needs ddi.h, like runtime.h. */
-struct umd_vc1;
-
-/* The structures of DXVA 2 as in dxva.h, which wants other headers. They were made for older standards, so most of the names there
- * do not tell what VC-1 uses them for. The names here do. */
+/* What programs send for VC-1: the structures of DXVA 2 as in dxva.h, which wants other headers. They were made for older
+ * standards, so most of the names there do not tell what VC-1 uses them for. The names here do. */
 #pragma pack(push, 1)
 struct umd_vc1_picture {
    uint16_t target, smoothed;       /* Numbers of surfaces */
@@ -80,28 +76,3 @@ enum {
 };
 /* The sizes for a macroblock at most, in bytes */
 enum { UMD_VC1_COMMAND_BYTES = 32, UMD_VC1_COEFFICIENT_BYTES = 1536, UMD_VC1_EDGE_BYTES = 6 };
-
-/* The commands of the engine have room for 128 macroblocks side by side. */
-enum { UMD_VC1_MAX_COLUMNS = 128, UMD_VC1_MAX_ROWS = 80 };
-
-/* The last one chooses the older mode. */
-struct umd_vc1 *umd_vc1_create(struct umd_runtime *, struct pipe_screen *, bool macroblocks);
-void umd_vc1_destroy(struct umd_vc1 *);
-/* What the program sends for one picture, which may arrive in several parts */
-void umd_vc1_begin(struct umd_vc1 *);
-void umd_vc1_picture(struct umd_vc1 *, const struct umd_vc1_picture *);
-bool umd_vc1_slices(struct umd_vc1 *, const struct umd_vc1_slice *, unsigned count, const uint8_t *data, unsigned bytes);
-/* The same for the older mode. The macroblocks count their coefficients from the start of the ones that come with them. The edges for the loop
- * filter are optional, and belong to the macroblocks of the picture from the first one on. */
-struct umd_vc1_macroblocks {
-   const uint8_t *macroblocks, *coefficients, *edges;
-   unsigned count, macroblock_bytes, coefficient_bytes, edge_bytes;
-};
-bool umd_vc1_macroblocks(struct umd_vc1 *, const struct umd_vc1_macroblocks *);
-/* Draws it. The surfaces are those that the numbers of the references mean, and some may be missing.
- * Everything that was drawn has to be on its way to the GPU already. In the older mode, the picture names its targets itself, and nothing
- * happens if there is no new picture. */
-bool umd_vc1_end(struct umd_vc1 *, struct umd_yuv *target, struct umd_yuv *const *surfaces, unsigned count);
-void umd_vc1_forget(struct umd_vc1 *, const struct umd_yuv *);
-/* Fills the list with the pictures that the chip has finished since the last call, the oldest first. */
-void umd_vc1_report(struct umd_vc1 *, struct umd_vc1_status *, unsigned count);

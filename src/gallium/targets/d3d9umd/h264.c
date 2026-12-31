@@ -50,6 +50,7 @@
 #include <d3d9types.h>
 #include <d3d9caps.h>
 #include "ddi.h"
+#include "decoder.h"
 #include "h264.h"
 #include "h264_programs.h"
 #include "stream.h"
@@ -63,7 +64,10 @@ _Static_assert(offsetof(struct umd_h264_picture, reference_order) == 40 && offse
                sizeof(struct umd_h264_status) == UMD_REPORT_BYTES, "DXVA structures");
 
 enum { SLICE_P, SLICE_B, SLICE_I };        /* As the engine and the lowest numbers of the standard have it */
-enum { FRAMES = 16, SURFACES = 64 };
+enum { FRAMES = 16 };
+
+/* The tables of the programs have room for no more. */
+enum { MAX_COLUMNS = 128, MAX_ROWS = 80, MAX_MACROBLOCKS = 8192 };
 enum { WHOLE, FIELD, MBAFF };              /* Kinds of pictures, in the order of the programs for the edges */
 
 /* Bytes for each macroblock, which the engine writes. The kernel driver checks that there is enough room. */
@@ -72,7 +76,7 @@ enum { COMMAND_BYTES = 64, DATA_BYTES = 2048, EDGE_BYTES = 128 };
  * picture is, and it writes four rows at a time. */
 enum { VECTOR_BYTES = 128 * 64, VECTOR_ROWS = 4 };
 /* What the engine remembers of the row above */
-enum { ROW_BYTES = 96 * UMD_H264_MAX_COLUMNS, VECTOR_ROW_BYTES = 64 * UMD_H264_MAX_COLUMNS };
+enum { ROW_BYTES = 96 * MAX_COLUMNS, VECTOR_ROW_BYTES = 64 * MAX_COLUMNS };
 
 /* The chip has one buffer of 384 lines for what the programs get. The constants are at its end. */
 enum { BUFFER_LINES = 384 };
@@ -80,7 +84,7 @@ enum { BUFFER_LINES = 384 };
 enum { ENTRIES = 23, ENTRY_LINES = 16, CONSTANT_LINES = 2 };
 /* For the edges: the first program shares its entry with all others, in half lines. They use four of them for each row
  * of macroblocks and keep the ones for the colors behind those for Y. */
-enum { EDGE_LINES = (2 * 4 * UMD_H264_MAX_ROWS) / 2 };
+enum { EDGE_LINES = (2 * 4 * MAX_ROWS) / 2 };
 
 /* The programs that the commands of the engine name, and the one that directs them. The numbers below 16 pass
  * through a table in the state of the picture, which cannot lead to one that is not below 16 itself. */
@@ -102,15 +106,7 @@ enum {
    EDGE_CONSTANTS = ALIGN_POT(EDGE_STATES + EDGE_SURFACES * SURFACE_STRIDE, 64), EDGE_STATE_BYTES = EDGE_CONSTANTS + 64,
 };
 
-/* What the chip writes in one stream and reads in the next ones. The engine can work on one picture while the
- * programs still draw the one before, so there are several of them. */
-enum { WORKS = 3 };
-struct work {
-   struct umd_memory *commands; /* With the end of the commands behind those of the last macroblock */
-   struct umd_memory *data;     /* Of the macroblocks, then the edges, and then the rows */
-};
-
-struct umd_h264 {
+struct h264 {
    struct umd_runtime *rt;
    struct pipe_screen *screen;
    struct umd_programs programs;
@@ -118,9 +114,9 @@ struct umd_h264 {
    struct umd_stream stream;
 
    /* These fit pictures of this size in macroblocks. */
-   unsigned macroblocks, rows, next;
-   struct work works[WORKS];
-   struct { const struct umd_yuv *surface; struct umd_memory *memory; } vectors[SURFACES]; /* Motion vectors of old pictures */
+   unsigned macroblocks, rows;
+   struct umd_works works; /* The data are those of the macroblocks, then the edges, and then the rows. */
+   struct { const struct umd_yuv *surface; struct umd_memory *memory; } vectors[UMD_DECODE_SURFACES]; /* Motion vectors of old pictures */
 
    /* The engine knows references by a number of its own. The vectors that it writes contain these numbers, so a
     * surface keeps its number for as long as it is a reference. */
@@ -132,66 +128,54 @@ struct umd_h264 {
    struct umd_h264_picture picture;
    struct umd_h264_matrices matrices;
    struct umd_h264_slice *slices;
-   uint8_t *data;
-   unsigned nr_slices, max_slices, bytes, max_bytes;
+   unsigned nr_slices, max_slices;
+   struct umd_bytes data;
 
    struct umd_reports reports; /* The pictures that the program can still ask about */
 };
 
-struct umd_h264 *umd_h264_create(struct umd_runtime *rt, struct pipe_screen *screen)
+static void drop_buffers(struct h264 *h)
 {
-   struct umd_h264 *h = calloc(1, sizeof(*h));
+   umd_works_drop(&h->works);
+   for (unsigned i = 0; i < UMD_DECODE_SURFACES; i++) umd_memory_destroy(h->vectors[i].memory);
+   memset(h->vectors, 0, sizeof(h->vectors));
+}
+
+static void destroy(void *state)
+{
+   struct h264 *h = state;
+   drop_buffers(h);
+   umd_memory_destroy(h->programs.memory);
+   umd_uploads_destroy(&h->uploads);
+   free(h->slices);
+   free(h->data.data);
+   free(h);
+}
+
+static void *create(struct umd_runtime *rt, struct pipe_screen *screen)
+{
+   struct h264 *h = calloc(1, sizeof(*h));
    if (!h) return NULL;
    h->rt = rt;
    h->screen = screen;
    h->stream.io = fri915_screen_transport(screen);
    memset(&h->matrices, 16, sizeof(h->matrices));
    if (h->stream.io->submit_bitstream && umd_programs_write(&h->programs, rt, screen, h264_programs, sizeof(h264_programs))) return h;
-   umd_h264_destroy(h);
+   destroy(h);
    return NULL;
 }
 
-static void drop_buffers(struct umd_h264 *h)
+static void begin(void *state)
 {
-   for (unsigned i = 0; i < WORKS; i++) {
-      umd_memory_destroy(h->works[i].commands);
-      umd_memory_destroy(h->works[i].data);
-   }
-   for (unsigned i = 0; i < SURFACES; i++) umd_memory_destroy(h->vectors[i].memory);
-   memset(h->works, 0, sizeof(h->works));
-   memset(h->vectors, 0, sizeof(h->vectors));
-}
-
-void umd_h264_destroy(struct umd_h264 *h)
-{
-   if (!h) return;
-   drop_buffers(h);
-   umd_memory_destroy(h->programs.memory);
-   umd_uploads_destroy(&h->uploads);
-   free(h->slices);
-   free(h->data);
-   free(h);
-}
-
-void umd_h264_begin(struct umd_h264 *h)
-{
+   struct h264 *h = state;
    h->known = false;
-   h->nr_slices = h->bytes = 0;
+   h->nr_slices = h->data.count = 0;
 }
 
-void umd_h264_picture(struct umd_h264 *h, const struct umd_h264_picture *p)
+static bool add_slices(struct h264 *h, const struct umd_h264_slice *slices, unsigned count, const uint8_t *data, unsigned bytes)
 {
-   h->picture = *p;
-   h->known = true;
-}
-
-void umd_h264_matrices(struct umd_h264 *h, const struct umd_h264_matrices *m) { h->matrices = *m; }
-
-bool umd_h264_slices(struct umd_h264 *h, const struct umd_h264_slice *slices, unsigned count, const uint8_t *data, unsigned bytes)
-{
-   if (count > UMD_H264_MAX_MACROBLOCKS || h->nr_slices + count > UMD_H264_MAX_MACROBLOCKS || bytes > (64u << 20) - h->bytes ||
-       !umd_grow((void **)&h->slices, &h->max_slices, h->nr_slices + count, sizeof(*slices)) ||
-       !umd_grow((void **)&h->data, &h->max_bytes, h->bytes + bytes, 1)) return false;
+   if (count > MAX_MACROBLOCKS || h->nr_slices + count > MAX_MACROBLOCKS ||
+       !umd_grow((void **)&h->slices, &h->max_slices, h->nr_slices + count, sizeof(*slices))) return false;
    unsigned total = h->nr_slices; /* Nothing counts until all of them are known to be good. */
    for (unsigned i = 0; i < count; i++) {
       struct umd_h264_slice s = slices[i];
@@ -199,20 +183,41 @@ bool umd_h264_slices(struct umd_h264 *h, const struct umd_h264_slice *slices, un
          umd_log("Slice of %u bytes at %u of %u, part %u", s.bytes, s.location, bytes, s.bad);
          return false;
       }
-      s.location += h->bytes;
+      s.location += h->data.count;
       if (!s.redundant) h->slices[total++] = s;
    }
+   if (!umd_bytes_add(&h->data, data, bytes)) return false;
    h->nr_slices = total;
-   memcpy(h->data + h->bytes, data, bytes);
-   h->bytes += bytes;
    return true;
 }
 
-void umd_h264_forget(struct umd_h264 *h, const struct umd_yuv *s)
+/* The slices may arrive in several parts, and only the end of the picture tells that these are all. */
+static HRESULT execute(void *state, struct umd_decode_surfaces *surfaces, const struct umd_decode_data *data, unsigned count)
 {
+   struct h264 *h = state;
+   const struct umd_decode_data *picture = umd_decode_find(data, count, D3DDDIFMT_PICTUREPARAMSDATA),
+                                *matrices = umd_decode_find(data, count, D3DDDIFMT_INVERSEQUANTIZATIONDATA),
+                                *control = umd_decode_find(data, count, D3DDDIFMT_SLICECONTROLDATA),
+                                *bits = umd_decode_find(data, count, D3DDDIFMT_BITSTREAMDATA);
+   (void)surfaces;
+   if ((picture && picture->bytes < sizeof(h->picture)) || (matrices && matrices->bytes < sizeof(h->matrices)) || !control != !bits)
+      return E_INVALIDARG;
+   if (picture) {
+      memcpy(&h->picture, picture->data, sizeof(h->picture));
+      h->known = true;
+   }
+   if (matrices) memcpy(&h->matrices, matrices->data, sizeof(h->matrices));
+   if (!control) return S_OK;
+   return add_slices(h, (const struct umd_h264_slice *)control->data, control->bytes / sizeof(struct umd_h264_slice),
+                     bits->data, bits->bytes) ? S_OK : E_INVALIDARG;
+}
+
+static void forget(void *state, const struct umd_yuv *s)
+{
+   struct h264 *h = state;
    for (unsigned i = 0; i < FRAMES; i++)
       if (h->frames[i] == s) h->frames[i] = NULL;
-   for (unsigned i = 0; i < SURFACES; i++) {
+   for (unsigned i = 0; i < UMD_DECODE_SURFACES; i++) {
       if (h->vectors[i].surface != s) continue;
       umd_memory_destroy(h->vectors[i].memory);
       h->vectors[i].memory = NULL;
@@ -242,7 +247,7 @@ static bool has_weights(const struct umd_h264_picture *p, unsigned type)
 
 /* A weight of 128 does not fit into the eight bits that the engine has for it. The programs take one other pair of a
  * weight and an offset for it, which must not occur in the picture. The offset is always zero with this weight. */
-static uint32_t choose_weight_128(const struct umd_h264 *h)
+static uint32_t choose_weight_128(const struct h264 *h)
 {
    bool used[256] = {0}; /* The offsets that occur together with a weight of -128 */
    for (unsigned i = 0; i < h->nr_slices; i++) {
@@ -258,7 +263,7 @@ static uint32_t choose_weight_128(const struct umd_h264 *h)
    return 0x8000 | offset;
 }
 
-static bool start(struct umd_h264 *h, const struct umd_yuv *target, struct layout *l)
+static bool start(struct h264 *h, const struct umd_yuv *target, struct layout *l)
 {
    const struct umd_h264_picture *p = &h->picture;
    const struct umd_yuv_planes planes = umd_yuv_planes(target);
@@ -271,8 +276,8 @@ static bool start(struct umd_h264 *h, const struct umd_yuv *target, struct layou
    l->height = l->rows >> field;
    l->count = l->width * l->height;
    if (!h->nr_slices || p->luma_depth_minus8 || p->chroma_depth_minus8 || chroma > 1 || (p->flags & UMD_H264_COLOR_TRANSFORM) ||
-       p->slice_groups_minus1 || l->width > UMD_H264_MAX_COLUMNS || l->rows > UMD_H264_MAX_ROWS ||
-       l->width * l->rows > UMD_H264_MAX_MACROBLOCKS || (l->kind != WHOLE && l->rows % 2) || l->width * 16 > planes.pitch ||
+       p->slice_groups_minus1 || l->width > MAX_COLUMNS || l->rows > MAX_ROWS ||
+       l->width * l->rows > MAX_MACROBLOCKS || (l->kind != WHOLE && l->rows % 2) || l->width * 16 > planes.pitch ||
        l->rows * 16 > align(planes.offset[2] / planes.pitch, 16)) {
       umd_log("H.264 picture of %ux%u macroblocks, flags %04x, %u slices, surface with a pitch of %u and %u rows", l->width, l->rows,
               p->flags, h->nr_slices, planes.pitch, planes.offset[2] / planes.pitch);
@@ -292,16 +297,16 @@ static bool start(struct umd_h264 *h, const struct umd_yuv *target, struct layou
 }
 
 /* Gives the references of this picture their numbers. */
-static void find_references(struct umd_h264 *h, struct umd_yuv *target, struct umd_yuv *const *surfaces, unsigned count)
+static void find_references(struct h264 *h, const struct umd_decode_surfaces *surfaces)
 {
    const struct umd_h264_picture *p = &h->picture;
-   const struct umd_yuv_planes size = umd_yuv_planes(target);
+   const struct umd_yuv_planes size = umd_yuv_planes(surfaces->target);
    struct umd_yuv *wanted[FRAMES] = {0};
    for (unsigned i = 0; i < FRAMES; i++) {
       const unsigned index = p->references[i] & 127;
-      if (p->references[i] == 0xff || index >= count || !surfaces[index]) continue;
-      const struct umd_yuv_planes q = umd_yuv_planes(surfaces[index]);
-      if (q.pitch == size.pitch && q.offset[2] == size.offset[2]) wanted[i] = surfaces[index];
+      if (p->references[i] == 0xff || index >= UMD_DECODE_SURFACES || !surfaces->list[index]) continue;
+      const struct umd_yuv_planes q = umd_yuv_planes(surfaces->list[index]);
+      if (q.pitch == size.pitch && q.offset[2] == size.offset[2]) wanted[i] = surfaces->list[index];
    }
    for (unsigned k = 0; k < FRAMES; k++) {
       unsigned i = 0;
@@ -321,21 +326,21 @@ static void find_references(struct umd_h264 *h, struct umd_yuv *target, struct u
 }
 
 /* The memory for the motion vectors of a surface, or nothing if it was never decoded */
-static struct umd_memory *vectors_of(struct umd_h264 *h, const struct umd_yuv *s, bool create)
+static struct umd_memory *vectors_of(struct h264 *h, const struct umd_yuv *s, bool create)
 {
-   unsigned free = SURFACES;
-   for (unsigned i = 0; i < SURFACES; i++) {
+   unsigned free = UMD_DECODE_SURFACES;
+   for (unsigned i = 0; i < UMD_DECODE_SURFACES; i++) {
       if (h->vectors[i].surface == s) return h->vectors[i].memory;
-      if (!h->vectors[i].surface && free == SURFACES) free = i;
+      if (!h->vectors[i].surface && free == UMD_DECODE_SURFACES) free = i;
    }
-   if (!create || free == SURFACES) return NULL;
+   if (!create || free == UMD_DECODE_SURFACES) return NULL;
    h->vectors[free].memory = umd_memory_create(h->screen, align(h->rows, VECTOR_ROWS) * VECTOR_BYTES, 4096, h->rt, NULL);
    if (h->vectors[free].memory) h->vectors[free].surface = s;
    return h->vectors[free].memory;
 }
 
-/* The next set of buffers. Waits until the chip has done what needs its old contents. */
-static struct work *next_work(struct umd_h264 *h, const struct layout *l)
+/* The next set of buffers, with the end of the commands behind those of the last macroblock */
+static struct umd_work *next_work(struct h264 *h, const struct layout *l)
 {
    const unsigned count = l->width * l->rows;
    if (h->macroblocks != count || h->rows != l->rows) {
@@ -343,25 +348,18 @@ static struct work *next_work(struct umd_h264 *h, const struct layout *l)
       h->macroblocks = count;
       h->rows = l->rows;
    }
-   struct work *w = &h->works[h->next];
-   h->next = (h->next + 1) % WORKS;
-   if (!w->commands) w->commands = umd_memory_create(h->screen, count * COMMAND_BYTES + 64, 4096, h->rt, NULL);
-   if (!w->data) w->data = umd_memory_create(h->screen, count * (DATA_BYTES + EDGE_BYTES) + ROW_BYTES + VECTOR_ROW_BYTES, 4096, h->rt, NULL);
-   if (!w->commands || !w->data) return NULL;
-   /* Mapping waits for the last stream that uses the memory. That is the one for the edges, which only uses the data, or the
-    * one before it, which runs the commands. */
-   if (!umd_memory_map(w->data, true)) return NULL;
-   umd_memory_unmap(w->data);
-   uint32_t *to = umd_memory_map(w->commands, true);
+   struct umd_work *w = umd_works_next(&h->works, h->rt, h->screen, count * COMMAND_BYTES + 64,
+                                       count * (DATA_BYTES + EDGE_BYTES) + ROW_BYTES + VECTOR_ROW_BYTES);
+   uint32_t *to = w ? umd_memory_map(w->commands, true) : NULL;
    if (!to) return NULL;
    to[count * COMMAND_BYTES / 4] = 0;
-   to[count * COMMAND_BYTES / 4 + 1] = 0x05000000; /* MI_BATCH_BUFFER_END */
+   to[count * COMMAND_BYTES / 4 + 1] = UMD_END;
    umd_memory_unmap(w->commands);
    return w;
 }
 
 /* The commands of a field are the last ones in their buffer, so that the end is always at the same place. */
-static unsigned first_command(const struct umd_h264 *h, const struct layout *l) { return (h->macroblocks - l->count) * COMMAND_BYTES; }
+static unsigned first_command(const struct h264 *h, const struct layout *l) { return (h->macroblocks - l->count) * COMMAND_BYTES; }
 
 /* From the order of the zigzag scan to rows and columns */
 static void matrix(uint8_t *to, const uint8_t *from, unsigned size)
@@ -379,7 +377,7 @@ static void matrix(uint8_t *to, const uint8_t *from, unsigned size)
 }
 
 /* A list of references for one slice, one byte for each of them */
-static void references(const struct umd_h264 *h, const uint8_t *list, unsigned count, uint8_t out[32])
+static void references(const struct h264 *h, const uint8_t *list, unsigned count, uint8_t out[32])
 {
    const bool field = h->picture.flags & UMD_H264_FIELD;
    memset(out, 0xff, 32);
@@ -421,12 +419,12 @@ static unsigned first_bit(const struct umd_h264_picture *p, const struct umd_h26
 }
 
 /* The stream for the bitstream engine */
-static bool read_slices(struct umd_h264 *h, const struct layout *l, const struct work *work, struct umd_yuv *target)
+static bool read_slices(struct h264 *h, const struct layout *l, const struct umd_work *work, struct umd_yuv *target)
 {
    const struct umd_h264_picture *p = &h->picture;
    struct umd_stream *s = &h->stream;
    uint32_t *w = s->words;
-   struct umd_memory *source = umd_upload(&h->uploads, h->rt, h->screen, h->data, h->bytes);
+   struct umd_memory *source = umd_upload(&h->uploads, h->rt, h->screen, h->data.data, h->data.count);
    struct umd_memory *own = vectors_of(h, target, true);
    if (!source || !own) return false;
    umd_stream_start(s);
@@ -479,7 +477,7 @@ static bool read_slices(struct umd_h264 *h, const struct layout *l, const struct
    for (unsigned field = 0; field < 2; field++) w[n++] = p->order[field];
 
    /* A slice without data completes the picture. The engine then also fills in what was missing. */
-   const uint32_t last[] = {0x74080006, 0, 0, 0, 0, 0, l->count, 0, 0x02000000 /* MI_FLUSH */};
+   const uint32_t last[] = {0x74080006, 0, 0, 0, 0, 0, l->count, 0, UMD_FLUSH};
 
    /* So far, this was the first part of the stream, which the kernel driver only runs after damaged slices have stopped
     * the engine. Nothing but the last slice follows there, so the engine makes up the whole picture. The second part
@@ -489,7 +487,7 @@ static bool read_slices(struct umd_h264 *h, const struct layout *l, const struct
    memcpy(w + I915_BITSTREAM_START, w, state * 4);
    memcpy(w + n, last, sizeof(last));
    n += ARRAY_SIZE(last);
-   w[n++] = 0x05000000; /* MI_BATCH_BUFFER_END */
+   w[n++] = UMD_END;
    memset(w + n, 0, (I915_BITSTREAM_START - n) * 4);
    for (unsigned i = 0; i < relocs; i++) {
       const struct i915_reloc r = s->relocs[i];
@@ -514,7 +512,7 @@ static bool read_slices(struct umd_h264 *h, const struct layout *l, const struct
          for (unsigned k = 0; weighted && k < lists; k++, n += 48) weights(slice, k, l->weight_128, (uint8_t *)(w + n));
       }
 
-      const uint8_t *from = h->data + slice->location;
+      const uint8_t *from = h->data.data + slice->location;
       const unsigned code = !from[0] && !from[1] && from[2] == 1 ? 3 : 0; /* The start code */
       unsigned bytes = slice->bytes - code;
       while (bytes > 1 && !from[code + bytes - 1]) bytes--; /* Programs fill their buffers up with zeros. */
@@ -537,7 +535,7 @@ static bool read_slices(struct umd_h264 *h, const struct layout *l, const struct
       w[n++] = 1 << 7 | (7 - bit % 8);
       /* The command for the last macroblock waits in the engine, and would get the type of the next slice. That makes one
        * with intra prediction look like motion, which stops the programs of the 3D engine forever. */
-      w[n++] = 0x02000000; /* MI_FLUSH */
+      w[n++] = UMD_FLUSH;
    }
    memcpy(w + n, last, sizeof(last));
    return umd_stream_submit_bitstream(s, n + ARRAY_SIZE(last));
@@ -549,25 +547,25 @@ static void descriptor(struct umd_stream *s, unsigned word, unsigned slot, unsig
    /* The programs that direct the macroblocks keep a table in registers 4 to 67. All others use 64 registers. Reserving more
     * than that for the edges leaves room for fewer programs than draw_edges expects, and the chip then waits forever. */
    const bool table_inside = program == H264_SCOREBOARD || program == H264_SCOREBOARD_MBAFF;
-   umd_stream_reloc(s, word, slot, program | ((table_inside ? 128 : 64) / 8 - 1), false);
-   s->words[word + 1] = count << 26 | first << 20;
-   s->words[word + 3] = table;
+   const struct umd_program p = {program, table_inside ? 128 : 64, first, count, table};
+   umd_stream_program(s, word, slot, &p);
 }
 
-/* Both planes of a picture. The surfaces are counted in words, as the messages of the programs do. */
+/* One plane of a picture. The width is in words, as the messages of the programs count. They see references as whole frames,
+ * even if they draw a field. */
 static void surface(struct umd_stream *s, unsigned word, struct umd_yuv *yuv, bool color, const struct layout *l, bool write)
 {
    const struct umd_yuv_planes p = umd_yuv_planes(yuv);
-   const unsigned rows = MIN2(l->rows * 16, p.offset[2] / p.pitch) >> color >> (l->kind == FIELD && write);
-   s->words[word] = 1u << 29 /* 2D */ | (color ? 0x108 /* R8G8_SINT */ : 0x142 /* R8_SINT */) << 18 |
-                    (l->kind == FIELD && write ? 1 << 12 | l->bottom << 11 : 0);
-   umd_stream_reloc(s, word + 1, umd_stream_slot(s, umd_yuv_memory(yuv), write), color ? p.offset[2] : 0, write);
-   s->words[word + 2] = (rows - 1) << 19 | (l->width * 4 - 1) << 6;
-   s->words[word + 3] = (p.pitch - 1) << 3;
+   const struct umd_plane plane = {
+      .memory = umd_yuv_memory(yuv), .offset = color ? p.offset[2] : 0, .pitch = p.pitch, .format = color ? UMD_PAIRS : UMD_BYTES,
+      .width = l->width * 4, .rows = MIN2(l->rows * 16, p.offset[2] / p.pitch) >> color,
+      .structure = l->kind != FIELD || !write ? IGFX_VIDEO_FRAME : l->bottom ? IGFX_VIDEO_BOTTOM : IGFX_VIDEO_TOP, .write = write,
+   };
+   umd_stream_surface(s, word, &plane);
 }
 
 /* The stream that draws the macroblocks */
-static bool draw_blocks(struct umd_h264 *h, const struct layout *l, const struct work *work, struct umd_yuv *target)
+static bool draw_blocks(struct h264 *h, const struct layout *l, const struct umd_work *work, struct umd_yuv *target)
 {
    struct umd_stream *s = &h->stream;
    uint32_t *w = s->words;
@@ -583,8 +581,7 @@ static bool draw_blocks(struct umd_h264 *h, const struct layout *l, const struct
    };
    memcpy(w + n, director, sizeof(director));
    n += ARRAY_SIZE(director);
-   w[n++] = 0x18800180; /* MI_BATCH_BUFFER_START. The commands do not return, so the stream ends here. */
-   umd_stream_reloc(s, n++, commands, first_command(h, l), false);
+   n = umd_stream_jump(s, n, commands, first_command(h, l));
 
    uint32_t *state = w + n;
    memset(state, 0, BLOCK_BYTES);
@@ -621,7 +618,7 @@ static bool draw_blocks(struct umd_h264 *h, const struct layout *l, const struct
 }
 
 /* The stream that smooths the edges */
-static bool draw_edges(struct umd_h264 *h, const struct layout *l, const struct work *work, struct umd_yuv *target)
+static bool draw_edges(struct h264 *h, const struct layout *l, const struct umd_work *work, struct umd_yuv *target)
 {
    static const unsigned programs[] = {
       H264_EDGES_FRAME_Y_ROOT, H264_EDGES_FRAME_Y_CHILD, H264_EDGES_FRAME_UV_ROOT, H264_EDGES_FRAME_UV_CHILD,
@@ -634,9 +631,9 @@ static bool draw_edges(struct umd_h264 *h, const struct layout *l, const struct 
    _Static_assert(EDGE_LINES + 1 <= BUFFER_LINES, "room in the buffer of the chip");
    unsigned n = umd_stream_set_up(s, false, EDGE_UNIT, EDGE_LINES, EDGE_CONSTANTS, 1, -1);
    const uint32_t object[] = {
-      0x71000004, l->kind * 4, 0, 0, 0, 0, /* MEDIA_OBJECT */
-      0x02000000, /* MI_FLUSH */
-      0x69040000, /* PIPELINE_SELECT */
+      UMD_MEDIA_OBJECT | 4, l->kind * 4, 0, 0, 0, 0,
+      UMD_FLUSH,
+      UMD_SELECT_3D,
    };
    memcpy(w + n, object, sizeof(object));
    n += ARRAY_SIZE(object);
@@ -686,22 +683,24 @@ static bool clear_colors(struct umd_yuv *target)
    return true;
 }
 
-static bool decode(struct umd_h264 *h, struct umd_yuv *target, struct umd_yuv *const *surfaces, unsigned count)
+static bool decode(struct h264 *h, const struct umd_decode_surfaces *surfaces)
 {
+   struct umd_yuv *target = surfaces->target;
    struct layout l;
    if (!start(h, target, &l)) return false;
    if (!(h->picture.flags >> UMD_H264_CHROMA_SHIFT & 3) && !clear_colors(target)) return false;
    if (!umd_programs_write(&h->programs, h->rt, h->screen, h264_programs, sizeof(h264_programs))) return false;
-   const struct work *work = next_work(h, &l);
+   const struct umd_work *work = next_work(h, &l);
    if (!work) return false;
-   find_references(h, target, surfaces, count);
+   find_references(h, surfaces);
    return read_slices(h, &l, work, target) && draw_blocks(h, &l, work, target) && (!l.edges || draw_edges(h, &l, work, target));
 }
 
-bool umd_h264_end(struct umd_h264 *h, struct umd_yuv *target, struct umd_yuv *const *surfaces, unsigned count)
+static bool end(void *state, struct umd_decode_surfaces *surfaces)
 {
+   struct h264 *h = state;
    if (!h->known) return false;
-   const bool done = decode(h, target, surfaces, count);
+   const bool done = decode(h, surfaces);
    /* The chip does not tell which macroblocks were damaged, so only a picture that was not decoded at all is reported
     * as bad. */
    const struct umd_h264_status status = {
@@ -712,7 +711,22 @@ bool umd_h264_end(struct umd_h264 *h, struct umd_yuv *target, struct umd_yuv *co
    return done;
 }
 
-void umd_h264_report(struct umd_h264 *h, struct umd_h264_status *list, unsigned count)
+static void report(void *state, void *list, unsigned count)
 {
+   struct h264 *h = state;
    umd_reports_read(&h->reports, h->rt, list, count);
 }
+
+const struct umd_codec umd_h264 = {
+   .id = &DXVADDI_ModeH264_VLD_NoFGT, .format = UMD_NV12,
+   .max_columns = MAX_COLUMNS, .max_rows = MAX_ROWS, .max_macroblocks = MAX_MACROBLOCKS,
+   .buffers = {
+      {D3DDDIFMT_PICTUREPARAMSDATA, sizeof(struct umd_h264_picture), 1, UMD_PER_PICTURE},
+      {D3DDDIFMT_INVERSEQUANTIZATIONDATA, sizeof(struct umd_h264_matrices), 1, UMD_PER_PICTURE},
+      {D3DDDIFMT_SLICECONTROLDATA, sizeof(struct umd_h264_slice), 256, UMD_PER_PICTURE},
+      /* Macroblocks without compression have a little more than 384 bytes, but a program can also send a picture in parts. */
+      {D3DDDIFMT_BITSTREAMDATA, 400, 1, UMD_PER_MACROBLOCK},
+   },
+   .settings = UMD_RAW_SLICES,
+   .create = create, .destroy = destroy, .begin = begin, .execute = execute, .end = end, .forget = forget, .report = report,
+};

@@ -71,6 +71,30 @@ unsigned umd_stream_set_up(struct umd_stream *s, bool picture, unsigned unit, un
    return ARRAY_SIZE(setup);
 }
 
+unsigned umd_stream_jump(struct umd_stream *s, unsigned word, unsigned slot, unsigned offset)
+{
+   s->words[word] = 0x18800180; /* MI_BATCH_BUFFER_START */
+   umd_stream_reloc(s, word + 1, slot, offset, false);
+   return word + 2;
+}
+
+void umd_stream_program(struct umd_stream *s, unsigned word, unsigned slot, const struct umd_program *p)
+{
+   umd_stream_reloc(s, word, slot, p->start | (p->registers / 8 - 1), false);
+   s->words[word + 1] = p->count << 26 | p->first << 20;
+   s->words[word + 3] = p->table;
+}
+
+void umd_stream_surface(struct umd_stream *s, unsigned word, const struct umd_plane *p)
+{
+   const bool field = p->structure != IGFX_VIDEO_FRAME;
+   s->words[word] = 1u << 29 /* 2D */ | (uint32_t)p->format << 18 |
+                    (field ? 1 << 12 /* Every other row */ | (p->structure == IGFX_VIDEO_BOTTOM) << 11 : 0);
+   umd_stream_reloc(s, word + 1, umd_stream_slot(s, p->memory, p->write), p->offset, p->write);
+   s->words[word + 2] = ((p->rows >> field) - 1) << 19 | (p->width - 1) << 6;
+   s->words[word + 3] = (p->pitch - 1) << 3;
+}
+
 struct umd_memory *umd_upload(struct umd_uploads *u, struct umd_runtime *rt, struct pipe_screen *screen, const void *data,
                               unsigned bytes)
 {
@@ -118,6 +142,39 @@ bool umd_grow(void **array, unsigned *max, unsigned count, size_t size)
    *array = p;
    *max = room;
    return true;
+}
+
+bool umd_bytes_add(struct umd_bytes *b, const void *data, unsigned bytes)
+{
+   if (bytes > (64u << 20) - b->count || !umd_grow((void **)&b->data, &b->max, b->count + bytes, 1)) return false;
+   if (bytes) memcpy(b->data + b->count, data, bytes);
+   b->count += bytes;
+   return true;
+}
+
+struct umd_work *umd_works_next(struct umd_works *all, struct umd_runtime *rt, struct pipe_screen *screen, unsigned command_bytes,
+                                unsigned data_bytes)
+{
+   struct umd_work *w = &all->list[all->next];
+   all->next = (all->next + 1) % UMD_WORKS;
+   if (!w->commands) w->commands = umd_memory_create(screen, command_bytes, 4096, rt, NULL);
+   if (!w->data) w->data = umd_memory_create(screen, data_bytes, 4096, rt, NULL);
+   if (!w->commands || !w->data) return NULL;
+   struct umd_memory *const both[] = {w->commands, w->data};
+   for (unsigned i = 0; i < ARRAY_SIZE(both); i++) {
+      if (!umd_memory_map(both[i], true)) return NULL; /* Mapping waits. */
+      umd_memory_unmap(both[i]);
+   }
+   return w;
+}
+
+void umd_works_drop(struct umd_works *all)
+{
+   for (unsigned i = 0; i < UMD_WORKS; i++) {
+      umd_memory_destroy(all->list[i].commands);
+      umd_memory_destroy(all->list[i].data);
+   }
+   memset(all, 0, sizeof(*all));
 }
 
 void umd_reports_add(struct umd_reports *r, struct umd_runtime *rt, const void *status)

@@ -47,6 +47,7 @@
 #include "ddi.h"
 #include "runtime.h"
 #include "memory.h"
+#include "decoder.h"
 #include "video.h"
 #include "overlay.h"
 #include "vsync.h"
@@ -658,7 +659,7 @@ static HRESULT APIENTRY get_caps(HANDLE h, const D3DDDIARG_GETCAPS *arg)
       break;
    default: /* No encryption */
       if ((a->info.Features & IGFX_FEATURE_OVERLAY) && umd_overlay_caps(arg, &hr)) return hr;
-      if (!a->soft && umd_video_caps(arg, decoders_of(a))) return S_OK;
+      if (!a->soft && (umd_decoder_caps(arg, decoders_of(a)) || umd_video_caps(arg))) return S_OK;
       memset(arg->pData, 0, arg->DataSize);
       return S_OK;
    }

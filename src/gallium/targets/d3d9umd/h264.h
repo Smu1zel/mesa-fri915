@@ -1,13 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
-#include "video.h"
+#include <stdint.h>
 
-/* H.264 for the 4 series. The bitstream engine of the chip reads the slices, and programs on the 3D engine draw
- * the macroblocks and smooth their edges. Needs ddi.h, like runtime.h. */
-struct umd_h264;
-
-/* The structures of DXVA 2 as in dxva.h, which wants other headers. An entry is the number of a surface or of a
- * reference in the lower seven bits, with a flag in the highest one, or 0xff if there is none. */
+/* What programs send for H.264: the structures of DXVA 2 as in dxva.h, which wants other headers. An entry is the number of
+ * a surface or of a reference in the lower seven bits, with a flag in the highest one, or 0xff if there is none. */
 #pragma pack(push, 1)
 struct umd_h264_picture {
    uint16_t width_minus1, height_minus1; /* In macroblocks. The height is that of the frame, also for a field. */
@@ -77,20 +73,3 @@ enum {
    UMD_H264_FRAMES_ONLY = 1 << 12,
    UMD_H264_TRANSFORM_8X8 = 1 << 13,
 };
-
-/* The tables of the programs have room for no more. */
-enum { UMD_H264_MAX_COLUMNS = 128, UMD_H264_MAX_ROWS = 80, UMD_H264_MAX_MACROBLOCKS = 8192 };
-
-struct umd_h264 *umd_h264_create(struct umd_runtime *, struct pipe_screen *);
-void umd_h264_destroy(struct umd_h264 *);
-/* What the program sends for one picture, which may arrive in several parts */
-void umd_h264_begin(struct umd_h264 *);
-void umd_h264_picture(struct umd_h264 *, const struct umd_h264_picture *);
-void umd_h264_matrices(struct umd_h264 *, const struct umd_h264_matrices *);
-bool umd_h264_slices(struct umd_h264 *, const struct umd_h264_slice *, unsigned count, const uint8_t *data, unsigned bytes);
-/* Draws it. The surfaces are those that the numbers of the references mean, and some may be missing.
- * Everything that was drawn has to be on its way to the GPU already. */
-bool umd_h264_end(struct umd_h264 *, struct umd_yuv *target, struct umd_yuv *const *surfaces, unsigned count);
-void umd_h264_forget(struct umd_h264 *, const struct umd_yuv *);
-/* Fills the list with the pictures that the chip has finished since the last call, the oldest first. */
-void umd_h264_report(struct umd_h264 *, struct umd_h264_status *, unsigned count);

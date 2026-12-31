@@ -28,6 +28,7 @@
  *    Xiang Haihao <haihao.xiang@intel.com>
  *    Zou Nan hai <nanhai.zou@intel.com>
  */
+#include <assert.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -110,16 +111,14 @@ static void surfaces(struct umd_media *m, unsigned base, unsigned index, struct 
                      unsigned structure)
 {
    const struct umd_yuv_planes p = umd_yuv_planes(yuv);
-   const unsigned slot = umd_stream_slot(&m->stream, umd_yuv_memory(yuv), write);
-   const uint32_t field = structure == IGFX_VIDEO_FRAME ? 0 : 1 << 12 | (structure == IGFX_VIDEO_BOTTOM) << 11;
    for (unsigned i = 0; i < 3; i++) {
-      uint32_t *w = m->stream.words + base + (SURFACE_STATES + (index + i) * SURFACE_STRIDE) / 4;
-      const unsigned width = p.pitch >> !!i, height = rows >> !!i >> (structure != IGFX_VIDEO_FRAME);
-      m->stream.words[base + BINDING_TABLE / 4 + index + i] = SURFACE_STATES + (index + i) * SURFACE_STRIDE;
-      w[0] = 1u << 29 /* 2D */ | 0x142 << 18 /* R8_SINT */ | field;
-      w[2] = (height - 1) << 19 | (width - 1) << 6;
-      w[3] = (p.pitch - 1) << 3;
-      umd_stream_reloc(&m->stream, w + 1 - m->stream.words, slot, p.offset[i], write);
+      const unsigned at = SURFACE_STATES + (index + i) * SURFACE_STRIDE;
+      const struct umd_plane plane = {
+         .memory = umd_yuv_memory(yuv), .offset = p.offset[i], .pitch = p.pitch, .format = UMD_BYTES, .width = p.pitch >> !!i,
+         .rows = rows >> !!i, .structure = structure, .write = write,
+      };
+      m->stream.words[base + BINDING_TABLE / 4 + index + i] = at;
+      umd_stream_surface(&m->stream, base + at / 4, &plane);
    }
 }
 
@@ -140,10 +139,8 @@ static void tables(struct umd_media *m, unsigned base, const struct umd_media_pi
 
    const unsigned programs = umd_stream_slot(&m->stream, m->programs.memory, false);
    for (unsigned i = 0; i < MEDIA_PROGRAMS; i++) {
-      const unsigned at = DESCRIPTORS / 4 + i * 4;
-      umd_stream_reloc(&m->stream, base + at, programs, m->info.start[i] | 15 /* 256 registers */, false);
-      w[at + 1] = (MEDIA_CONSTANTS / 32) << 26;
-      w[at + 3] = BINDING_TABLE;
+      const struct umd_program program = {m->info.start[i], 128, 0, MEDIA_CONSTANTS / 32, BINDING_TABLE};
+      umd_stream_program(&m->stream, base + DESCRIPTORS / 4 + i * 4, programs, &program);
    }
 
    /* The kernel driver wants the relocations in the order of the words that they change. */
@@ -158,46 +155,29 @@ static void tables(struct umd_media *m, unsigned base, const struct umd_media_pi
    memcpy(w + (CONSTANTS + MEDIA_MATRICES) / 4, m->info.tables, MEDIA_TABLES);
 }
 
-/* Slices of one picture. The kernel driver only takes a stream that sets up everything by itself and leaves the
- * 3D pipeline selected. */
+/* Slices of one picture */
 static bool submit(struct umd_media *m, const struct umd_media_picture *p, struct umd_memory *stream,
                    const struct umd_media_slice *slices, unsigned count)
 {
-   const uint32_t setup[] = {
-      0x79050004, 0xe0040000, 0, 0, 0, 0, /* 3DSTATE_DEPTH_BUFFER without one */
-      0x02000000, /* MI_FLUSH */
-      0x69040001, /* PIPELINE_SELECT */
-      0x61010004, 1, 0, 1, 0, 0, /* STATE_BASE_ADDRESS */
-      0, 0, /* The next command must not cross a boundary of 16 words. */
-      0x60003001, 0, (BUFFER_LINES - MEDIA_CONSTANTS / 64) << 10 | (uint32_t)BUFFER_LINES << 20, /* URB_FENCE */
-      0x70000001, 0, 0, /* MEDIA_STATE_POINTERS */
-      0x60010000, (MEDIA_CONSTANTS / 64 - 1) << 4 | 1, /* CS_URB_STATE */
-      0x60020100, 0, /* CONSTANT_BUFFER */
-   };
-   _Static_assert(ARRAY_SIZE(setup) <= SETUP_WORDS, "room for the setup");
+   _Static_assert(PICTURE_STATE == 0, "as umd_stream_set_up expects");
    _Static_assert(ENTRIES * ENTRY_LINES <= BUFFER_LINES - MEDIA_CONSTANTS / 64, "room in the buffer of the chip");
    umd_stream_start(&m->stream);
-   memcpy(m->stream.words, setup, sizeof(setup));
-   umd_stream_reloc(&m->stream, 10, I915_BUFFER_STATE, 1, false);
-   umd_stream_reloc(&m->stream, 20, I915_BUFFER_STATE, PICTURE_STATE | 1, false);
-   umd_stream_reloc(&m->stream, 21, I915_BUFFER_STATE, UNIT_STATE, false);
-   umd_stream_reloc(&m->stream, 25, I915_BUFFER_STATE, CONSTANTS | (MEDIA_CONSTANTS / 64 - 1), false);
-
-   unsigned n = ARRAY_SIZE(setup);
+   unsigned n = umd_stream_set_up(&m->stream, true, UNIT_STATE, BUFFER_LINES - MEDIA_CONSTANTS / 64, CONSTANTS, MEDIA_CONSTANTS / 64, -1);
+   assert(n <= SETUP_WORDS);
    const unsigned data = umd_stream_slot(&m->stream, stream, false);
    for (unsigned i = 0; i < count; i++) {
       const struct umd_media_slice *s = &slices[i];
       const unsigned skip = s->macroblock_bit / 8;
       umd_stream_reloc(&m->stream, n + 3, data, s->location + skip, false);
-      m->stream.words[n++] = 0x71000004; /* MEDIA_OBJECT */
+      m->stream.words[n++] = UMD_MEDIA_OBJECT | (SLICE_WORDS - 2);
       m->stream.words[n++] = 0;
       m->stream.words[n++] = s->bits / 8 - skip;
       m->stream.words[n++] = 0;
       m->stream.words[n++] = (uint32_t)s->x << 24 | (uint32_t)s->y << 16 | 127 << 8 | (s->macroblock_bit & 7);
       m->stream.words[n++] = (uint32_t)s->scale << 24;
    }
-   m->stream.words[n++] = 0x02000000; /* MI_FLUSH */
-   m->stream.words[n++] = 0x69040000; /* PIPELINE_SELECT */
+   m->stream.words[n++] = UMD_FLUSH;
+   m->stream.words[n++] = UMD_SELECT_3D;
    tables(m, n, p);
    return umd_stream_submit(&m->stream, n, STATE_BYTES / 4);
 }

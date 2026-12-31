@@ -7,7 +7,7 @@ struct umd_memory;
 struct pipe_context;
 struct pipe_screen;
 
-/* YUV surfaces, decoders for MPEG-2 and H.264, and video processors (DXVA 2).
+/* YUV surfaces and video processors (DXVA 2). The decoders are in decoder.h.
  * Needs ddi.h, like runtime.h. */
 
 /* ---- Surfaces ---- */
@@ -15,14 +15,20 @@ struct pipe_screen;
 /* One linear buffer with all planes. The rows of the first one come first. */
 struct umd_yuv;
 
+#define UMD_FOURCC(a, b, c, d) ((D3DDDIFORMAT)((a) | (b) << 8 | (c) << 16 | (UINT)(d) << 24))
+/* The formats for decoders */
+#define UMD_NV12 UMD_FOURCC('N', 'V', '1', '2')
+#define UMD_IMC3 UMD_FOURCC('I', 'M', 'C', '3')
+
 bool umd_yuv_format(D3DDDIFORMAT format);
+bool umd_yuv_has_format(const struct umd_yuv *, D3DDDIFORMAT format);
 /* The display can show one that belongs to an overlay, so it needs a description for the kernel driver. */
 struct umd_yuv *umd_yuv_create(struct umd_runtime *, struct pipe_screen *, D3DDDIFORMAT, unsigned width,
                                unsigned height, bool overlay);
 struct umd_memory *umd_yuv_memory(const struct umd_yuv *);
 /* Where Y, U, and V of an IMC3 surface begin. All of them have the same pitch. In an NV12 surface, the place of V is the
- * one of the pairs of U and V. */
-struct umd_yuv_planes { unsigned offset[3], pitch; };
+ * one of the pairs of U and V. There is room for this many rows of Y. */
+struct umd_yuv_planes { unsigned offset[3], pitch, rows; };
 struct umd_yuv_planes umd_yuv_planes(const struct umd_yuv *);
 /* Where the display finds the picture */
 void umd_yuv_describe(const struct umd_yuv *, IGFX_OVERLAY *);
@@ -41,29 +47,6 @@ struct umd_pixels {
 void umd_yuv_copy_memory(D3DDDIFORMAT format, struct umd_pixels dst, int x, int y, struct umd_pixels src, const RECT *from);
 /* The color is A, Y, U, V from the highest byte down. */
 void umd_yuv_fill_memory(D3DDDIFORMAT format, struct umd_pixels dst, const RECT *rect, uint32_t color);
-
-/* ---- Decoding ---- */
-
-struct umd_decoder;
-
-struct umd_decode_data {
-   D3DDDIFORMAT type; /* Picture parameters, macroblocks, residuals, matrices, slices, or their bits */
-   const uint8_t *data;
-   unsigned bytes, macroblocks;
-};
-
-struct umd_decoder *umd_decoder_create(struct umd_runtime *, struct pipe_screen *, const GUID *);
-void umd_decoder_destroy(struct umd_decoder *);
-void umd_decoder_target(struct umd_decoder *, struct umd_yuv *);
-/* The surfaces that were created together with the target. A picture may refer to one that was not decoded. */
-void umd_decoder_surfaces(struct umd_decoder *, struct umd_yuv *const *, unsigned count);
-void umd_decoder_begin(struct umd_decoder *);
-void umd_decoder_forget(struct umd_decoder *, const struct umd_yuv *);
-HRESULT umd_decoder_execute(struct umd_decoder *, const struct umd_decode_data *, unsigned count);
-/* The picture is complete. */
-HRESULT umd_decoder_end(struct umd_decoder *);
-/* Functions beyond decoding. The only one so far tells which pictures of H.264 and VC-1 are done. */
-HRESULT umd_decoder_extension(struct umd_decoder *, unsigned function, void *out, unsigned bytes);
 
 /* ---- Drawing ---- */
 
@@ -91,10 +74,9 @@ HRESULT umd_blender_turn(struct umd_blender *, const struct umd_picture *target,
 
 /* ---- Capabilities ---- */
 
-/* What the chip can decode. Of MPEG-2, it does either the motion compensation or everything from the slices on. For VC-1, programs can choose. */
-enum { UMD_MPEG2_MOTION = 1, UMD_MPEG2_SLICES = 2, UMD_H264 = 4, UMD_VC1 = 8, UMD_VC1_MACROBLOCKS = 16 };
+/* Answers a question about capabilities, and fills the rest of the room for the answer with zeros. Both always return true. */
+bool umd_give(const D3DDDIARG_GETCAPS *arg, const void *data, size_t bytes);
+bool umd_give_count(const D3DDDIARG_GETCAPS *arg, UINT count);
 
-/* False if the question is about something else */
-bool umd_video_caps(const D3DDDIARG_GETCAPS *arg, unsigned decoders);
-/* The format of the surfaces for a decoder, or D3DDDIFMT_UNKNOWN if it is not one of these */
-D3DDDIFORMAT umd_decoder_format(const GUID *, unsigned decoders);
+/* The capabilities that concern video processors. False if the question is about something else. */
+bool umd_video_caps(const D3DDDIARG_GETCAPS *arg);

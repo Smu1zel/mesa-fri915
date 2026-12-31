@@ -24,6 +24,7 @@
 #include <d3d9types.h>
 #include <d3d9caps.h>
 #include "ddi.h"
+#include "decoder.h"
 #include "stream.h"
 #include "vc1.h"
 #include "vc1_header.h"
@@ -37,7 +38,8 @@ _Static_assert(offsetof(struct umd_vc1_picture, structure) == 17 && offsetof(str
                sizeof(struct umd_vc1_picture) == 44 && sizeof(struct umd_vc1_slice) == 22 &&
                sizeof(struct umd_vc1_status) == UMD_REPORT_BYTES && (int)UMD_VC1_COMMAND_BYTES == (int)VC1_MACROBLOCK_BYTES, "DXVA structures");
 
-enum { SURFACES = 64 };
+/* The commands of the engine have room for 128 macroblocks side by side. */
+enum { MAX_COLUMNS = 128, MAX_ROWS = 80 };
 
 /* Bytes for each macroblock, which the engine writes. The kernel driver checks that there is enough room. */
 enum { MACROBLOCK_COMMAND = 0x71010000 /* MEDIA_OBJECT_EX */, MACROBLOCK_WORDS = VC1_COMMAND_WORDS };
@@ -61,12 +63,6 @@ enum {
    DRAW_CONSTANTS = ALIGN_POT(DRAW_STATES + VC1_DRAW_SURFACES * SURFACE_STRIDE, 64), DRAW_BYTES = DRAW_CONSTANTS + sizeof(struct vc1_constants),
 };
 
-enum { WORKS = 3 };
-struct work {
-   struct umd_memory *commands; /* With the end of the commands behind those of the last macroblock */
-   struct umd_memory *data;     /* Of the macroblocks, then the edges, and then the row */
-};
-
 /* The bitplanes for a row of macroblocks */
 enum { PLANE_BYTES = 64 };
 
@@ -87,7 +83,7 @@ struct pass {
    unsigned count;
 };
 
-struct umd_vc1 {
+struct vc1 {
    struct umd_runtime *rt;
    struct pipe_screen *screen;
    struct umd_programs programs;
@@ -100,47 +96,30 @@ struct umd_vc1 {
    struct umd_uploads uploads;
    struct umd_stream stream;
 
-   unsigned samples, lines, columns, rows, macroblocks, next;
-   struct work works[WORKS];
-   struct reference references[SURFACES];
+   unsigned samples, lines, columns, rows, macroblocks;
+   struct umd_works works; /* The data are those of the macroblocks, then the edges, and then the row. */
+   struct reference references[UMD_DECODE_SURFACES];
 
    bool known;
    struct umd_vc1_picture picture;
    struct umd_vc1_slice *slices;
-   uint8_t *data;
-   unsigned nr_slices, max_slices, bytes, max_bytes;
+   unsigned nr_slices, max_slices;
+   struct umd_bytes data;
    struct vc1_header header;
 
    /* The older mode has these instead of slices. The data are the coefficients then. */
    bool older;
    struct vc1_macroblock *list;
-   uint8_t *edges;
-   unsigned nr_list, max_list, edge_bytes, max_edge_bytes;
+   unsigned nr_list, max_list;
+   struct umd_bytes edges;
 
    struct umd_reports reports;
 };
 
-struct umd_vc1 *umd_vc1_create(struct umd_runtime *rt, struct pipe_screen *screen, bool macroblocks)
+static void drop_buffers(struct vc1 *v)
 {
-   struct umd_vc1 *v = calloc(1, sizeof(*v));
-   if (!v) return NULL;
-   v->rt = rt;
-   v->screen = screen;
-   v->older = macroblocks;
-   v->stream.io = fri915_screen_transport(screen);
-   if (v->stream.io->submit_bitstream && vc1_programs_create(&v->info, v->stream.io->pci_id) &&
-       umd_programs_write(&v->programs, rt, screen, v->info.words, v->info.bytes)) return v;
-   umd_vc1_destroy(v);
-   return NULL;
-}
-
-static void drop_buffers(struct umd_vc1 *v)
-{
-   for (unsigned i = 0; i < WORKS; i++) {
-      umd_memory_destroy(v->works[i].commands);
-      umd_memory_destroy(v->works[i].data);
-   }
-   for (unsigned i = 0; i < SURFACES; i++) {
+   umd_works_drop(&v->works);
+   for (unsigned i = 0; i < UMD_DECODE_SURFACES; i++) {
       umd_memory_destroy(v->references[i].vectors);
       umd_memory_destroy(v->references[i].changed);
    }
@@ -152,86 +131,129 @@ static void drop_buffers(struct umd_vc1 *v)
    umd_memory_destroy(v->differences);
    v->differences = NULL;
    memset(&v->passes, 0, sizeof(v->passes));
-   memset(v->works, 0, sizeof(v->works));
    memset(v->references, 0, sizeof(v->references));
 }
 
-void umd_vc1_destroy(struct umd_vc1 *v)
+static void destroy(void *state)
 {
-   if (!v) return;
+   struct vc1 *v = state;
    drop_buffers(v);
    umd_memory_destroy(v->programs.memory);
    umd_uploads_destroy(&v->uploads);
    free(v->info.words);
    free(v->slices);
    free(v->list);
-   free(v->edges);
-   free(v->data);
+   free(v->edges.data);
+   free(v->data.data);
    free(v);
 }
 
-void umd_vc1_begin(struct umd_vc1 *v)
+static void *create(struct umd_runtime *rt, struct pipe_screen *screen)
 {
+   struct vc1 *v = calloc(1, sizeof(*v));
+   if (!v) return NULL;
+   v->rt = rt;
+   v->screen = screen;
+   v->stream.io = fri915_screen_transport(screen);
+   if (v->stream.io->submit_bitstream && vc1_programs_create(&v->info, v->stream.io->pci_id) &&
+       umd_programs_write(&v->programs, rt, screen, v->info.words, v->info.bytes)) return v;
+   destroy(v);
+   return NULL;
+}
+
+static void *create_older(struct umd_runtime *rt, struct pipe_screen *screen)
+{
+   struct vc1 *v = create(rt, screen);
+   if (v) v->older = true;
+   return v;
+}
+
+static void begin(void *state)
+{
+   struct vc1 *v = state;
    v->known = false;
-   v->nr_slices = v->bytes = v->nr_list = v->edge_bytes = 0;
+   v->nr_slices = v->data.count = v->nr_list = v->edges.count = 0;
 }
 
-void umd_vc1_picture(struct umd_vc1 *v, const struct umd_vc1_picture *p)
+static bool add_slices(struct vc1 *v, const struct umd_vc1_slice *slices, unsigned count, const uint8_t *data, unsigned bytes)
 {
-   v->picture = *p;
-   v->known = true;
-}
-
-bool umd_vc1_slices(struct umd_vc1 *v, const struct umd_vc1_slice *slices, unsigned count, const uint8_t *data, unsigned bytes)
-{
-   if (count > 2 * UMD_VC1_MAX_ROWS || v->nr_slices + count > 2 * UMD_VC1_MAX_ROWS || bytes > (64u << 20) - v->bytes ||
-       !umd_grow((void **)&v->slices, &v->max_slices, v->nr_slices + count, sizeof(*slices)) ||
-       !umd_grow((void **)&v->data, &v->max_bytes, v->bytes + bytes, 1)) return false;
+   if (count > 2 * MAX_ROWS || v->nr_slices + count > 2 * MAX_ROWS ||
+       !umd_grow((void **)&v->slices, &v->max_slices, v->nr_slices + count, sizeof(*slices))) return false;
    for (unsigned i = 0; i < count; i++) {
       struct umd_vc1_slice s = slices[i];
       if (s.location > bytes || s.bits / 8 > bytes - s.location) {
          umd_log("Slice of %u bits at %u of %u", s.bits, s.location, bytes);
          return false;
       }
-      s.location += v->bytes;
+      s.location += v->data.count;
       v->slices[v->nr_slices + i] = s;
    }
+   if (!umd_bytes_add(&v->data, data, bytes)) return false;
    v->nr_slices += count;
-   memcpy(v->data + v->bytes, data, bytes);
-   v->bytes += bytes;
    return true;
 }
 
-bool umd_vc1_macroblocks(struct umd_vc1 *v, const struct umd_vc1_macroblocks *m)
+/* The same for the older mode. The macroblocks count their coefficients from the start of the ones that come with them. The edges for the loop
+ * filter are optional, and belong to the macroblocks of the picture from the first one on. */
+static bool add_macroblocks(struct vc1 *v, const struct umd_decode_data *m, const struct umd_decode_data *coefficients,
+                            const struct umd_decode_data *edges)
 {
    /* Without vectors, they are shorter. */
-   const unsigned size = v->picture.intra ? VC1_INTRA_MACROBLOCK_BYTES : VC1_MACROBLOCK_BYTES, most = UMD_VC1_MAX_COLUMNS * UMD_VC1_MAX_ROWS;
-   const unsigned bytes = m->coefficient_bytes & ~3u;
-   if (!v->known || m->count > m->macroblock_bytes / size || m->count > most - v->nr_list ||
-       bytes > most * UMD_VC1_COEFFICIENT_BYTES - v->bytes || m->edge_bytes > most * UMD_VC1_EDGE_BYTES - v->edge_bytes ||
-       !umd_grow((void **)&v->list, &v->max_list, v->nr_list + m->count, sizeof(*v->list)) ||
-       !umd_grow((void **)&v->data, &v->max_bytes, v->bytes + bytes, 1) ||
-       !umd_grow((void **)&v->edges, &v->max_edge_bytes, v->edge_bytes + m->edge_bytes, 1)) {
-      umd_log("%u VC-1 macroblocks in %u bytes, with %u bytes of data", m->count, m->macroblock_bytes, m->coefficient_bytes);
+   const unsigned size = v->picture.intra ? VC1_INTRA_MACROBLOCK_BYTES : VC1_MACROBLOCK_BYTES, most = MAX_COLUMNS * MAX_ROWS;
+   const unsigned count = m ? m->macroblocks : 0, bytes = coefficients ? coefficients->bytes & ~3u : 0, before = v->data.count;
+   if (!v->known || (m && count > m->bytes / size) || count > most - v->nr_list ||
+       !umd_grow((void **)&v->list, &v->max_list, v->nr_list + count, sizeof(*v->list)) ||
+       (bytes && !umd_bytes_add(&v->data, coefficients->data, bytes)) || (edges && !umd_bytes_add(&v->edges, edges->data, edges->bytes))) {
+      umd_log("%u VC-1 macroblocks in %u bytes, with %u bytes of data", count, m ? m->bytes : 0, bytes);
       return false;
    }
-   for (unsigned i = 0; i < m->count; i++) {
+   for (unsigned i = 0; i < count; i++) {
       struct vc1_macroblock *to = &v->list[v->nr_list + i];
       memset(to, 0, sizeof(*to));
-      memcpy(to, m->macroblocks + i * size, size);
-      to->location = (to->location & 0xffffff) + v->bytes / 4;
+      memcpy(to, m->data + i * size, size);
+      to->location = (to->location & 0xffffff) + before / 4;
    }
-   v->nr_list += m->count;
-   if (bytes) memcpy(v->data + v->bytes, m->coefficients, bytes);
-   v->bytes += bytes;
-   if (m->edge_bytes) memcpy(v->edges + v->edge_bytes, m->edges, m->edge_bytes);
-   v->edge_bytes += m->edge_bytes;
+   v->nr_list += count;
    return true;
 }
 
-void umd_vc1_forget(struct umd_vc1 *v, const struct umd_yuv *s)
+static bool take_picture(struct vc1 *v, const struct umd_decode_data *picture)
 {
-   for (unsigned i = 0; i < SURFACES; i++) {
+   if (!picture) return true;
+   if (picture->bytes < sizeof(v->picture)) return false;
+   memcpy(&v->picture, picture->data, sizeof(v->picture));
+   v->known = true;
+   return true;
+}
+
+/* The slices may arrive in several parts, and only the end of the picture tells that these are all. */
+static HRESULT execute(void *state, struct umd_decode_surfaces *surfaces, const struct umd_decode_data *data, unsigned count)
+{
+   struct vc1 *v = state;
+   const struct umd_decode_data *control = umd_decode_find(data, count, D3DDDIFMT_SLICECONTROLDATA),
+                                *bits = umd_decode_find(data, count, D3DDDIFMT_BITSTREAMDATA);
+   (void)surfaces;
+   if (!take_picture(v, umd_decode_find(data, count, D3DDDIFMT_PICTUREPARAMSDATA)) || !control != !bits) return E_INVALIDARG;
+   if (!control) return S_OK;
+   return add_slices(v, (const struct umd_vc1_slice *)control->data, control->bytes / sizeof(struct umd_vc1_slice),
+                     bits->data, bits->bytes) ? S_OK : E_INVALIDARG;
+}
+
+static HRESULT execute_older(void *state, struct umd_decode_surfaces *surfaces, const struct umd_decode_data *data, unsigned count)
+{
+   struct vc1 *v = state;
+   const struct umd_decode_data *macroblocks = umd_decode_find(data, count, D3DDDIFMT_MACROBLOCKDATA),
+                                *coefficients = umd_decode_find(data, count, D3DDDIFMT_RESIDUALDIFFERENCEDATA),
+                                *edges = umd_decode_find(data, count, D3DDDIFMT_DEBLOCKINGDATA);
+   (void)surfaces;
+   if (!take_picture(v, umd_decode_find(data, count, D3DDDIFMT_PICTUREPARAMSDATA))) return E_INVALIDARG;
+   return (!macroblocks && !edges) || add_macroblocks(v, macroblocks, coefficients, edges) ? S_OK : E_INVALIDARG;
+}
+
+static void forget(void *state, const struct umd_yuv *s)
+{
+   struct vc1 *v = state;
+   for (unsigned i = 0; i < UMD_DECODE_SURFACES; i++) {
       if (v->references[i].surface != s) continue;
       umd_memory_destroy(v->references[i].vectors);
       umd_memory_destroy(v->references[i].changed);
@@ -250,14 +272,14 @@ struct layout {
    unsigned count;
    bool field, bottom;
    unsigned nr_slices;
-   struct slice slices[2 * UMD_VC1_MAX_ROWS];
+   struct slice slices[2 * MAX_ROWS];
    struct umd_memory *upload;
 };
 
-static struct reference *reference_of(struct umd_vc1 *v, const struct umd_yuv *s, bool create)
+static struct reference *reference_of(struct vc1 *v, const struct umd_yuv *s, bool create)
 {
    struct reference *free = NULL;
-   for (unsigned i = 0; i < SURFACES; i++) {
+   for (unsigned i = 0; i < UMD_DECODE_SURFACES; i++) {
       struct reference *r = &v->references[i];
       if (r->surface == s) return r;
       if (!r->surface && !free) free = r;
@@ -282,7 +304,7 @@ static unsigned remove_escape(uint8_t *data, unsigned at, unsigned bytes)
 }
 
 /* Returns false if this is no picture that the chip can draw. */
-static bool lay_out(const struct umd_vc1 *v, struct layout *l)
+static bool lay_out(const struct vc1 *v, struct layout *l)
 {
    const struct umd_vc1_picture *p = &v->picture;
    const unsigned height = p->height_minus1 + 1;
@@ -291,13 +313,13 @@ static bool lay_out(const struct umd_vc1 *v, struct layout *l)
    l->height = l->field ? (height + 31) / 32 : (height + 15) / 16;
    l->rows = (height + 31) / 32 * 2;
    l->count = l->width * l->height;
-   if (p->profile & UMD_VC1_ADVANCED && l->width <= UMD_VC1_MAX_COLUMNS && l->rows <= UMD_VC1_MAX_ROWS &&
+   if (p->profile & UMD_VC1_ADVANCED && l->width <= MAX_COLUMNS && l->rows <= MAX_ROWS &&
        p->structure >= IGFX_VIDEO_TOP && p->structure <= IGFX_VIDEO_FRAME) return true;
    umd_log("VC-1 picture of %ux%u samples, structure %u, profile %02x", l->samples, height, p->structure, p->profile);
    return false;
 }
 
-static bool start(struct umd_vc1 *v, struct layout *l)
+static bool start(struct vc1 *v, struct layout *l)
 {
    const struct umd_vc1_picture *p = &v->picture;
    const struct vc1_sequence s = {
@@ -321,7 +343,7 @@ static bool start(struct umd_vc1 *v, struct layout *l)
    bool good = true;
    for (unsigned i = 0; good && i < v->nr_slices; i++) {
       const struct umd_vc1_slice *slice = &v->slices[i];
-      uint8_t *data = v->data + slice->location;
+      uint8_t *data = v->data.data + slice->location;
       const unsigned bytes = slice->bits / 8;
       if (bytes < 5 || data[0] || data[1] || data[2] != 1) {
          good = false;
@@ -347,12 +369,12 @@ static bool start(struct umd_vc1 *v, struct layout *l)
 
    /* The planes with four bits for each macroblock, and then the slices */
    const unsigned before = PLANE_BYTES * l->height;
-   uint8_t *all = good ? calloc(1, before + v->bytes) : NULL;
+   uint8_t *all = good ? calloc(1, before + v->data.count) : NULL;
    if (all) {
       for (unsigned y = 0; y < l->height; y++)
          for (unsigned x = 0; x < l->width; x++) all[y * PLANE_BYTES + x / 2] |= (planes[y * l->width + x] & 7) << x % 2 * 4;
-      memcpy(all + before, v->data, v->bytes);
-      l->upload = umd_upload(&v->uploads, v->rt, v->screen, all, before + v->bytes);
+      memcpy(all + before, v->data.data, v->data.count);
+      l->upload = umd_upload(&v->uploads, v->rt, v->screen, all, before + v->data.count);
       for (unsigned i = 0; i < l->nr_slices; i++) l->slices[i].start += before;
    }
    if (!good) umd_log("Header of a VC-1 picture, slice %u of %u", l->nr_slices, v->nr_slices);
@@ -362,7 +384,7 @@ static bool start(struct umd_vc1 *v, struct layout *l)
 }
 
 /* The same for the older mode. The picture and the header become what they would be with slices, as far as the next steps need them. */
-static bool start_macroblocks(struct umd_vc1 *v, struct layout *l)
+static bool start_macroblocks(struct vc1 *v, struct layout *l)
 {
    struct umd_vc1_picture *p = &v->picture;
    if (!lay_out(v, l)) return false;
@@ -377,12 +399,13 @@ static bool start_macroblocks(struct umd_vc1 *v, struct layout *l)
       const struct vc1_intensity change = {true, p->luma >> half & 63, p->chroma_scale >> half & 63};
       if (p->profile & UMD_VC1_INTENSITY && (change.scale != 32 || change.shift)) v->header.intensity[bottom] = change;
    }
-   p->entry = (p->filters & UMD_VC1_FILTER_EDGES && v->edge_bytes ? UMD_VC1_LOOP_FILTER : 0) |
+   p->entry = (p->filters & UMD_VC1_FILTER_EDGES && v->edges.count ? UMD_VC1_LOOP_FILTER : 0) |
               (p->precision & UMD_VC1_HALF_CHROMA ? UMD_VC1_FAST_CHROMA : 0);
    return true;
 }
 
-static struct work *next_work(struct umd_vc1 *v, const struct layout *l)
+/* The next set of buffers, with the end of the commands behind those of the last macroblock */
+static struct umd_work *next_work(struct vc1 *v, const struct layout *l)
 {
    const unsigned count = l->width * l->rows;
    if (v->samples != l->samples || v->lines != l->lines || v->rows != l->rows) {
@@ -393,12 +416,9 @@ static struct work *next_work(struct umd_vc1 *v, const struct layout *l)
       v->rows = l->rows;
       v->macroblocks = count;
    }
-   struct work *w = &v->works[v->next];
-   v->next = (v->next + 1) % WORKS;
-   if (!w->commands) w->commands = umd_memory_create(v->screen, count * COMMAND_BYTES + 64, 4096, v->rt, NULL);
-   if (!w->data) w->data = umd_memory_create(v->screen, count * (DATA_BYTES + EDGE_BYTES) + 64 + v->columns * ROW_BYTES, 4096, v->rt, NULL);
-   if (!w->commands || !w->data) return NULL;
-   uint32_t *to = umd_memory_map(w->commands, true);
+   struct umd_work *w = umd_works_next(&v->works, v->rt, v->screen, count * COMMAND_BYTES + 64,
+                                       count * (DATA_BYTES + EDGE_BYTES) + 64 + v->columns * ROW_BYTES);
+   uint32_t *to = w ? umd_memory_map(w->commands, true) : NULL;
    if (!to) return NULL;
 
    /* The engine replaces these commands with its own, unless damaged data stops it. The unit that starts the programs waits for the rest of
@@ -413,13 +433,13 @@ static struct work *next_work(struct umd_vc1 *v, const struct layout *l)
       c[4] = 0x0102 << 16 /* One forward vector, which is zero */ | (y + 1 == l->height) << 4 | (x + 1 == l->width) << 3;
       c[5] = y << 8 | x;
    }
-   to[count * COMMAND_BYTES / 4 + 1] = 0x05000000; /* MI_BATCH_BUFFER_END */
+   to[count * COMMAND_BYTES / 4 + 1] = UMD_END;
    umd_memory_unmap(w->commands);
    return w;
 }
 
 /* The stream for the bitstream engine */
-static bool read_slices(struct umd_vc1 *v, const struct layout *l, const struct work *work, struct umd_yuv *target,
+static bool read_slices(struct vc1 *v, const struct layout *l, const struct umd_work *work, struct umd_yuv *target,
                         const struct reference *backward)
 {
    const struct vc1_header *h = &v->header;
@@ -441,8 +461,8 @@ static bool read_slices(struct umd_vc1 *v, const struct layout *l, const struct 
    /* The next stream finds a command for every macroblock even if damaged data stops the engine, see
     * next_work. So the first part has nothing to do. */
    memset(w, 0, I915_BITSTREAM_START * 4);
-   w[0] = 0x02000000; /* MI_FLUSH */
-   w[1] = 0x05000000; /* MI_BATCH_BUFFER_END */
+   w[0] = UMD_FLUSH;
+   w[1] = UMD_END;
    unsigned n = I915_BITSTREAM_START;
 
    unsigned forward = h->reference_distance, back = 0;
@@ -492,7 +512,7 @@ static bool read_slices(struct umd_vc1 *v, const struct layout *l, const struct 
       w[n++] = slice->row << 24 | slice->bit;
       w[n++] = (i + 1 < l->nr_slices ? l->slices[i + 1].row : l->height) << 24;
       w[n++] = 0;
-      w[n++] = 0x02000000; /* MI_FLUSH */
+      w[n++] = UMD_FLUSH;
    }
    if (!b) {
       own->has_vectors[l->bottom] = h->type == VC1_P;
@@ -503,7 +523,7 @@ static bool read_slices(struct umd_vc1 *v, const struct layout *l, const struct 
 }
 
 /* What the engine would have written, for the older mode. Macroblocks that are missing or damaged keep the command from next_work. */
-static bool write_macroblocks(struct umd_vc1 *v, const struct layout *l, const struct work *work, struct reference *own)
+static bool write_macroblocks(struct vc1 *v, const struct layout *l, const struct umd_work *work, struct reference *own)
 {
    const struct vc1_header *h = &v->header;
    const struct vc1_macroblocks picture = {
@@ -511,7 +531,7 @@ static bool write_macroblocks(struct umd_vc1 *v, const struct layout *l, const s
       .fast_chroma = v->picture.entry & UMD_VC1_FAST_CHROMA && h->coding != VC1_INTERLACED_FRAME,
       .overlap = v->picture.filters & UMD_VC1_OVERLAP, .width = l->width, .height = l->height,
    };
-   const uint32_t *coefficients = (const uint32_t *)v->data;
+   const uint32_t *coefficients = (const uint32_t *)v->data.data;
    uint32_t *commands = umd_memory_map(work->commands, true);
    if (!commands) return false;
    uint8_t *data = umd_memory_map(work->data, true);
@@ -519,14 +539,14 @@ static bool write_macroblocks(struct umd_vc1 *v, const struct layout *l, const s
       const struct vc1_macroblock *m = &v->list[i];
       const unsigned at = m->address * DATA_BYTES;
       uint32_t command[VC1_COMMAND_WORDS];
-      if (m->address >= l->count || m->location > v->bytes / 4) continue;
-      if (vc1_write_macroblock(&picture, m, coefficients + m->location, v->bytes / 4 - m->location, command, (uint32_t *)(data + at), at))
+      if (m->address >= l->count || m->location > v->data.count / 4) continue;
+      if (vc1_write_macroblock(&picture, m, coefficients + m->location, v->data.count / 4 - m->location, command, (uint32_t *)(data + at), at))
          memcpy(commands + m->address * COMMAND_BYTES / 4 + 1, command + 1, sizeof(command) - 4);
    }
    for (unsigned i = 0; data && i < l->count; i++) {
       /* As the engine writes them, with the place of the macroblock behind the edges */
       uint8_t edges[EDGE_BYTES] = {[UMD_VC1_EDGE_BYTES] = i % l->width, i / l->width};
-      if ((i + 1) * UMD_VC1_EDGE_BYTES <= v->edge_bytes) memcpy(edges, v->edges + i * UMD_VC1_EDGE_BYTES, UMD_VC1_EDGE_BYTES);
+      if ((i + 1) * UMD_VC1_EDGE_BYTES <= v->edges.count) memcpy(edges, v->edges.data + i * UMD_VC1_EDGE_BYTES, UMD_VC1_EDGE_BYTES);
       memcpy(data + v->macroblocks * DATA_BYTES + i * EDGE_BYTES, edges, EDGE_BYTES);
    }
    if (data) umd_memory_unmap(work->data);
@@ -558,7 +578,7 @@ static struct view view_of_reference(const struct umd_yuv *yuv, const struct ref
 }
 
 /* The differences for overlap smoothing. Those of a field are not mixed with the ones of the other field. */
-static struct view view_of_differences(struct umd_vc1 *v, const struct layout *l)
+static struct view view_of_differences(struct vc1 *v, const struct layout *l)
 {
    const unsigned pitch = align(l->width * 32, 64), lines = l->rows * 16;
    if (!v->differences) v->differences = umd_memory_create(v->screen, pitch * lines * 3 / 2, 4096, v->rt, NULL);
@@ -569,21 +589,20 @@ static struct view view_of_differences(struct umd_vc1 *v, const struct layout *l
  * samples at its border. So for the ones to read, the size is not rounded up to whole macroblocks. */
 static void surface(struct umd_stream *s, unsigned word, const struct view *view, bool color, const struct layout *l)
 {
-   const bool field = view->structure != IGFX_VIDEO_FRAME;
-   const unsigned rows = MIN2(view->write ? l->rows * 16 : l->lines, view->colors / view->pitch) >> color >> field;
-   const unsigned words = view->wide ? l->width * 8 : view->write ? l->width * 4 : DIV_ROUND_UP(l->samples, 4);
-   s->words[word] = 1u << 29 /* 2D */ | (color ? 0x108 /* R8G8_SINT */ : 0x142 /* R8_SINT */) << 18 |
-                    (field ? 1 << 12 | (view->structure == IGFX_VIDEO_BOTTOM) << 11 : 0);
-   umd_stream_reloc(s, word + 1, umd_stream_slot(s, view->memory, view->write), color ? view->colors : 0, view->write);
-   s->words[word + 2] = (rows - 1) << 19 | (words - 1) << 6;
-   s->words[word + 3] = (view->pitch - 1) << 3;
+   const struct umd_plane plane = {
+      .memory = view->memory, .offset = color ? view->colors : 0, .pitch = view->pitch, .format = color ? UMD_PAIRS : UMD_BYTES,
+      .width = view->wide ? l->width * 8 : view->write ? l->width * 4 : DIV_ROUND_UP(l->samples, 4),
+      .rows = MIN2(view->write ? l->rows * 16 : l->lines, view->colors / view->pitch) >> color,
+      .structure = view->structure, .write = view->write,
+   };
+   umd_stream_surface(s, word, &plane);
 }
 
 /* The last line at which reading can start without leaving a picture with this many lines of Y */
 static uint32_t limit(unsigned lines, bool color) { return color ? lines / 2 - 1 - VC1_CHROMA_LINES : lines - 1 - VC1_LUMA_LINES; }
 
 /* The stream that draws the macroblocks */
-static bool draw(struct umd_vc1 *v, const struct layout *l, const struct work *work, struct umd_yuv *target, struct umd_yuv *const *references,
+static bool draw(struct vc1 *v, const struct layout *l, const struct umd_work *work, struct umd_yuv *target, struct umd_yuv *const *references,
                  bool overlap)
 {
    struct umd_stream *s = &v->stream;
@@ -595,8 +614,7 @@ static bool draw(struct umd_vc1 *v, const struct layout *l, const struct work *w
    const unsigned commands = umd_stream_slot(s, work->commands, false), data = umd_stream_slot(s, work->data, false);
    const unsigned programs = umd_stream_slot(s, v->programs.memory, false);
    unsigned n = umd_stream_set_up(s, true, DRAW_UNIT, ENTRIES * ENTRY_LINES, DRAW_CONSTANTS, CONSTANT_LINES, data);
-   w[n++] = 0x18800180; /* MI_BATCH_BUFFER_START. The commands do not return, so the stream ends here. */
-   umd_stream_reloc(s, n++, commands, 0, false);
+   n = umd_stream_jump(s, n, commands, 0);
 
    uint32_t *state = w + n;
    memset(state, 0, DRAW_BYTES);
@@ -604,12 +622,8 @@ static bool draw(struct umd_vc1 *v, const struct layout *l, const struct work *w
    unit[0] = 1 << 7; /* There is a state for the picture. */
    unit[1] = 11 << 3 /* VC-1 */ | ENTRIES << 9 | (ENTRY_LINES - 1) << 16 | (ENTRIES - 1) << 25;
    umd_stream_reloc(s, unit + 2 - w, I915_BUFFER_STATE, DRAW_DESCRIPTORS, false);
-   for (unsigned i = 0; i < DESCRIPTORS; i++) {
-      const unsigned at = n + DRAW_DESCRIPTORS / 4 + i * 4;
-      umd_stream_reloc(s, at, programs, v->info.start[program] | (128 / 8 - 1), false);
-      w[at + 1] = (sizeof(struct vc1_constants) / 32) << 26;
-      w[at + 3] = DRAW_TABLE;
-   }
+   const struct umd_program start = {v->info.start[program], 128, 0, sizeof(struct vc1_constants) / 32, DRAW_TABLE};
+   for (unsigned i = 0; i < DESCRIPTORS; i++) umd_stream_program(s, n + DRAW_DESCRIPTORS / 4 + i * 4, programs, &start);
    const struct reference *known[] = {references[0] ? reference_of(v, references[0], false) : NULL,
                                       references[1] ? reference_of(v, references[1], false) : NULL, reference_of(v, target, false)};
    struct vc1_constants *constants = (struct vc1_constants *)(state + DRAW_CONSTANTS / 4);
@@ -662,7 +676,7 @@ _Static_assert(VC1_PASSES <= 16 && sizeof(struct vc1_filter_constants) == PASS_C
  * whatever else the program expects. */
 static uint32_t *write_thread(uint32_t *w, enum vc1_program program, unsigned data, uint32_t word)
 {
-   w[0] = 0x71000000 | (PASS_COMMAND - 2); /* MEDIA_OBJECT */
+   w[0] = UMD_MEDIA_OBJECT | (PASS_COMMAND - 2);
    w[1] = program - VC1_FILTER_ROWS;
    w[2] = EDGE_BYTES;
    w[3] = data;
@@ -673,12 +687,12 @@ static uint32_t *write_thread(uint32_t *w, enum vc1_program program, unsigned da
 /* The next programs need the results of the ones before. */
 static uint32_t *write_flush(uint32_t *w)
 {
-   *w = 0x02000000; /* MI_FLUSH */
+   *w = UMD_FLUSH;
    return w + 1;
 }
 
 /* Threads that get the edges of their macroblocks */
-static uint32_t *write_edges(const struct umd_vc1 *v, uint32_t *w, enum vc1_program program, unsigned first, unsigned count, unsigned step)
+static uint32_t *write_edges(const struct vc1 *v, uint32_t *w, enum vc1_program program, unsigned first, unsigned count, unsigned step)
 {
    for (unsigned i = 0; i < count; i++)
       w = write_thread(w, program, v->macroblocks * DATA_BYTES + (first + i * step) * EDGE_BYTES, 0);
@@ -693,17 +707,17 @@ static uint32_t *new_commands(struct pass *p, unsigned threads, unsigned flushes
    return p->words = malloc(p->count * 4);
 }
 
-static bool finish_commands(struct umd_vc1 *v, struct pass *p, uint32_t *w)
+static bool finish_commands(struct vc1 *v, struct pass *p, uint32_t *w)
 {
    if (w) {
-      w[0] = 0x05000000; /* MI_BATCH_BUFFER_END */
+      w[0] = UMD_END;
       w[1] = 0;
    }
    return p->words && umd_programs_write(&p->commands, v->rt, v->screen, p->words, p->count * 4);
 }
 
 /* Runs a list of commands. There are up to three views, and the threads get their data from this memory. */
-static bool run(struct umd_vc1 *v, const struct layout *l, const struct pass *p, struct umd_memory *memory, const struct view *views,
+static bool run(struct vc1 *v, const struct layout *l, const struct pass *p, struct umd_memory *memory, const struct view *views,
                 unsigned count, const void *constants)
 {
    struct umd_stream *s = &v->stream;
@@ -711,18 +725,15 @@ static bool run(struct umd_vc1 *v, const struct layout *l, const struct pass *p,
    umd_stream_start(s);
    const unsigned data = umd_stream_slot(s, memory, false), programs = umd_stream_slot(s, v->programs.memory, false);
    unsigned n = umd_stream_set_up(s, false, PASS_UNIT, PASS_ENTRIES, PASS_CONSTANTS, PASS_CONSTANT_LINES, data);
-   w[n++] = 0x18800180; /* MI_BATCH_BUFFER_START */
-   umd_stream_reloc(s, n++, umd_stream_slot(s, p->commands.memory, false), 0, false);
+   n = umd_stream_jump(s, n, umd_stream_slot(s, p->commands.memory, false), 0);
 
    uint32_t *state = w + n;
    memset(state, 0, PASS_BYTES);
    state[PASS_UNIT / 4 + 1] = PASS_ENTRIES << 9 | (uint32_t)(PASS_ENTRIES - 1) << 25;
    umd_stream_reloc(s, n + PASS_UNIT / 4 + 2, I915_BUFFER_STATE, PASS_DESCRIPTORS, false);
    for (unsigned i = 0; i < 16; i++) {
-      const unsigned at = n + PASS_DESCRIPTORS / 4 + i * 4;
-      umd_stream_reloc(s, at, programs, v->info.start[VC1_FILTER_ROWS + i % VC1_PASSES] | (128 / 8 - 1), false);
-      w[at + 1] = (PASS_CONSTANT_BYTES / 32) << 26;
-      w[at + 3] = PASS_TABLE;
+      const struct umd_program program = {v->info.start[VC1_FILTER_ROWS + i % VC1_PASSES], 128, 0, PASS_CONSTANT_BYTES / 32, PASS_TABLE};
+      umd_stream_program(s, n + PASS_DESCRIPTORS / 4 + i * 4, programs, &program);
    }
    for (unsigned i = 0; i < count * 2; i++) {
       const unsigned at = PASS_STATES + i * SURFACE_STRIDE;
@@ -733,7 +744,7 @@ static bool run(struct umd_vc1 *v, const struct layout *l, const struct pass *p,
    return umd_stream_submit(s, n, PASS_BYTES / 4);
 }
 
-static bool filter_edges(struct umd_vc1 *v, const struct layout *l, const struct work *work, struct umd_yuv *target)
+static bool filter_edges(struct vc1 *v, const struct layout *l, const struct umd_work *work, struct umd_yuv *target)
 {
    const bool frame = v->header.coding == VC1_INTERLACED_FRAME;
    struct pass *p = &v->passes.filter[v->header.coding];
@@ -752,7 +763,7 @@ static bool filter_edges(struct umd_vc1 *v, const struct layout *l, const struct
 }
 
 /* The differences of an interlaced frame are only smoothed across the edges between columns. */
-static bool smooth_overlap(struct umd_vc1 *v, const struct layout *l, const struct work *work, struct umd_yuv *target)
+static bool smooth_overlap(struct vc1 *v, const struct layout *l, const struct umd_work *work, struct umd_yuv *target)
 {
    struct pass *p = &v->passes.overlap[v->header.coding];
    uint32_t *w = new_commands(p, l->count * 3, 3);
@@ -767,7 +778,7 @@ static bool smooth_overlap(struct umd_vc1 *v, const struct layout *l, const stru
    return finish_commands(v, p, w) && views[1].memory && run(v, l, p, work->commands, views, 2, &constants);
 }
 
-static bool repeat_column(struct umd_vc1 *v, const struct layout *l, const struct work *work, struct umd_yuv *target)
+static bool repeat_column(struct vc1 *v, const struct layout *l, const struct umd_work *work, struct umd_yuv *target)
 {
    struct pass *p = &v->passes.column[l->field];
    uint32_t *w = new_commands(p, l->height, 0);
@@ -802,7 +813,7 @@ static struct vc1_copy_constants expansion_of(uint8_t range)
    return c;
 }
 
-static bool copy(struct umd_vc1 *v, const struct layout *l, const struct work *work, const struct view *to, const struct view *from,
+static bool copy(struct vc1 *v, const struct layout *l, const struct umd_work *work, const struct view *to, const struct view *from,
                  const struct vc1_copy_constants *constants)
 {
    const bool field = to->structure != IGFX_VIDEO_FRAME;
@@ -816,7 +827,7 @@ static bool copy(struct umd_vc1 *v, const struct layout *l, const struct work *w
 
 /* Changes the brightness of a field that the picture refers to. This also counts for the pictures after it, so they get the changed copy, too.
  * Such a copy always has both fields. */
-static bool change_field(struct umd_vc1 *v, const struct layout *l, const struct work *work, struct umd_yuv *yuv, bool bottom)
+static bool change_field(struct vc1 *v, const struct layout *l, const struct umd_work *work, struct umd_yuv *yuv, bool bottom)
 {
    struct reference *r = reference_of(v, yuv, true);
    if (!r) return false;
@@ -840,16 +851,20 @@ static bool fits(const struct umd_yuv *yuv, const struct layout *l)
    return l->width * 16 <= p.pitch && align(l->lines, 16) <= p.offset[2] / p.pitch;
 }
 
-static bool decode(struct umd_vc1 *v, struct umd_yuv *target, struct umd_yuv *const *surfaces, unsigned count)
+/* The surface with this number, or NULL */
+static struct umd_yuv *surface_at(const struct umd_decode_surfaces *surfaces, unsigned number)
+{
+   return number < UMD_DECODE_SURFACES ? surfaces->list[number] : NULL;
+}
+
+static bool decode(struct vc1 *v, struct umd_yuv *target, const struct umd_decode_surfaces *surfaces)
 {
    const struct vc1_header *h = &v->header;
    struct layout l;
    if (v->older ? !start_macroblocks(v, &l) : !start(v, &l)) return false;
-   struct umd_yuv *const references[] = {
-      v->picture.forward < count ? surfaces[v->picture.forward] : NULL, v->picture.backward < count ? surfaces[v->picture.backward] : NULL,
-   };
+   struct umd_yuv *const references[] = {surface_at(surfaces, v->picture.forward), surface_at(surfaces, v->picture.backward)};
    if (!fits(target, &l) || (references[0] && !fits(references[0], &l)) || (references[1] && !fits(references[1], &l))) return false;
-   const struct work *work = next_work(v, &l);
+   const struct umd_work *work = next_work(v, &l);
    struct reference *own = reference_of(v, target, true);
    if (!work || !own || !umd_programs_write(&v->programs, v->rt, v->screen, v->info.words, v->info.bytes)) return false;
    if (!v->picture.second_field) own->use_changed = false;
@@ -886,7 +901,7 @@ static bool decode(struct umd_vc1 *v, struct umd_yuv *target, struct umd_yuv *co
     * only after both fields, because the second one may refer to the first. */
    const bool same = v->picture.smoothed == v->picture.target;
    if (v->older && (!same || (v->picture.range_mapping & RANGE_CHANGES && (!l.field || v->picture.second_field)))) {
-      struct umd_yuv *shown = v->picture.smoothed < count ? surfaces[v->picture.smoothed] : NULL;
+      struct umd_yuv *shown = surface_at(surfaces, v->picture.smoothed);
       if (!shown || !fits(shown, &l)) return false;
       const unsigned structure = same ? IGFX_VIDEO_FRAME : v->picture.structure;
       const struct view to = view_of(shown, structure, true), from = view_of(target, structure, false);
@@ -896,16 +911,11 @@ static bool decode(struct umd_vc1 *v, struct umd_yuv *target, struct umd_yuv *co
    return true;
 }
 
-bool umd_vc1_end(struct umd_vc1 *v, struct umd_yuv *target, struct umd_yuv *const *surfaces, unsigned count)
+static bool end(void *state, struct umd_decode_surfaces *surfaces)
 {
-   if (v->older) {
-      /* A program begins and ends a picture once for each surface that changes. The first end comes after all the data. */
-      if (!v->known) return true;
-      target = v->picture.target < count ? surfaces[v->picture.target] : NULL;
-      return target && decode(v, target, surfaces, count);
-   }
+   struct vc1 *v = state;
    if (!v->known) return false;
-   const bool done = decode(v, target, surfaces, count);
+   const bool done = decode(v, surfaces->target, surfaces);
    /* The chip does not tell which macroblocks were damaged, so only a picture that was not decoded at all is reported as bad. */
    const struct umd_vc1_status status = {
       .report = v->picture.report[0] << 8 | v->picture.report[1], .target = v->picture.target, .smoothed = v->picture.smoothed,
@@ -915,7 +925,44 @@ bool umd_vc1_end(struct umd_vc1 *v, struct umd_yuv *target, struct umd_yuv *cons
    return done;
 }
 
-void umd_vc1_report(struct umd_vc1 *v, struct umd_vc1_status *list, unsigned count)
+/* A program begins and ends a picture once for each surface that changes. The first end comes after all the data, and nothing is left to do
+ * at the second one. The picture names its targets itself. */
+static bool end_older(void *state, struct umd_decode_surfaces *surfaces)
 {
+   struct vc1 *v = state;
+   if (!v->known) return true;
+   struct umd_yuv *target = surface_at(surfaces, v->picture.target);
+   return target && decode(v, target, surfaces);
+}
+
+static void report(void *state, void *list, unsigned count)
+{
+   struct vc1 *v = state;
    umd_reports_read(&v->reports, v->rt, list, count);
 }
+
+const struct umd_codec umd_vc1 = {
+   .id = &DXVADDI_ModeVC1_VLD, .format = UMD_NV12,
+   .max_columns = MAX_COLUMNS, .max_rows = MAX_ROWS, .max_macroblocks = MAX_COLUMNS * MAX_ROWS,
+   .buffers = {
+      {D3DDDIFMT_PICTUREPARAMSDATA, sizeof(struct umd_vc1_picture), 1, UMD_PER_PICTURE},
+      {D3DDDIFMT_SLICECONTROLDATA, sizeof(struct umd_vc1_slice), 2, UMD_PER_ROW},
+      {D3DDDIFMT_BITSTREAMDATA, 384, 1, UMD_PER_MACROBLOCK},
+   },
+   .settings = UMD_RAW_SLICES,
+   .create = create, .destroy = destroy, .begin = begin, .execute = execute, .end = end, .forget = forget, .report = report,
+};
+
+const struct umd_codec umd_vc1_macroblocks = {
+   .id = &DXVADDI_ModeVC1_IDCT, .format = UMD_NV12,
+   .max_columns = MAX_COLUMNS, .max_rows = MAX_ROWS, .max_macroblocks = MAX_COLUMNS * MAX_ROWS,
+   .buffers = {
+      {D3DDDIFMT_PICTUREPARAMSDATA, sizeof(struct umd_vc1_picture), 1, UMD_PER_PICTURE},
+      {D3DDDIFMT_MACROBLOCKDATA, UMD_VC1_COMMAND_BYTES, 1, UMD_PER_MACROBLOCK},
+      {D3DDDIFMT_RESIDUALDIFFERENCEDATA, UMD_VC1_COEFFICIENT_BYTES, 1, UMD_PER_MACROBLOCK},
+      {D3DDDIFMT_DEBLOCKINGDATA, UMD_VC1_EDGE_BYTES, 1, UMD_PER_MACROBLOCK},
+   },
+   /* The chip transforms coefficients in any order. The last member is a number that the specification for VC-1 asks for. */
+   .settings = {.ConfigMBcontrolRasterOrder = 1, .ConfigResidDiffAccelerator = 1, .ConfigHostInverseScan = 1, .ConfigDecoderSpecific = 3},
+   .create = create_older, .destroy = destroy, .begin = begin, .execute = execute_older, .end = end_older, .forget = forget,
+};
