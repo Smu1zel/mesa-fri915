@@ -320,6 +320,16 @@ crocus_blorp_exec(struct blorp_batch *blorp_batch,
    crocus_emit_depth_stall_flushes(batch);
 #endif
 
+#if GFX_VER <= 5
+   /* Wait until the earlier draws have left the pipeline. The commands below
+    * turn units of the pipeline off and divide the URB anew, and that is not
+    * safe while a draw still uses them: on a Q45, such a draw was sometimes
+    * lost, and sometimes the GPU hung in the rectangle that follows. The
+    * documentation does not ask for this flush.
+    */
+   blorp_emit(blorp_batch, GENX(MI_FLUSH), flush);
+#endif
+
    blorp_emit(blorp_batch, GENX(3DSTATE_DRAWING_RECTANGLE), rect) {
       rect.ClippedDrawingRectangleXMax = MAX2(params->x1, params->x0) - 1;
       rect.ClippedDrawingRectangleYMax = MAX2(params->y1, params->y0) - 1;
