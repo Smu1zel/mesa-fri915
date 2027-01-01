@@ -858,9 +858,11 @@ static void show_buffer(struct device *d, struct NineBuffer9 *b, struct range us
    AcquireSRWLockExclusive(&r->gate);
    struct range w = r->written[r->current];
    const bool fresh = r->fresh;
+   bool held = false;
    if (r->holds && r->shown_copy == r->current) {
       const struct range both = {MAX2(used.begin, r->locked.begin), MIN2(used.end, r->locked.end)};
-      if (both.begin < both.end) add_range(&w, both);
+      held = both.begin < both.end;
+      if (held) add_range(&w, both);
    }
    r->written[r->current] = (struct range){0, 0};
    if (w.end) r->fresh = false;
@@ -2593,6 +2595,7 @@ static void shift_back(struct device *d, const struct shifted *s)
 static HRESULT APIENTRY draw_primitive2(HANDLE h, const D3DDDIARG_DRAWPRIMITIVE2 *arg)
 {
    struct shifted s;
+   TRACE("DrawPrimitive2 type %d at byte %u count %u", arg->PrimitiveType, arg->FirstVertexOffset, arg->PrimitiveCount);
    HRESULT hr = shift_stream(h, arg->FirstVertexOffset, &s);
    if (FAILED(failed("DrawPrimitive2", hr))) return hr;
    const D3DDDIARG_DRAWPRIMITIVE a = {arg->PrimitiveType, s.base, arg->PrimitiveCount};
@@ -2605,6 +2608,8 @@ static HRESULT APIENTRY draw_indexed_primitive2(HANDLE h, const D3DDDIARG_DRAWIN
                                                 UINT size, const void *indices, const UINT *flags)
 {
    struct shifted s;
+   TRACE("DrawIndexedPrimitive2 type %d at byte %d min %u vertices %u start %u count %u", arg->PrimitiveType,
+         arg->BaseVertexOffset, arg->MinIndex, arg->NumVertices, arg->StartIndexOffset, arg->PrimitiveCount);
    if (size != 2 && size != 4) return E_INVALIDARG;
    HRESULT hr = shift_stream(h, arg->BaseVertexOffset, &s);
    if (FAILED(failed("DrawIndexedPrimitive2", hr))) return hr;
