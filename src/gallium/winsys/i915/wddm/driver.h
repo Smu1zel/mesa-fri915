@@ -18,8 +18,10 @@ struct fri915_surface {
    bool x_tiles, linear;
 };
 bool fri915_screen_surface(struct pipe_screen *, struct pipe_resource *, struct fri915_surface *);
-// A linear texture in an allocation of this transport that somebody else made. The last texture of
-// it releases it. If this fails, it still belongs to the caller. Gen 3 takes no offset.
+// A texture in an allocation of this transport that somebody else made, either linear or with X tiles.
+// The last texture of it releases it. If this fails, it still belongs to the caller. Gen 3 takes
+// neither an offset nor tiles. With tiles, the stride is a multiple of 512, and the allocation has to
+// contain whole rows of tiles, which are 8 lines high.
 struct pipe_resource *
 fri915_screen_import(struct pipe_screen *, const struct pipe_resource *templ, i915_handle handle,
-                     uint64_t bytes, unsigned offset, unsigned stride);
+                     uint64_t bytes, unsigned offset, unsigned stride, bool x_tiles);

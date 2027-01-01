@@ -10,6 +10,7 @@
 
 #ifdef GALLIUM_CROCUS
 #include "crocus_wddm.h"
+#include "drm-uapi/drm_fourcc.h"
 
 static int crocus_fd(struct pipe_screen *screen)
 {
@@ -70,7 +71,7 @@ bool fri915_screen_surface(struct pipe_screen *screen, struct pipe_resource *res
 
 struct pipe_resource *
 fri915_screen_import(struct pipe_screen *screen, const struct pipe_resource *templ, i915_handle handle,
-                     uint64_t bytes, unsigned offset, unsigned stride)
+                     uint64_t bytes, unsigned offset, unsigned stride, bool x_tiles)
 {
    struct winsys_handle h = {
       .type = WINSYS_HANDLE_TYPE_SHARED, .handle = (HANDLE)handle, .stride = stride, .offset = offset,
@@ -78,13 +79,17 @@ fri915_screen_import(struct pipe_screen *screen, const struct pipe_resource *tem
 #ifdef GALLIUM_CROCUS
    const int fd = crocus_fd(screen);
    if (fd >= 0) {
-      const unsigned name = crocus_wddm_import(fd, handle, bytes);
+      // Crocus cannot recover from a surface that the chip does not support.
+      if (x_tiles && (!stride || stride % 512 || offset || bytes < (uint64_t)stride * align(templ->height0, 8)))
+         return NULL;
+      const unsigned name = crocus_wddm_import(fd, handle, bytes, x_tiles ? stride : 0);
       if (!name) return NULL;
       h.handle = (HANDLE)(uintptr_t)name;
+      h.modifier = x_tiles ? I915_FORMAT_MOD_X_TILED : DRM_FORMAT_MOD_LINEAR;
       struct pipe_resource *res = screen->resource_from_handle(screen, templ, &h, 0);
       if (!res) crocus_wddm_forget(fd, handle);
       return res;
    }
 #endif
-   return offset ? NULL : screen->resource_from_handle(screen, templ, &h, 0);
+   return offset || x_tiles ? NULL : screen->resource_from_handle(screen, templ, &h, 0);
 }

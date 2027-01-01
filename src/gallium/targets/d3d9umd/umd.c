@@ -157,6 +157,7 @@ struct resource {
    struct NineUnknown **turned;
    unsigned turn; /* Quarter turns counterclockwise */
    unsigned looked; /* One bit per 2D texture that hide_buffer has seen */
+   unsigned exact; /* One bit per 2D texture that Windows can read in spite of its tiles, see tile_picture */
    bool drawn; /* With the 3D engine */
    bool opened; /* A surface that Windows has made. In fullscreen it is the one that GDI draws into. */
    uint8_t *data; /* Buffers */
@@ -233,6 +234,12 @@ static void flush(struct device *d) { d->pipe->flush(d->pipe, NULL, 0); }
 
 /* Or Gen 5. Vertices have to be in memory of the GPU there. */
 static bool gen4(const struct device *d) { return d->rt && d->adapter->info.Generation >= 4; }
+
+/* Whether the kernel driver can present from surfaces with X tiles */
+static bool tiled_windows(const struct device *d)
+{
+   return gen4(d) && (d->adapter->info.Features & IGFX_FEATURE_TILED_WINDOWS);
+}
 
 /* Whether the chip supports shader model 3.0, occlusion queries, and several render targets. Gen 3 has
  * none of these, and neither does the software fallback claim them. */
@@ -1037,14 +1044,15 @@ static HRESULT create_buffer(struct device *d, struct resource *r)
 
 static struct pipe_resource *
 import(struct device *d, const struct resource *r, D3DKMT_HANDLE handle,
-       unsigned width, unsigned height, unsigned pitch)
+       unsigned width, unsigned height, unsigned pitch, bool tiles)
 {
    const struct pipe_resource t = {
       .target = PIPE_TEXTURE_2D, .format = r->pf, .width0 = width, .height0 = height,
       .depth0 = 1, .array_size = 1, .usage = PIPE_USAGE_DEFAULT,
       .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
    };
-   return fri915_screen_import(d->screen, &t, handle, (uint64_t)pitch * height, 0, pitch);
+   return fri915_screen_import(d->screen, &t, handle, (uint64_t)pitch * (tiles ? align(height, 8) : height), 0, pitch,
+                               tiles);
 }
 
 static DWORD nine_usage(const struct resource *r)
@@ -1066,34 +1074,42 @@ static HRESULT wrap_texture(struct device *d, const struct resource *r, struct N
    return hr;
 }
 
-/* Windows and the CPU can't read the pixels of a tiled one */
+/* Windows and the CPU can't read the pixels of a tiled one. Windows can if tile_picture has made it. */
 static bool tiled(struct device *d, struct pipe_resource *res)
 {
    struct fri915_surface s;
    return !d->adapter->soft && (gen4(d) ? !fri915_screen_surface(d->screen, res, &s) || !s.linear : i915_texture(res)->unfenced);
 }
 
-/* Linear, and with an exact description, because Windows may present or share it */
-static HRESULT create_linear(struct device *d, const struct resource *r, unsigned index,
-                             const D3DDDIARG_CREATERESOURCE *arg, struct NineUnknown **out)
+/* With an exact description, because Windows may present or share it. The kernel driver does not know the
+ * format and the layout of the other textures. */
+static HRESULT create_described(struct device *d, const struct resource *r, unsigned index,
+                                const D3DDDIARG_CREATERESOURCE *arg, bool tiles, struct NineUnknown **out)
 {
    const D3DDDI_SURFACEINFO *s = &r->info[index * r->mips];
    const unsigned width = r->turn & 1 ? s->Height : s->Width, height = r->turn & 1 ? s->Width : s->Height;
    const unsigned bpp = util_format_get_blocksizebits(r->pf);
+   const unsigned pitch = tiles ? align(width * bpp / 8, 512) : IgfxPitch(width * bpp / 8);
    const struct umd_surface desc = {
       .resource = r->attached ? r->runtime : NULL,
-      .width = width, .height = height, .pitch = IgfxPitch(width * bpp / 8),
-      .bytes = IgfxPitch(width * bpp / 8) * align(height, 8),
+      .width = width, .height = height, .pitch = pitch,
+      .bytes = pitch * align(height, 8), /* Also whole rows of tiles */
       .bpp = bpp, .format = r->format, .primary = r->flags.Primary,
-      .overlay = r->flags.Overlay,
+      .overlay = r->flags.Overlay, .tiled = tiles,
       .source = arg ? arg->VidPnSourceId : 0,
       .refresh = {arg ? arg->RefreshRate.Numerator : 0, arg ? arg->RefreshRate.Denominator : 0},
    };
    const D3DKMT_HANDLE handle = umd_runtime_create(d->rt, &desc);
    if (!handle) return D3DERR_OUTOFVIDEOMEMORY;
-   struct pipe_resource *res = import(d, r, handle, width, height, desc.pitch);
+   struct pipe_resource *res = import(d, r, handle, width, height, pitch, tiles);
    if (!res) umd_runtime_release(d->rt, handle);
    return wrap_texture(d, r, out, res);
+}
+
+static HRESULT create_linear(struct device *d, const struct resource *r, unsigned index,
+                             const D3DDDIARG_CREATERESOURCE *arg, struct NineUnknown **out)
+{
+   return create_described(d, r, index, arg, false, out);
 }
 
 /* What the program draws into when Windows gets something else */
@@ -1109,8 +1125,8 @@ static HRESULT create_texture(struct device *d, struct resource *r, unsigned ind
 {
    const D3DDDI_SURFACEINFO *s = &r->info[index * r->mips];
    if (d->rt && r->mips == 1 && r->flags.Overlay) return create_linear(d, r, index, arg, &r->nine[index]);
-   /* Gen 4 draws about three times as fast into tiles. Windows cannot read those, so present() makes
-    * a linear copy if a picture goes to the screen without the desktop composition. */
+   /* Gen 4 draws about three times as fast into tiles. The kernel driver does not know about those, so
+    * present() replaces such a picture, or makes a linear copy of it. */
    if (!d->rt || r->mips > 1 || r->flags.AutogenMipmap || !(r->flags.RenderTarget || r->attached) ||
        (!r->attached && (gen4(d) || (r->flags.Texture && r->nr_info == 1)))) {
       if (r->attached && d->rt) return E_NOTIMPL;
@@ -1122,6 +1138,50 @@ static HRESULT create_texture(struct device *d, struct resource *r, unsigned ind
    if (!r->turn && !hidden) return create_linear(d, r, index, arg, &r->nine[index]);
    const HRESULT hr = create_hidden(d, r, index);
    return FAILED(hr) ? hr : create_linear(d, r, index, arg, r->turn ? &r->turned[index] : &r->shown[index]);
+}
+
+/* Gives a picture other storage with the same contents, and returns the old one. Whatever draws into the
+ * picture continues in the new one. */
+static struct NineUnknown *change_storage(struct device *d, struct resource *r, unsigned sub, struct NineUnknown *with)
+{
+   struct NineUnknown *old = r->nine[sub];
+   struct pipe_box box;
+   u_box_2d(0, 0, r->info[sub].Width, r->info[sub].Height, &box);
+   d->pipe->resource_copy_region(d->pipe, NineResource9(with)->resource, 0, 0, 0, 0,
+                                 NineResource9(old)->resource, 0, &box);
+   /* The runtime does not set its targets again, and unbind() removes all pictures of the resource. */
+   unsigned bound[TARGETS];
+   for (unsigned i = 0; i < TARGETS; i++)
+      for (bound[i] = 0; bound[i] < r->nr_nine; bound[i]++)
+         if (d->nine->state.rt[i] && d->nine->state.rt[i] == (struct NineSurface9 *)surface(r, bound[i])) break;
+   unbind(d, r);
+   r->nine[sub] = with;
+   for (unsigned i = 0; i < TARGETS; i++) {
+      if (bound[i] == r->nr_nine) continue;
+      if (i) NineDevice9_SetRenderTarget(d->nine, i, surface(r, bound[i]));
+      else set_target(d, surface(r, bound[i]));
+   }
+   return old;
+}
+
+/* A program in a window usually draws into a texture, and Windows copies that into the surface of the window.
+ * This gives the picture storage that the kernel driver can read in spite of the tiles, and no other copy is
+ * needed. Only pictures that a program really presents get it, and they get it when that happens for the first
+ * time. Nothing else says which ones these are, and Windows has to be asked for every such allocation, while
+ * the memory of all the other textures comes from the cache of crocus. Returns whether the picture has it. */
+static bool tile_picture(struct device *d, struct resource *r, unsigned sub)
+{
+   struct NineUnknown *tiles = NULL;
+   if (sub >= 32 || !tiled_windows(d) || r->attached || !r->flags.RenderTarget || r->kind != TEXTURE) return false;
+   if (r->exact & 1u << sub) return true;
+   if (r->locks[sub].transfer || r->locks[sub].copy) return false;
+   if (FAILED(failed("Tiled picture", create_described(d, r, sub, NULL, true, &tiles)))) {
+      if (tiles) NineUnknown_Release(tiles);
+      return false;
+   }
+   NineUnknown_Release(change_storage(d, r, sub, tiles));
+   r->exact |= 1u << sub;
+   return true;
 }
 
 /* Gen 3 shows a flipped surface at the next vertical blank, and with one back buffer
@@ -1148,15 +1208,7 @@ static void hide_buffer(struct device *d, struct resource *r, unsigned sub)
       if (twin) NineUnknown_Release(twin);
       return;
    }
-   struct pipe_box box;
-   u_box_2d(0, 0, s->Width, s->Height, &box);
-   d->pipe->resource_copy_region(d->pipe, NineResource9(twin)->resource, 0, 0, 0, 0,
-                                 NineResource9(r->nine[sub])->resource, 0, &box);
-   const bool bound = d->target.r == r && d->nine->state.rt[0] == (struct NineSurface9 *)surface(r, d->target.sub);
-   unbind(d, r);
-   r->shown[sub] = r->nine[sub];
-   r->nine[sub] = twin;
-   if (bound) set_target(d, surface(r, d->target.sub));
+   r->shown[sub] = change_storage(d, r, sub, twin);
 }
 
 static HRESULT create_yuv(struct device *d, struct resource *r)
@@ -1296,7 +1348,10 @@ static HRESULT APIENTRY open_resource(HANDLE h, D3DDDIARG_OPENRESOURCE *arg)
       umd_log("OpenResource: foreign allocation");
       return E_INVALIDARG;
    }
-   TRACE("OpenResource %ux%u pitch %u format %u rotation %d", meta->Width, meta->Height, meta->Pitch, meta->Format, arg->Rotation);
+   /* The record of an older driver ends before this. */
+   const bool tiles = open->PrivateDriverDataSize >= RTL_SIZEOF_THROUGH_FIELD(IGFX_ALLOCATION_PRIVDATA, Tiled) && meta->Tiled;
+   TRACE("OpenResource %ux%u pitch %u format %u tiled %d rotation %d", meta->Width, meta->Height, meta->Pitch, meta->Format,
+         tiles, arg->Rotation);
    struct resource *r = new_resource(1, 1);
    if (!r) return E_OUTOFMEMORY;
    r->kind = TEXTURE;
@@ -1311,7 +1366,7 @@ static HRESULT APIENTRY open_resource(HANDLE h, D3DDDIARG_OPENRESOURCE *arg)
    HRESULT hr = E_OUTOFMEMORY;
    if (set_turn(r, arg->Rotation) && umd_runtime_adopt(d->rt, open->hAllocation, arg->hResource))
       hr = wrap_texture(d, r, r->turn ? &r->turned[0] : &r->nine[0],
-                        import(d, r, open->hAllocation, meta->Width, meta->Height, meta->Pitch));
+                        import(d, r, open->hAllocation, meta->Width, meta->Height, meta->Pitch, tiles));
    r->info[0].Width = r->turn & 1 ? meta->Height : meta->Width;
    r->info[0].Height = r->turn & 1 ? meta->Width : meta->Height;
    d->front = (struct picture_of){r, 0};
@@ -2775,7 +2830,7 @@ static HRESULT APIENTRY present(HANDLE h, const D3DDDIARG_PRESENT *arg)
    const bool vague = src && !src->turned && src->kind == TEXTURE && !src->attached && util_format_get_blocksize(src->pf) != 4;
    const bool whole = src && src->mips == 1 && sub < src->nr_nine; /* One texture for each picture */
    if (whole && !src->turned && !src->shown[sub] && d->rt && video(src) &&
-       (vague || tiled(d, NineResource9(src->nine[sub])->resource)))
+       (vague || tiled(d, NineResource9(src->nine[sub])->resource)) && !tile_picture(d, src, sub))
       failed("Linear copy", create_linear(d, src, sub, NULL, &src->shown[sub]));
    if (whole && src->shown[sub]) {
       flush(d); /* The kernel driver may have to hold the copy back, but not the frame */

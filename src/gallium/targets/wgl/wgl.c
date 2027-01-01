@@ -193,6 +193,7 @@ compose_i915(struct pipe_screen *screen, struct pipe_resource *res,
    if (presentable(res) && fri915_screen_surface(screen, res, &surface)) {
       frame.handle = surface.handle;
       frame.pitch = surface.stride;
+      frame.tiled = surface.x_tiles;
       frame.width = MIN2(res->width0, (unsigned)MAX2(rect->right - rect->left, 0));
       frame.height = MIN2(res->height0, (unsigned)MAX2(rect->bottom - rect->top, 0));
       frame.x = rect->left;

@@ -27,6 +27,8 @@ struct bo {
    uint8_t *map; // Locked from the first use of the CPU to the end
    uint32_t tiling, swizzle, stride;
    uint32_t made; // The stride that Windows knows
+   bool made_tiled; // Windows knows that there are X tiles, see i915_wddm_show
+   bool shown;      // It has to know
    LONG used; // Number of the last submission with it
    bool taken, imported;
 };
@@ -132,7 +134,8 @@ static bool back(struct wddm *w, struct bo *bo)
 {
    if (!bo->handle) {
       bo->made = bo->stride ? bo->stride : 4096;
-      bo->handle = w->io.alloc(w->io.device, (unsigned)bo->size, bo->made);
+      bo->made_tiled = bo->shown && bo->tiling == I915_TILING_X && w->io.alloc_tiled;
+      bo->handle = (bo->made_tiled ? w->io.alloc_tiled : w->io.alloc)(w->io.device, (unsigned)bo->size, bo->made);
    }
    return bo->handle != 0;
 }
@@ -148,7 +151,7 @@ static int create(struct wddm *w, struct drm_i915_gem_create *a)
    return bo ? 0 : fail(ENOMEM);
 }
 
-unsigned crocus_wddm_import(int fd, i915_handle handle, uint64_t bytes)
+unsigned crocus_wddm_import(int fd, i915_handle handle, uint64_t bytes, unsigned tile_stride)
 {
    struct wddm *w = from(fd);
    if (!w || !handle || !bytes) return 0;
@@ -160,9 +163,15 @@ unsigned crocus_wddm_import(int fd, i915_handle handle, uint64_t bytes)
       return i;
    }
    const unsigned n = GRAB(&w->bos, struct bo);
-   if (n)
-      ((struct bo *)w->bos.items)[n] =
-         (struct bo){.handle = handle, .size = bytes, .taken = true, .imported = true};
+   if (n) {
+      struct bo *bo = &((struct bo *)w->bos.items)[n];
+      *bo = (struct bo){.handle = handle, .size = bytes, .taken = true, .imported = true};
+      if (tile_stride) {
+         bo->tiling = I915_TILING_X;
+         bo->swizzle = w->io.swizzle[0];
+         bo->stride = tile_stride;
+      }
+   }
    ReleaseSRWLockExclusive(&w->gate);
    return n;
 }
@@ -283,6 +292,15 @@ static int wait_bo(struct wddm *w, struct drm_i915_gem_wait *a)
    return 0;
 }
 
+// For a buffer that Windows describes wrongly. Needs the gate exclusively.
+static void discard(struct wddm *w, struct bo *bo)
+{
+   if (bo->map) w->io.unlock(w->io.device, bo->handle);
+   if (bo->handle) w->io.release(w->io.device, bo->handle);
+   bo->handle = 0;
+   bo->map = NULL;
+}
+
 static int set_tiling(struct wddm *w, struct drm_i915_gem_set_tiling *a)
 {
    int result = 0;
@@ -291,14 +309,11 @@ static int set_tiling(struct wddm *w, struct drm_i915_gem_set_tiling *a)
    if (!bo) result = fail(ENOENT);
    else {
       bo->tiling = a->tiling_mode;
+      bo->shown = false; // The buffer may have been a picture for a window before.
       // Windows only learns the stride of a linear picture when its memory is made. Crocus sets it
       // before it uses the buffer, so there is nothing in the old memory that anybody wants.
-      if (bo->handle && a->tiling_mode == I915_TILING_NONE && a->stride && a->stride != bo->made) {
-         if (bo->map) w->io.unlock(w->io.device, bo->handle);
-         w->io.release(w->io.device, bo->handle);
-         bo->handle = 0;
-         bo->map = NULL;
-      }
+      if (bo->handle && a->tiling_mode == I915_TILING_NONE && a->stride &&
+          (a->stride != bo->made || bo->made_tiled)) discard(w, bo);
       bo->stride = a->stride;
       bo->swizzle = a->tiling_mode == I915_TILING_X ? w->io.swizzle[0] :
                     a->tiling_mode == I915_TILING_Y ? w->io.swizzle[1] : I915_BIT_6_SWIZZLE_NONE;
@@ -307,6 +322,19 @@ static int set_tiling(struct wddm *w, struct drm_i915_gem_set_tiling *a)
    }
    ReleaseSRWLockExclusive(&w->gate);
    return result;
+}
+
+void i915_wddm_show(int fd, unsigned handle)
+{
+   struct wddm *w = from(fd);
+   if (!w) return;
+   AcquireSRWLockExclusive(&w->gate);
+   struct bo *bo = BO(w, handle);
+   if (bo) {
+      bo->shown = true;
+      if (!bo->made_tiled || bo->made != bo->stride) discard(w, bo);
+   }
+   ReleaseSRWLockExclusive(&w->gate);
 }
 
 static int get_tiling(struct wddm *w, struct drm_i915_gem_get_tiling *a)
@@ -720,6 +748,9 @@ struct pipe_screen *crocus_wddm_create(const struct i915_transport *io)
    driDestroyOptionCache(&values);
    driDestroyOptionInfo(&info);
    if (!screen) i915_wddm_close(fd);
-   else ((struct crocus_screen *)screen)->anisotropy = fri915_3d_settings().anisotropy;
+   else {
+      ((struct crocus_screen *)screen)->anisotropy = fri915_3d_settings().anisotropy;
+      ((struct crocus_screen *)screen)->tiled_windows = io->alloc_tiled != NULL;
+   }
    return screen;
 }

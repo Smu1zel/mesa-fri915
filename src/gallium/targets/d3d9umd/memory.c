@@ -55,7 +55,7 @@ static bool create_gen4(struct umd_memory *m, unsigned pitch, struct umd_runtime
    m->bytes = align(m->bytes, 4096);
    m->handle = desc ? umd_runtime_create(rt, desc) : m->io->alloc(m->io->device, m->bytes, pitch);
    if (!m->handle) return false;
-   m->keeper = fri915_screen_import(m->screen, &t, m->handle, m->bytes, 0, pitch);
+   m->keeper = fri915_screen_import(m->screen, &t, m->handle, m->bytes, 0, pitch, false);
    if (!m->keeper) m->io->release(m->io->device, m->handle);
    return m->keeper != NULL;
 }
@@ -107,5 +107,5 @@ struct pipe_resource *umd_memory_texture(struct umd_memory *m, const struct pipe
                                          unsigned pitch)
 {
    return m->ws ? i915_texture_view(m->screen, templ, m->buffer, offset, pitch) :
-                  fri915_screen_import(m->screen, templ, m->handle, m->bytes, offset, pitch);
+                  fri915_screen_import(m->screen, templ, m->handle, m->bytes, offset, pitch, false);
 }

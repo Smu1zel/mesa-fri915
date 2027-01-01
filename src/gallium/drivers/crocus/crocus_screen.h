@@ -224,6 +224,9 @@ struct crocus_screen {
    /** What the user prefers, see u_sampler_override_anisotropy() */
    unsigned anisotropy;
 
+   /** Windows can copy pictures with X tiles to windows, see i915_wddm_show() */
+   bool tiled_windows;
+
    uint64_t aperture_bytes;
    uint64_t aperture_threshold;
 

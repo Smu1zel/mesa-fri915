@@ -29,6 +29,10 @@ C_ASSERT(I915_MAX_STATE_WORDS == IGFX_EXEC_STATE_MAX_WORDS && I915_BUFFER_STATE 
 // Milliseconds. Windows stops the PC when the GPU hangs for the sixth time in a minute, and
 // this program may be the one that hangs it.
 #define RENEW_PAUSE 20000
+// What the kernel driver and the blitter take for X tiles and for linear surfaces. A pitch is in bytes.
+#define TILED_PITCH 32768u
+#define TILED_ROWS 8192u
+#define LINEAR_PITCH 32764u
 
 // Windows sets the event when the GPU gets to the mark.
 enum { MARKS = 16 };
@@ -42,6 +46,7 @@ struct mark {
 struct buffer {
    D3DKMT_HANDLE handle;
    unsigned bytes, stride; // Zero for a surface of somebody else
+   int tiled;              // X tiles that the kernel knows about, see alloc_tiled
    volatile LONG locks;    // On this handle
    LONG stale;             // On the one before the reset
    struct buffer *prev, *next;
@@ -77,13 +82,14 @@ static int check(struct device *d, const char *step, NTSTATUS status)
    return 0;
 }
 
-static struct buffer *add(struct device *d, D3DKMT_HANDLE handle, unsigned bytes, unsigned stride)
+static struct buffer *add(struct device *d, D3DKMT_HANDLE handle, unsigned bytes, unsigned stride, int tiled)
 {
    struct buffer *b = calloc(1, sizeof(*b));
    if (!b) return NULL;
    b->handle = handle;
    b->bytes = bytes;
    b->stride = stride;
+   b->tiled = tiled;
    EnterCriticalSection(&d->guard);
    b->next = d->buffers.next;
    b->prev = &d->buffers;
@@ -146,7 +152,7 @@ static void close_device(void *ptr)
    free(d);
 }
 
-static NTSTATUS new_allocation(struct device *d, unsigned bytes, unsigned stride, D3DKMT_HANDLE *out)
+static NTSTATUS new_allocation(struct device *d, unsigned bytes, unsigned stride, int tiled, D3DKMT_HANDLE *out)
 {
    D3DKMT_CREATEALLOCATION ca = {0};
    D3DDDI_ALLOCATIONINFO ai = {0};
@@ -156,6 +162,9 @@ static NTSTATUS new_allocation(struct device *d, unsigned bytes, unsigned stride
    meta.Width = stride / 4;
    meta.Height = bytes / stride;
    meta.Size = (bytes + 4095u) & ~4095u;
+   meta.Tiled = tiled;
+   // The memory can be larger than the picture, because crocus rounds its sizes up.
+   if (tiled) meta.Height = min(meta.Height, TILED_ROWS);
    ai.pPrivateDriverData = &meta;
    ai.PrivateDriverDataSize = sizeof(meta);
    ca.hDevice = d->device;
@@ -205,7 +214,7 @@ static int renew(struct device *d, NTSTATUS status, unsigned generation)
             locked |= b->stale != 0;
             b->handle = 0;
             if (b->bytes)
-               check(d, "CreateAllocation", new_allocation(d, b->bytes, b->stride, &b->handle));
+               check(d, "CreateAllocation", new_allocation(d, b->bytes, b->stride, b->tiled, &b->handle));
          }
          for (unsigned i = 0; i < MARKS; i++) {
             d->marks[i].object = 0; // Went with the old device
@@ -332,9 +341,8 @@ static int idle(void *ptr, i915_handle h)
    return (ULONG)s != STATUS_BUSY && check(d, "Lock", s);
 }
 
-static i915_handle alloc(void *ptr, unsigned bytes, unsigned stride)
+static i915_handle make(struct device *d, unsigned bytes, unsigned stride, int tiled)
 {
-   struct device *d = ptr;
    struct buffer *b = NULL;
    D3DKMT_HANDLE handle;
    NTSTATUS status;
@@ -343,12 +351,25 @@ static i915_handle alloc(void *ptr, unsigned bytes, unsigned stride)
    do {
       AcquireSRWLockShared(&d->gate);
       generation = d->generation;
-      status = new_allocation(d, bytes, stride, &handle);
-      if (status >= 0) b = add(d, handle, bytes, stride);
+      status = new_allocation(d, bytes, stride, tiled, &handle);
+      if (status >= 0) b = add(d, handle, bytes, stride, tiled);
       ReleaseSRWLockShared(&d->gate);
    } while (renew(d, status, generation));
    check(d, "CreateAllocation", status);
    return (i915_handle)b;
+}
+
+static i915_handle alloc(void *ptr, unsigned bytes, unsigned stride)
+{
+   return make(ptr, bytes, stride, 0);
+}
+
+// The kernel takes only whole rows of tiles, and the callers round the size up to reuse the memory.
+static i915_handle alloc_tiled(void *ptr, unsigned bytes, unsigned stride)
+{
+   const unsigned row = stride * 8;
+   if (!stride || stride & 511 || stride > TILED_PITCH || bytes > UINT_MAX - row) return 0;
+   return make(ptr, (bytes + row - 1) / row * row, stride, 1);
 }
 
 // Zero tables is a stream of commands only.
@@ -484,10 +505,11 @@ static int open_gated(struct device *d, void *share, struct i915_shared *out, NT
    if (info.pPrivateDriverData && info.PrivateDriverDataSize >= IGFX_ALLOC_PRIVDATA_MIN_SIZE)
       memcpy(&meta, info.pPrivateDriverData, min(info.PrivateDriverDataSize, sizeof(meta)));
    if (meta.Magic != IGFX_ALLOC_PRIVDATA_MAGIC || meta.BitsPerPixel != 32 || !meta.Width || !meta.Height ||
-       meta.Pitch < meta.Width * 4 || meta.Pitch > 32764 || meta.Height > 32767) {
+       meta.Pitch < meta.Width * 4 || meta.Height > 32767 || meta.Tiled > 1 ||
+       meta.Pitch > (meta.Tiled ? TILED_PITCH : LINEAR_PITCH) || (meta.Tiled && meta.Pitch & 511)) {
       check(d, "Shared surface layout", (NTSTATUS)STATUS_REFUSED);
    } else {
-      out->handle = (i915_handle)add(d, info.hAllocation, 0, 0);
+      out->handle = (i915_handle)add(d, info.hAllocation, 0, 0, 0);
    }
    if (!out->handle) {
       D3DKMT_DESTROYALLOCATION a = {0};
@@ -500,6 +522,7 @@ static int open_gated(struct device *d, void *share, struct i915_shared *out, NT
    out->pitch = meta.Pitch;
    out->width = meta.Width;
    out->height = meta.Height;
+   out->tiled = meta.Tiled;
    return 1;
 }
 
@@ -518,7 +541,12 @@ static int open_shared(void *ptr, void *share, struct i915_shared *out)
    return ok;
 }
 
-// Copies a frame to where the compositor picks it up.
+// XY_SRC_COPY_BLT. Gen 4 and 5 read and write X tiles with these bits, and then count the pitch in DWORDs.
+#define COPY 0x54f00006u
+#define COPY_TO_TILES (1u << 11)
+#define COPY_FROM_TILES (1u << 15)
+
+// Copies a frame to where the compositor picks it up. On Gen 3 neither side has tiles.
 static int compose(void *ptr, const struct i915_frame *f, const struct i915_shared *s)
 {
    struct device *d = ptr;
@@ -529,10 +557,11 @@ static int compose(void *ptr, const struct i915_frame *f, const struct i915_shar
    const int right = min(f->x + (int)f->width, (int)s->width);
    const int bottom = min(f->y + (int)f->height, (int)s->height);
    if (s->handle && from(s->handle)->handle && f->x >= 0 && f->y >= 0 && right > f->x &&
-       bottom > f->y && f->pitch <= 32764) {
+       bottom > f->y && f->pitch <= (f->tiled ? TILED_PITCH : LINEAR_PITCH)) {
       const uint32_t copy[8] = {
-         0x54f00006, 0x03cc0000 | s->pitch, (uint32_t)f->y << 16 | f->x,
-         (uint32_t)bottom << 16 | right, 0, 0, f->pitch, 0,
+         COPY | (s->tiled ? COPY_TO_TILES : 0) | (f->tiled ? COPY_FROM_TILES : 0),
+         0x03cc0000 | (s->tiled ? s->pitch / 4 : s->pitch), (uint32_t)f->y << 16 | f->x,
+         (uint32_t)bottom << 16 | right, 0, 0, f->tiled ? f->pitch / 4 : f->pitch, 0,
       };
       if (render(d, copy, 8, 0, relocs, 2, handles, written, 2, &f->token)) return 1;
    }
@@ -728,6 +757,7 @@ __declspec(dllexport) int __cdecl fri915_open(struct i915_transport *io)
    io->swizzle[0] = info.Features >> IGFX_FEATURE_SWIZZLE_SHIFT & 15;
    io->swizzle[1] = info.Features >> (IGFX_FEATURE_SWIZZLE_SHIFT + 4) & 15;
    io->alloc = alloc;
+   if (info.Generation >= 4 && info.Features & IGFX_FEATURE_TILED_WINDOWS) io->alloc_tiled = alloc_tiled;
    io->release = release;
    io->lock = lock;
    io->unlock = unlock;

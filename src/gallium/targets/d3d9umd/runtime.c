@@ -173,7 +173,7 @@ D3DKMT_HANDLE umd_runtime_create(struct umd_runtime *r, const struct umd_surface
       .Pitch = s->pitch, .BitsPerPixel = s->bpp, .Format = s->format,
       .Size = (s->bytes + 4095u) & ~4095u, .IsPrimary = s->primary,
       .RefreshNumerator = s->refresh[0], .RefreshDenominator = s->refresh[1],
-      .Overlay = s->overlay,
+      .Overlay = s->overlay, .Tiled = s->tiled,
    };
    D3DDDI_ALLOCATIONINFO info[2] = {{0}}; /* Room for the longer Windows 7 form */
    D3DDDICB_ALLOCATE a = {.hResource = s->resource};

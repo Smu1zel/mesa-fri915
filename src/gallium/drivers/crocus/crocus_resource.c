@@ -30,6 +30,9 @@
 
 #include <stdio.h>
 #include <errno.h>
+#ifdef _WIN32
+#include <sys/ioctl.h> /* i915_wddm_show() */
+#endif
 #include "pipe/p_defines.h"
 #include "pipe/p_state.h"
 #include "pipe/p_context.h"
@@ -189,8 +192,9 @@ crocus_resource_configure_main(const struct crocus_screen *screen,
       /* Use linear for staging buffers */
       if (templ->usage == PIPE_USAGE_STAGING ||
 #ifdef _WIN32
-          /* Windows copies these to the screen. */
-          templ->bind & (PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SCANOUT | PIPE_BIND_SHARED) ||
+          /* Windows copies these to the screen, and can read the tiles only of a picture for a window. */
+          templ->bind & (PIPE_BIND_SCANOUT | PIPE_BIND_SHARED) ||
+          (templ->bind & PIPE_BIND_DISPLAY_TARGET && !screen->tiled_windows) ||
 #endif
           templ->bind & (PIPE_BIND_LINEAR | PIPE_BIND_CURSOR) )
          tiling_flags = ISL_TILING_LINEAR_BIT;
@@ -700,6 +704,11 @@ crocus_resource_create_with_modifiers(struct pipe_screen *pscreen,
 
    if (!res->bo)
       goto fail;
+
+#ifdef _WIN32
+   if (templ->bind & PIPE_BIND_DISPLAY_TARGET && res->surf.tiling == ISL_TILING_X)
+      i915_wddm_show(screen->fd, res->bo->gem_handle);
+#endif
 
    if (aux_size > 0) {
       res->aux.bo = res->bo;

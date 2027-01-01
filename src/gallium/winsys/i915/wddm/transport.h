@@ -4,7 +4,7 @@
 
 // Plain C boundary between MinGW Gallium and the SDK-built D3DKMT bridge.
 // No cross-runtime allocation ownership. Every callback is thread safe.
-#define I915_TRANSPORT_VERSION 14u
+#define I915_TRANSPORT_VERSION 15u
 
 typedef uintptr_t i915_handle;
 
@@ -30,6 +30,7 @@ struct i915_shared {
    unsigned resource;
    i915_handle handle;
    unsigned pitch, width, height;
+   unsigned tiled; // X tiles, otherwise linear
 };
 
 // One frame of a window, x and y in the shared surface.
@@ -37,6 +38,7 @@ struct i915_frame {
    i915_handle handle;
    unsigned pitch, width, height;
    int x, y;
+   unsigned tiled; // X tiles, otherwise linear
    uint64_t token; // The compositor waits until the GPU is done with it
 };
 
@@ -86,6 +88,9 @@ struct i915_transport {
    int (*submit_bitstream)(void *, const uint32_t *words, unsigned count,
                            const struct i915_reloc *relocs, unsigned nr_relocs,
                            const i915_handle *handles, const uint8_t *written, unsigned nr_handles);
+   // Optional. Like alloc, for a picture with X tiles that present may copy to a window. Windows describes an
+   // allocation only once, so the kernel has to learn about the tiles here. Older kernel drivers cannot do this.
+   i915_handle (*alloc_tiled)(void *, unsigned bytes, unsigned stride);
 };
 
 typedef int (*i915_open_fn)(struct i915_transport *);

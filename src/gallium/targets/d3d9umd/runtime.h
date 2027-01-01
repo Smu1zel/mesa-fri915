@@ -16,6 +16,7 @@ struct umd_surface {
    unsigned width, height, pitch, bpp, format;
    unsigned bytes; /* At least height * pitch */
    bool primary, overlay;
+   bool tiled; /* X tiles, with a pitch that is a multiple of 512. Needs IGFX_FEATURE_TILED_WINDOWS. */
    unsigned source;
    unsigned refresh[2]; /* Of a primary, as a fraction that has to stay as it is */
 };
