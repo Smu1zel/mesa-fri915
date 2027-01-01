@@ -538,6 +538,17 @@ translate(struct build *b, const struct drm_i915_gem_exec_object2 *part, unsigne
    return NULL;
 }
 
+// Crocus never leaves its tables empty, so that no address in them is zero. Returns whether anything is in them.
+static bool has_tables(const struct drm_i915_gem_exec_object2 *objects, unsigned state)
+{
+   if (objects[state].rsvd1 > 1) return true;
+   const struct drm_i915_gem_relocation_entry *r =
+      (const struct drm_i915_gem_relocation_entry *)(uintptr_t)objects[0].relocs_ptr;
+   for (unsigned i = 0; i < objects[0].relocation_count; i++)
+      if (r[i].target_handle == state) return true;
+   return false;
+}
+
 // Crocus passes its own copies of the commands and the tables, see submit_batch.
 static int execute(struct wddm *w, struct drm_i915_gem_execbuffer2 *a)
 {
@@ -552,6 +563,10 @@ static int execute(struct wddm *w, struct drm_i915_gem_execbuffer2 *a)
    memset(b.slots, 0xff, nr * sizeof(int16_t));
    for (unsigned i = 1; i < nr && !b.state; i++)
       if (objects[i].rsvd2) b.state = i;
+   // Without tables, the kernel can recognize a stream that only copies a picture, see IGFX_EXEC_PICTURE.
+   // Such a stream has to be shorter.
+   if (b.state && count <= I915_MAX_WORDS && objects[0].relocation_count <= I915_MAX_RELOCS &&
+       !has_tables(objects, b.state)) b.state = 0;
    if (count && commands[count - 1] == BATCH_END) count--; // The kernel adds its own.
    if (count && commands[0] == BATCH_END) count = 0;
 

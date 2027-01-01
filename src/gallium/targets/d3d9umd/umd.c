@@ -116,6 +116,7 @@ struct device {
    IDirect3DSurface9 *idle_target; /* Bound when the runtime has no target */
    struct state_set *recording;
    bool flips; /* Direct3D 8 and 9. DirectDraw may also draw into the visible surface. */
+   bool hides; /* Draws into other surfaces than the flipped ones, see hide_buffer */
    unsigned back_buffers; /* In fullscreen. The front one comes from OpenResource. */
    /* Vertices and indices in the application's own memory */
    struct { const void *data, *owner; unsigned stride; } um[STREAMS];
@@ -150,7 +151,7 @@ struct resource {
    D3DDDI_SURFACEINFO *info; /* One per subresource */
    unsigned nr_nine;
    struct NineUnknown **nine; /* One per 2D texture, otherwise a single one */
-   struct NineUnknown *shown; /* What the screen gets, see hide_buffer */
+   struct NineUnknown **shown; /* What Windows gets instead, or NULL, see hide_buffer. One per 2D texture. */
    /* Of a fullscreen program on a turned screen. The program draws into upright pictures, and
     * the screen gets these, which lie on their side or upside down. One per 2D texture. */
    struct NineUnknown **turned;
@@ -796,7 +797,9 @@ static void free_resource(struct device *d, struct resource *r)
    if (r->kind == INDICES && d->um_index == r->data) d->um_index = NULL;
    for (unsigned i = 0; i < r->nr_nine; i++)
       if (r->nine[i]) NineUnknown_Release(r->nine[i]);
-   if (r->shown) NineUnknown_Release(r->shown);
+   for (unsigned i = 0; i < r->nr_nine; i++)
+      if (r->shown[i]) NineUnknown_Release(r->shown[i]);
+   free(r->shown);
    for (unsigned i = 0; r->turned && i < r->nr_nine; i++)
       if (r->turned[i]) NineUnknown_Release(r->turned[i]);
    free(r->turned);
@@ -1091,7 +1094,8 @@ static HRESULT create_linear(struct device *d, const struct resource *r, unsigne
    return wrap_texture(d, r, out, res);
 }
 
-static HRESULT create_upright(struct device *d, struct resource *r, unsigned index)
+/* What the program draws into when Windows gets something else */
+static HRESULT create_hidden(struct device *d, struct resource *r, unsigned index)
 {
    const D3DDDI_SURFACEINFO *s = &r->info[index];
    return NineTexture9_new(d->nine, s->Width, s->Height, 1, nine_usage(r), r->format, D3DPOOL_DEFAULT,
@@ -1103,23 +1107,29 @@ static HRESULT create_texture(struct device *d, struct resource *r, unsigned ind
 {
    const D3DDDI_SURFACEINFO *s = &r->info[index * r->mips];
    if (d->rt && r->mips == 1 && r->flags.Overlay) return create_linear(d, r, index, arg, &r->nine[index]);
+   /* Gen 4 draws about three times as fast into tiles. Windows cannot read those, so present() makes
+    * a linear copy if a picture goes to the screen without the desktop composition. */
    if (!d->rt || r->mips > 1 || r->flags.AutogenMipmap || !(r->flags.RenderTarget || r->attached) ||
-       (r->flags.Texture && !r->attached && r->nr_info == 1)) {
+       (!r->attached && (gen4(d) || (r->flags.Texture && r->nr_info == 1)))) {
       if (r->attached && d->rt) return E_NOTIMPL;
       return NineTexture9_new(d->nine, s->Width, s->Height, r->flags.AutogenMipmap ? 0 : r->mips,
                               nine_usage(r), r->format, D3DPOOL_DEFAULT,
                               (struct NineTexture9 **)&r->nine[index], NULL);
    }
-   if (!r->turn) return create_linear(d, r, index, arg, &r->nine[index]);
-   const HRESULT hr = create_upright(d, r, index);
-   return FAILED(hr) ? hr : create_linear(d, r, index, arg, &r->turned[index]);
+   const bool hidden = gen4(d) && d->hides && r->flags.Primary;
+   if (!r->turn && !hidden) return create_linear(d, r, index, arg, &r->nine[index]);
+   const HRESULT hr = create_hidden(d, r, index);
+   return FAILED(hr) ? hr : create_linear(d, r, index, arg, r->turn ? &r->turned[index] : &r->shown[index]);
 }
 
 /* Gen 3 shows a flipped surface at the next vertical blank, and with one back buffer
  * the next frame goes into the surface that is visible until then. The kernel driver
  * holds such work back, so the frame rate falls in steps of the refresh rate. Here the
  * surface gets a hidden twin to draw into, and present() copies the finished frame.
- * Each of the two has its own, so a program finds the contents it expects. */
+ * Each of the two has its own, so a program finds the contents it expects.
+ *
+ * On Gen 4 all surfaces of a fullscreen program have a twin, because they can be tiled.
+ * The back buffers get theirs from create_texture, and the front one gets it here. */
 static void hide_buffer(struct device *d, struct resource *r)
 {
    const D3DDDI_SURFACEINFO *s = &r->info[0];
@@ -1138,7 +1148,7 @@ static void hide_buffer(struct device *d, struct resource *r)
                                  NineResource9(r->nine[0])->resource, 0, &box);
    const bool bound = d->nine->state.rt[0] == (struct NineSurface9 *)surface(r, 0);
    unbind(d, r);
-   r->shown = r->nine[0];
+   r->shown[0] = r->nine[0];
    r->nine[0] = twin;
    if (bound) set_target(d, surface(r, 0));
 }
@@ -1167,10 +1177,12 @@ static struct resource *new_resource(unsigned nr_info, unsigned nr_nine)
    r->info = calloc(nr_info, sizeof(*r->info));
    r->locks = calloc(nr_info, sizeof(*r->locks));
    r->nine = calloc(MAX2(nr_nine, 1), sizeof(*r->nine));
-   if (r->info && r->locks && r->nine) return r;
+   r->shown = calloc(MAX2(nr_nine, 1), sizeof(*r->shown));
+   if (r->info && r->locks && r->nine && r->shown) return r;
    free(r->info);
    free(r->locks);
    free(r->nine);
+   free(r->shown);
    free(r);
    return NULL;
 }
@@ -1296,7 +1308,7 @@ static HRESULT APIENTRY open_resource(HANDLE h, D3DDDIARG_OPENRESOURCE *arg)
    r->info[0].Width = r->turn & 1 ? meta->Height : meta->Width;
    r->info[0].Height = r->turn & 1 ? meta->Width : meta->Height;
    d->front = (struct picture_of){r, 0};
-   if (r->turn && SUCCEEDED(hr) && SUCCEEDED(hr = create_upright(d, r, 0))) turn_picture(d, r, 0, true);
+   if (r->turn && SUCCEEDED(hr) && SUCCEEDED(hr = create_hidden(d, r, 0))) turn_picture(d, r, 0, true);
    if (FAILED(failed("OpenResource", hr))) {
       free_resource(d, r);
       return hr;
@@ -2676,7 +2688,7 @@ static D3DKMT_HANDLE allocation(struct device *d, const struct resource *r, unsi
 {
    unsigned level, layer;
    struct pipe_resource *res = r ? storage(r, sub, &level, &layer) : NULL;
-   if (res && r->shown) res = NineResource9(r->shown)->resource;
+   if (res && sub < r->nr_nine && r->shown[sub]) res = NineResource9(r->shown[sub])->resource;
    if (res && r->turned) res = NineResource9(r->turned[sub])->resource;
    struct fri915_surface s;
    return res && fri915_screen_surface(d->screen, res, &s) ? (D3DKMT_HANDLE)s.handle : 0;
@@ -2686,27 +2698,28 @@ static HRESULT APIENTRY present(HANDLE h, const D3DDDIARG_PRESENT *arg)
 {
    struct device *d = h;
    struct resource *src = arg->hSrcResource;
+   const unsigned sub = arg->SrcSubResourceIndex;
    TRACE("Present %p.%u -> %p.%u flags %x interval %d", src, arg->SrcSubResourceIndex,
          arg->hDstResource, arg->DstSubResourceIndex, arg->Flags.Value, arg->FlipInterval);
    /* The kernel needs to know the real format, and a texture of ours is described as 32 bits. */
-   if (src && src->turned && arg->SrcSubResourceIndex < src->nr_nine) {
-      turn_picture(d, src, arg->SrcSubResourceIndex, false);
-   }
-   if (arg->Flags.Flip) d->front = (struct picture_of){src, arg->SrcSubResourceIndex};
+   if (src && src->turned && sub < src->nr_nine) turn_picture(d, src, sub, false);
+   if (arg->Flags.Flip) d->front = (struct picture_of){src, sub};
    const bool vague = src && !src->turned && src->kind == TEXTURE && !src->attached && util_format_get_blocksize(src->pf) != 4;
-   if (src && !src->turned && !src->shown && d->rt && video(src) && src->nr_info == 1 && (vague || tiled(d, NineResource9(src->nine[0])->resource)))
-      failed("Linear copy", create_linear(d, src, 0, NULL, &src->shown));
-   if (src && src->shown) {
+   const bool whole = src && src->mips == 1 && sub < src->nr_nine; /* One texture for each picture */
+   if (whole && !src->turned && !src->shown[sub] && d->rt && video(src) &&
+       (vague || tiled(d, NineResource9(src->nine[sub])->resource)))
+      failed("Linear copy", create_linear(d, src, sub, NULL, &src->shown[sub]));
+   if (whole && src->shown[sub]) {
       struct pipe_box box;
-      u_box_2d(0, 0, src->info[0].Width, src->info[0].Height, &box);
+      u_box_2d(0, 0, src->info[sub].Width, src->info[sub].Height, &box);
       flush(d); /* The kernel driver may have to hold the copy back, but not the frame */
       const int64_t begin = umd_begin();
-      d->pipe->resource_copy_region(d->pipe, NineResource9(src->shown)->resource, 0, 0, 0, 0,
-                                    NineResource9(src->nine[0])->resource, 0, &box);
-      if (d->rt && src->looked && arg->Flags.Flip) {
+      d->pipe->resource_copy_region(d->pipe, NineResource9(src->shown[sub])->resource, 0, 0, 0, 0,
+                                    NineResource9(src->nine[sub])->resource, 0, &box);
+      if (d->rt && src->attached && arg->Flags.Flip) {
          struct fri915_surface from;
-         if (fri915_screen_surface(d->screen, NineResource9(src->nine[0])->resource, &from))
-            umd_runtime_picture(d->rt, from.handle, from.stride, from.x_tiles, allocation(d, src, arg->SrcSubResourceIndex));
+         if (fri915_screen_surface(d->screen, NineResource9(src->nine[sub])->resource, &from))
+            umd_runtime_picture(d->rt, from.handle, from.stride, from.x_tiles, allocation(d, src, sub));
       }
       umd_end(UMD_COPY, begin);
    }
@@ -2728,9 +2741,9 @@ static HRESULT APIENTRY present(HANDLE h, const D3DDDIARG_PRESENT *arg)
    /* DirectDraw lets Windows fill or copy into the visible surface itself. */
    struct resource *dst = arg->hDstResource;
    if (dst && dst->turned && arg->DstSubResourceIndex < dst->nr_nine) turn_picture(d, dst, arg->DstSubResourceIndex, true);
-   if (d->flips && src && !src->turned && !src->looked && SUCCEEDED(hr) && arg->Flags.Flip &&
-       arg->FlipInterval == D3DDDI_FLIPINTERVAL_IMMEDIATE && d->back_buffers == 1 &&
-       src->kind == TEXTURE && src->attached && src->nr_info == 1)
+   const bool fast = arg->FlipInterval == D3DDDI_FLIPINTERVAL_IMMEDIATE && d->back_buffers == 1;
+   if (d->hides && src && !src->turned && !src->looked && SUCCEEDED(hr) && arg->Flags.Flip && (gen4(d) || fast) &&
+       src->kind == TEXTURE && src->attached && src->nr_info == 1 && !src->shown[0])
       hide_buffer(d, src);
    return failed("Present", hr);
 }
@@ -3163,6 +3176,9 @@ static HRESULT APIENTRY create_device(HANDLE h, D3DDDIARG_CREATEDEVICE *arg)
    d->runtime = arg->hDevice;
    d->cb = *arg->pCallbacks;
    d->flips = arg->Interface == 8 || arg->Interface == 9;
+   /* The desktop composition flips as well, but it mostly redraws small parts of the picture. Copying
+    * all of it would take longer than tiles can save. */
+   d->hides = d->flips && GetModuleHandleW(L"dwm.exe") != GetModuleHandleW(NULL);
    struct i915_transport io = {0};
    if (!a->soft) {
       d->rt = umd_runtime_open(arg->hDevice, arg->pCallbacks, &a->info, &io);

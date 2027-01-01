@@ -381,11 +381,12 @@ static int submit_state(void *ptr, const uint32_t *words, unsigned commands, uns
                         const struct i915_reloc *relocs, unsigned nr_relocs,
                         const i915_handle *handles, const uint8_t *written, unsigned nr_handles)
 {
+   if (!state_words) return submit(ptr, words, commands, relocs, nr_relocs, handles, written, nr_handles);
+   /* A stream that draws does more than copy a picture. */
+   ((struct umd_runtime *)ptr)->picture.Pitch = 0;
    const IGFX_EXEC_TABLES tables = {commands};
-   return state_words ?
-      render(ptr, IGFX_EXEC_STATE_VERSION, words, commands + state_words, relocs, nr_relocs,
-             &tables, sizeof(tables), handles, written, nr_handles) :
-      render(ptr, IGFX_EXEC_VERSION, words, commands, relocs, nr_relocs, NULL, 0, handles, written, nr_handles);
+   return render(ptr, IGFX_EXEC_STATE_VERSION, words, commands + state_words, relocs, nr_relocs,
+                 &tables, sizeof(tables), handles, written, nr_handles);
 }
 
 static int submit_bitstream(void *ptr, const uint32_t *words, unsigned count,
