@@ -127,8 +127,8 @@ struct device {
    struct umd_blender *blender; /* For video, made when needed */
    bool keys, keys_changed; /* Color keys of textures are on, their state is out of date */
    struct decoder *decoders;
-   /* On a turned screen: what the program draws into, and what is visible */
-   struct picture_of { struct resource *r; unsigned sub; } target, front;
+   struct picture_of { struct resource *r; unsigned sub; } target, front; /* Drawn into, and on the screen in fullscreen */
+   bool drew; /* The target has changed since update_visible or present() has seen it */
    struct umd_vsync *vsync; /* If the user wants it for all programs, or for this one */
    /* Shaders and vertex declarations that the runtime has not deleted yet. The Direct3D 8 runtime never
     * deletes some of its declarations. Each of them holds a reference to the device of Nine, which would
@@ -156,7 +156,9 @@ struct resource {
     * the screen gets these, which lie on their side or upside down. One per 2D texture. */
    struct NineUnknown **turned;
    unsigned turn; /* Quarter turns counterclockwise */
-   bool looked; /* hide_buffer has seen it */
+   unsigned looked; /* One bit per 2D texture that hide_buffer has seen */
+   bool drawn; /* With the 3D engine */
+   bool opened; /* A surface that Windows has made. In fullscreen it is the one that GDI draws into. */
    uint8_t *data; /* Buffers */
    /* A buffer whose contents the program throws away continues in other memory, while
     * earlier drawing still reads the old one. "front" is what the program has seen last. */
@@ -1129,13 +1131,17 @@ static HRESULT create_texture(struct device *d, struct resource *r, unsigned ind
  * Each of the two has its own, so a program finds the contents it expects.
  *
  * On Gen 4 all surfaces of a fullscreen program have a twin, because they can be tiled.
- * The back buffers get theirs from create_texture, and the front one gets it here. */
-static void hide_buffer(struct device *d, struct resource *r)
+ * The back buffers get theirs from create_texture, and the front one gets it here.
+ *
+ * DirectDraw programs get all of them here, and only for surfaces that they draw 3D graphics into. Many
+ * others write every pixel themselves, and tiles would only slow that down. Here the visible surface can
+ * change without a flip. See update_visible and fetch_visible. */
+static void hide_buffer(struct device *d, struct resource *r, unsigned sub)
 {
-   const D3DDDI_SURFACEINFO *s = &r->info[0];
+   const D3DDDI_SURFACEINFO *s = &r->info[sub];
    struct NineUnknown *twin = NULL;
-   r->looked = true;
-   if (r->locks[0].transfer || r->locks[0].copy) return;
+   r->looked |= 1u << sub;
+   if (r->locks[sub].transfer || r->locks[sub].copy) return;
    if (FAILED(failed("Hidden buffer", NineTexture9_new(d->nine, s->Width, s->Height, 1, nine_usage(r),
                                                        r->format, D3DPOOL_DEFAULT,
                                                        (struct NineTexture9 **)&twin, NULL)))) {
@@ -1145,12 +1151,12 @@ static void hide_buffer(struct device *d, struct resource *r)
    struct pipe_box box;
    u_box_2d(0, 0, s->Width, s->Height, &box);
    d->pipe->resource_copy_region(d->pipe, NineResource9(twin)->resource, 0, 0, 0, 0,
-                                 NineResource9(r->nine[0])->resource, 0, &box);
-   const bool bound = d->nine->state.rt[0] == (struct NineSurface9 *)surface(r, 0);
+                                 NineResource9(r->nine[sub])->resource, 0, &box);
+   const bool bound = d->target.r == r && d->nine->state.rt[0] == (struct NineSurface9 *)surface(r, d->target.sub);
    unbind(d, r);
-   r->shown[0] = r->nine[0];
-   r->nine[0] = twin;
-   if (bound) set_target(d, surface(r, 0));
+   r->shown[sub] = r->nine[sub];
+   r->nine[sub] = twin;
+   if (bound) set_target(d, surface(r, d->target.sub));
 }
 
 static HRESULT create_yuv(struct device *d, struct resource *r)
@@ -1188,7 +1194,8 @@ static struct resource *new_resource(unsigned nr_info, unsigned nr_nine)
 }
 
 static void turn_picture(struct device *d, struct resource *r, unsigned sub, bool back);
-static void turn_visible(struct device *d, struct resource *r, unsigned sub);
+static void update_visible(struct device *d, struct resource *r, unsigned sub, const RECT *part);
+static void fetch_visible(struct device *d, struct resource *r, unsigned sub, const RECT *part);
 static void show_written(struct device *d, struct resource *r, unsigned sub);
 
 static bool set_turn(struct resource *r, D3DDDI_ROTATION rotation)
@@ -1294,7 +1301,7 @@ static HRESULT APIENTRY open_resource(HANDLE h, D3DDDIARG_OPENRESOURCE *arg)
    if (!r) return E_OUTOFMEMORY;
    r->kind = TEXTURE;
    r->runtime = arg->hResource;
-   r->attached = true;
+   r->attached = r->opened = true;
    r->format = (D3DFORMAT)meta->Format;
    r->pf = d3d9_to_pipe_format_internal(r->format);
    if (r->pf == PIPE_FORMAT_NONE || util_format_get_blocksizebits(r->pf) != meta->BitsPerPixel) {
@@ -1450,6 +1457,7 @@ static HRESULT APIENTRY lock_resource(HANDLE h, D3DDDIARG_LOCK *arg)
       if (busy(d, res)) return D3DERR_WASSTILLDRAWING;
    }
    l->write = !arg->Flags.ReadOnly;
+   if (!arg->Flags.Discard) fetch_visible(d, r, sub, &(RECT){box.x, box.y, box.x + box.width, box.y + box.height});
    box.z += layer;
    l->box = box;
    if (needs_copy(d, r, sub, res)) {
@@ -1516,7 +1524,8 @@ static HRESULT APIENTRY unlock_resource(HANDLE h, const D3DDDIARG_UNLOCK *arg)
       l->copy = NULL;
    }
    if (l->write) {
-      turn_visible(d, r, arg->SubResourceIndex);
+      const struct pipe_box *b = &l->box;
+      update_visible(d, r, arg->SubResourceIndex, &(RECT){b->x, b->y, b->x + b->width, b->y + b->height});
       show_written(d, r, arg->SubResourceIndex);
    }
    return S_OK;
@@ -1739,10 +1748,54 @@ static void turn_picture(struct device *d, struct resource *r, unsigned sub, boo
                                                      umd_blender_turn(d->blender, &other, &upright, r->turn));
 }
 
-/* The program may have drawn into something that is on the screen already. */
-static void turn_visible(struct device *d, struct resource *r, unsigned sub)
+/* Copies between a surface of Windows and its twin, see hide_buffer. Without a part it copies everything. */
+static void copy_twin(struct device *d, struct resource *r, unsigned sub, const RECT *part, bool back)
 {
-   if (r && r->turned && r == d->front.r && sub == d->front.sub) turn_picture(d, r, sub, false);
+   struct pipe_resource *hidden = NineResource9(r->nine[sub])->resource;
+   struct pipe_resource *shown = NineResource9(r->shown[sub])->resource;
+   const RECT all = {0, 0, r->info[sub].Width, r->info[sub].Height};
+   struct pipe_box box;
+   if (!part) part = &all;
+   u_box_2d(part->left, part->top, part->right - part->left, part->bottom - part->top, &box);
+   d->pipe->resource_copy_region(d->pipe, back ? hidden : shown, 0, box.x, box.y, 0, back ? shown : hidden, 0, &box);
+}
+
+static bool on_screen(const struct device *d, const struct resource *r, unsigned sub)
+{
+   return r && r == d->front.r && sub == d->front.sub && sub < r->nr_nine;
+}
+
+/* The program may have drawn into something that is on the screen already. Nothing else announces that, so
+ * the picture on the screen has to follow at once. The part is what has changed, or NULL for everything.
+ *
+ * GDI may have drawn into the rest, but only if the surface is its own. The kernel driver may have left out
+ * the last copy to any other one, see present(). That one needs all of the picture. */
+static void update_visible(struct device *d, struct resource *r, unsigned sub, const RECT *part)
+{
+   if (!on_screen(d, r, sub)) return;
+   if (r->turned) turn_picture(d, r, sub, false);
+   if (d->flips || !r->shown[sub]) return; /* Only DirectDraw lets a program change the visible surface. */
+   flush(d); /* Alone in its command stream, so that the kernel driver can tell what it does */
+   copy_twin(d, r, sub, r->opened ? part : NULL, false);
+   flush(d);
+}
+
+/* The program is about to read a part of the visible surface, or to draw into it. Dialogs of GDI and other
+ * DirectDraw objects draw into the surface of GDI without telling us, and Windows does fills there by
+ * itself. So take the pixels from that surface. A turned picture always comes and goes as a whole. */
+static void fetch_visible(struct device *d, struct resource *r, unsigned sub, const RECT *part)
+{
+   if (d->flips || !on_screen(d, r, sub) || !r->opened) return;
+   if (d->drew && r == d->target.r && sub == d->target.sub) return; /* That is newer */
+   if (r->turned) turn_picture(d, r, sub, true);
+   else if (r->shown[sub]) copy_twin(d, r, sub, part, true);
+}
+
+/* What the 3D engine has drawn becomes visible when the runtime asks for it or when the target changes. */
+static void update_target(struct device *d)
+{
+   if (d->drew) update_visible(d, d->target.r, d->target.sub, NULL);
+   d->drew = false;
 }
 
 /* The kernel driver scales the visible picture again when the GPU has drawn into it, but
@@ -1813,6 +1866,8 @@ static HRESULT APIENTRY blt(HANDLE h, const D3DDDIARG_BLT *arg)
    const bool hard = arg->Flags.SrcColorKey || arg->Flags.DstColorKey || (arg->Flags.Rotate && !src->turn && !dst->turn);
    const bool mirrored = arg->Flags.MirrorLeftRight || arg->Flags.MirrorUpDown;
    HRESULT hr = S_OK;
+   fetch_visible(d, src, arg->SrcSubResourceIndex, s);
+   if (hard || dst->turned) fetch_visible(d, dst, arg->DstSubResourceIndex, t); /* Some of its pixels stay */
    if (src->kind == YUV || dst->kind == YUV) {
       hr = blt_yuv(d, arg);
    } else if (sw == dw && sh == dh && src->pf == dst->pf && !mirrored && !hard) {
@@ -1847,7 +1902,7 @@ static HRESULT APIENTRY blt(HANDLE h, const D3DDDIARG_BLT *arg)
    }
    /* Other programs may look at the result next. */
    if (dst->attached || arg->Flags.EndPresentToDwm) flush(d);
-   turn_visible(d, dst, arg->DstSubResourceIndex);
+   update_visible(d, dst, arg->DstSubResourceIndex, t);
    return failed("Blt", hr);
 }
 
@@ -1924,6 +1979,7 @@ static HRESULT APIENTRY color_fill(HANDLE h, const D3DDDIARG_COLORFILL *arg)
    TRACE("ColorFill %p.%u %08lx", r, arg->SubResourceIndex, arg->Color);
    if (arg->SubResourceIndex >= r->nr_info) return E_INVALIDARG;
    if (w <= 0 || ht <= 0) return S_OK;
+   if (r->turned) fetch_visible(d, r, arg->SubResourceIndex, t);
    if (r->kind == YUV) {
       flush(d);
       const struct umd_pixels to = map_yuv(r, arg->SubResourceIndex, true);
@@ -1939,7 +1995,7 @@ static HRESULT APIENTRY color_fill(HANDLE h, const D3DDDIARG_COLORFILL *arg)
       struct pipe_surface s = {.format = res->format, .level = level, .first_layer = layer, .last_layer = layer, .texture = res};
       d->pipe->clear_render_target(d->pipe, &s, &color, t->left, t->top, w, ht, false);
       if (r->attached || arg->Flags.PresentToDwm) flush(d);
-      turn_visible(d, r, arg->SubResourceIndex);
+      update_visible(d, r, arg->SubResourceIndex, t);
       return S_OK;
    }
    union util_color uc;
@@ -2110,6 +2166,8 @@ static HRESULT APIENTRY set_render_target(HANDLE h, const D3DDDIARG_SETRENDERTAR
    if (arg->RenderTargetIndex)
       return failed("SetRenderTarget", NineDevice9_SetRenderTarget(d->nine, arg->RenderTargetIndex,
                                                                    r ? surface(r, arg->SubResourceIndex) : NULL));
+   update_target(d);
+   fetch_visible(d, r, arg->SubResourceIndex, NULL); /* All of it goes back to the screen after the drawing. */
    d->target = (struct picture_of){r, arg->SubResourceIndex};
    set_target(d, r ? surface(r, arg->SubResourceIndex) : NULL);
    return S_OK;
@@ -2163,6 +2221,7 @@ static HRESULT APIENTRY clear(HANDLE h, const D3DDDIARG_CLEAR *arg, UINT count, 
    struct device *d = h;
    TRACE("Clear flags %x color %08x z %f, %u rects", arg->Flags, arg->FillColor, arg->FillDepth, count);
    if (!count && !(arg->Flags & D3DCLEAR_COMPUTERECTS)) return S_OK;
+   d->drew = true;
    return failed("Clear", NineDevice9_Clear(d->nine, count, count ? (const D3DRECT *)rects : NULL,
                                             arg->Flags & 7, arg->FillColor, arg->FillDepth,
                                             arg->FillStencil));
@@ -2525,11 +2584,18 @@ static void detach(struct device *d, bool indices)
    if (indices) NineDevice9_SetIndices(d->nine, NULL);
 }
 
+static void note_drawing(struct device *d)
+{
+   d->drew = true;
+   if (d->target.r) d->target.r->drawn = true;
+}
+
 static HRESULT APIENTRY draw_primitive(HANDLE h, const D3DDDIARG_DRAWPRIMITIVE *arg, const UINT *flags)
 {
    struct device *d = h;
    TRACE("DrawPrimitive type %d start %u count %u", arg->PrimitiveType, arg->VStart, arg->PrimitiveCount);
    const int64_t begin = umd_begin();
+   note_drawing(d);
    if (d->keys_changed) update_keys(d);
    show_buffers(d, arg->VStart, corners(arg->PrimitiveType, arg->PrimitiveCount), 0, 0);
    HRESULT hr = attach_streams(d, arg->VStart, arg->VStart + corners(arg->PrimitiveType, arg->PrimitiveCount));
@@ -2571,6 +2637,7 @@ static HRESULT draw_indexed(struct device *d, const D3DDDIARG_DRAWINDEXEDPRIMITI
                             const void *indices, unsigned size)
 {
    const int64_t begin = umd_begin();
+   note_drawing(d);
    if (d->keys_changed) update_keys(d);
    unsigned start = arg->StartIndex;
    const unsigned count = corners(arg->PrimitiveType, arg->PrimitiveCount);
@@ -2679,7 +2746,7 @@ static HRESULT APIENTRY flush_device(HANDLE h)
    struct device *d = h;
    TRACE("Flush");
    flush(d);
-   turn_visible(d, d->target.r, d->target.sub);
+   update_target(d);
    return S_OK;
 }
 
@@ -2704,19 +2771,19 @@ static HRESULT APIENTRY present(HANDLE h, const D3DDDIARG_PRESENT *arg)
    /* The kernel needs to know the real format, and a texture of ours is described as 32 bits. */
    if (src && src->turned && sub < src->nr_nine) turn_picture(d, src, sub, false);
    if (arg->Flags.Flip) d->front = (struct picture_of){src, sub};
+   if (src == d->target.r && sub == d->target.sub) d->drew = false;
    const bool vague = src && !src->turned && src->kind == TEXTURE && !src->attached && util_format_get_blocksize(src->pf) != 4;
    const bool whole = src && src->mips == 1 && sub < src->nr_nine; /* One texture for each picture */
    if (whole && !src->turned && !src->shown[sub] && d->rt && video(src) &&
        (vague || tiled(d, NineResource9(src->nine[sub])->resource)))
       failed("Linear copy", create_linear(d, src, sub, NULL, &src->shown[sub]));
    if (whole && src->shown[sub]) {
-      struct pipe_box box;
-      u_box_2d(0, 0, src->info[sub].Width, src->info[sub].Height, &box);
       flush(d); /* The kernel driver may have to hold the copy back, but not the frame */
       const int64_t begin = umd_begin();
-      d->pipe->resource_copy_region(d->pipe, NineResource9(src->shown[sub])->resource, 0, 0, 0, 0,
-                                    NineResource9(src->nine[sub])->resource, 0, &box);
-      if (d->rt && src->attached && arg->Flags.Flip) {
+      copy_twin(d, src, sub, NULL, false);
+      /* The kernel driver may leave this copy out, but then the surface of Windows has an old picture.
+       * That must not happen to the one that GDI draws into, and only DirectDraw programs mix both. */
+      if (d->rt && src->attached && arg->Flags.Flip && (d->flips || !src->opened)) {
          struct fri915_surface from;
          if (fri915_screen_surface(d->screen, NineResource9(src->nine[sub])->resource, &from))
             umd_runtime_picture(d->rt, from.handle, from.stride, from.x_tiles, allocation(d, src, sub));
@@ -2725,6 +2792,11 @@ static HRESULT APIENTRY present(HANDLE h, const D3DDDIARG_PRESENT *arg)
    }
    d->pipe->flush(d->pipe, NULL, PIPE_FLUSH_END_OF_FRAME);
    if (d->rt) umd_runtime_picture(d->rt, 0, 0, false, 0);
+   /* DirectDraw lets Windows fill or copy into the visible surface itself. That surface may still have an old
+    * picture. The one of GDI never has, and what GDI has drawn there must stay. If it is the destination, the
+    * runtime may not even name it, see fetch_visible. */
+   struct resource *dst = arg->hDstResource;
+   if (dst && !dst->opened && !dst->turned) update_visible(d, dst, arg->DstSubResourceIndex, NULL);
    if (!d->rt) return S_OK;
    D3DDDICB_PRESENT p = {0};
    p.hSrcAllocation = allocation(d, arg->hSrcResource, arg->SrcSubResourceIndex);
@@ -2738,13 +2810,14 @@ static HRESULT APIENTRY present(HANDLE h, const D3DDDIARG_PRESENT *arg)
    umd_runtime_leave(d->rt);
    umd_end(UMD_PRESENT, begin);
    umd_frame();
-   /* DirectDraw lets Windows fill or copy into the visible surface itself. */
-   struct resource *dst = arg->hDstResource;
    if (dst && dst->turned && arg->DstSubResourceIndex < dst->nr_nine) turn_picture(d, dst, arg->DstSubResourceIndex, true);
+   if (dst && arg->DstSubResourceIndex < dst->nr_nine && dst->shown[arg->DstSubResourceIndex])
+      copy_twin(d, dst, arg->DstSubResourceIndex, NULL, true);
    const bool fast = arg->FlipInterval == D3DDDI_FLIPINTERVAL_IMMEDIATE && d->back_buffers == 1;
-   if (d->hides && src && !src->turned && !src->looked && SUCCEEDED(hr) && arg->Flags.Flip && (gen4(d) || fast) &&
-       src->kind == TEXTURE && src->attached && src->nr_info == 1 && !src->shown[0])
-      hide_buffer(d, src);
+   const bool wanted = d->hides ? gen4(d) || fast : gen4(d) && !d->flips && src && src->drawn;
+   if (wanted && whole && !src->turned && !(src->looked & 1u << sub) && SUCCEEDED(hr) && arg->Flags.Flip &&
+       src->kind == TEXTURE && src->attached && sub < 32 && !src->shown[sub])
+      hide_buffer(d, src, sub);
    return failed("Present", hr);
 }
 
