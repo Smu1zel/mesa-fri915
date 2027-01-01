@@ -284,6 +284,14 @@ crocus_blorp_exec(struct blorp_batch *blorp_batch,
    struct crocus_context *ice = blorp_batch->blorp->driver_ctx;
    struct crocus_batch *batch = blorp_batch->driver_batch;
 
+   struct crocus_bo *const bos[] = {
+      params->src.enabled ? params->src.addr.buffer : NULL,
+      params->dst.enabled ? params->dst.addr.buffer : NULL,
+      params->depth.enabled ? params->depth.addr.buffer : NULL,
+      params->stencil.enabled ? params->stencil.addr.buffer : NULL,
+   };
+   crocus_batch_make_room(batch, bos, ARRAY_SIZE(bos));
+
    /* Flush the sampler and render caches.  We definitely need to flush the
     * sampler cache so that we get updated contents from the render cache for
     * the glBlitFramebuffer() source.  Also, we are sometimes warned in the

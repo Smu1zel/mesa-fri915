@@ -594,7 +594,9 @@ crocus_batch_free(struct crocus_batch *batch)
  * then flush.  This should only be called between draws.
  *
  * The kernel has to bind all buffers of a batch at the same time and refuses
- * to run it when they do not fit, so flush as well before that happens.
+ * to run it when they do not fit, so flush as well before that happens.  This
+ * only looks at the buffers that are already part of the batch, see
+ * crocus_batch_make_room() for those of the next operation.
  */
 void
 crocus_batch_maybe_flush(struct crocus_batch *batch, unsigned estimate)
@@ -604,6 +606,42 @@ crocus_batch_maybe_flush(struct crocus_batch *batch, unsigned estimate)
        batch->aperture_space > batch->screen->aperture_threshold) {
       crocus_batch_flush(batch);
    }
+}
+
+/**
+ * Flush if the batch would use too much of the aperture with the given
+ * buffers added to it.  Entries may be NULL and may repeat.
+ *
+ * One operation can read many large textures.  Without this, a batch that is
+ * just below the threshold could end up with nearly twice as much, and the
+ * kernel would refuse it.  Like crocus_batch_maybe_flush(), this should only
+ * be called between draws.
+ */
+void
+crocus_batch_make_room(struct crocus_batch *batch,
+                       struct crocus_bo *const *bos, unsigned count)
+{
+   const uint64_t threshold = batch->screen->aperture_threshold;
+   uint64_t space = batch->aperture_space;
+
+   /* Nearly all operations end here, without a search for each buffer. */
+   for (unsigned i = 0; i < count; i++)
+      space += bos[i] ? bos[i]->size : 0;
+   if (space <= threshold)
+      return;
+
+   space = batch->aperture_space;
+   for (unsigned i = 0; i < count; i++) {
+      bool known = !bos[i] || crocus_batch_references(batch, bos[i]);
+      for (unsigned j = 0; j < i && !known; j++)
+         known = bos[j] == bos[i];
+      if (!known)
+         space += bos[i]->size;
+   }
+
+   /* If nothing is new, a flush would only bring the same buffers back. */
+   if (space > threshold && space > batch->aperture_space)
+      crocus_batch_flush(batch);
 }
 
 /**

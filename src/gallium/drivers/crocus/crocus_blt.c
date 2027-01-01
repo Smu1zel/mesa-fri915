@@ -318,6 +318,9 @@ static bool crocus_emit_blt(struct crocus_batch *batch,
     */
    const uint32_t max_chunk_size = 16384;
 
+   struct crocus_bo *const bos[] = { src->bo, dst->bo };
+   crocus_batch_make_room(batch, bos, ARRAY_SIZE(bos));
+
    /* What was drawn just now may still be in the render cache. */
    crocus_emit_mi_flush(batch);
 

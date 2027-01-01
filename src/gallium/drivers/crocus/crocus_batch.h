@@ -187,6 +187,8 @@ void crocus_init_batch(struct crocus_context *ctx,
                        int priority);
 void crocus_batch_free(struct crocus_batch *batch);
 void crocus_batch_maybe_flush(struct crocus_batch *batch, unsigned estimate);
+void crocus_batch_make_room(struct crocus_batch *batch,
+                            struct crocus_bo *const *bos, unsigned count);
 
 void _crocus_batch_flush(struct crocus_batch *batch, const char *file, int line);
 #define crocus_batch_flush(batch) _crocus_batch_flush((batch), __FILE__, __LINE__)

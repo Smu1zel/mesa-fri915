@@ -263,6 +263,88 @@ crocus_update_draw_parameters(struct crocus_context *ice,
    }
 }
 
+/**
+ * Flush if the buffers of the next draw do not fit into the batch anymore.
+ *
+ * This counts everything that can be large.  The buffers with shaders, state,
+ * and uploaded constants are small, and the threshold leaves room for them.
+ */
+static void
+crocus_make_room_for_draw(struct crocus_context *ice,
+                          struct crocus_batch *batch,
+                          const struct pipe_draw_info *draw)
+{
+   struct crocus_bo *bos[256];
+   unsigned count = 0;
+
+   /* The batch already has the buffers of any state that is not dirty, and a
+    * new batch makes all state dirty.  Programs often repeat a draw without
+    * any change, so leave early then.
+    */
+   const bool indexed = draw->index_size && !draw->has_user_indices;
+   if (!(ice->state.dirty & (CROCUS_DIRTY_VERTEX_BUFFERS |
+                             CROCUS_DIRTY_DEPTH_BUFFER)) &&
+       !(ice->state.stage_dirty & CROCUS_ALL_STAGE_DIRTY_BINDINGS &
+         ~CROCUS_STAGE_DIRTY_BINDINGS_CS) &&
+       (!indexed || ice->state.index_buffer.res == draw->index.resource))
+      return;
+
+#define ADD_RESOURCE(resource)                                       \
+   do {                                                              \
+      struct pipe_resource *_res = (struct pipe_resource *)(resource); \
+      if (_res && count < ARRAY_SIZE(bos))                           \
+         bos[count++] = crocus_resource_bo(_res);                    \
+   } while (0)
+
+   if (ice->state.dirty & CROCUS_DIRTY_VERTEX_BUFFERS) {
+      u_foreach_bit(i, ice->state.bound_vertex_buffers) {
+         if (!ice->state.vertex_buffers[i].is_user_buffer)
+            ADD_RESOURCE(ice->state.vertex_buffers[i].buffer.resource);
+      }
+   }
+
+   if (indexed)
+      ADD_RESOURCE(draw->index.resource);
+
+   if ((ice->state.dirty & CROCUS_DIRTY_DEPTH_BUFFER) && ice->state.fb_zsbuf) {
+      struct pipe_resource *zs = ice->state.fb_zsbuf->texture;
+      ADD_RESOURCE(zs);
+      ADD_RESOURCE(_crocus_resource_get_separate_stencil(zs));
+      if (count < ARRAY_SIZE(bos))
+         bos[count++] = ((struct crocus_resource *)zs)->aux.bo;
+   }
+
+   if (ice->state.stage_dirty & CROCUS_STAGE_DIRTY_BINDINGS_FS) {
+      for (unsigned i = 0; i < ice->state.framebuffer.nr_cbufs; i++) {
+         if (ice->state.fb_cbufs[i])
+            ADD_RESOURCE(ice->state.fb_cbufs[i]->texture);
+      }
+   }
+
+   for (mesa_shader_stage stage = 0; stage < MESA_SHADER_COMPUTE; stage++) {
+      if (!ice->shaders.prog[stage] ||
+          !(ice->state.stage_dirty & (CROCUS_STAGE_DIRTY_BINDINGS_VS << stage)))
+         continue;
+
+      const struct crocus_shader_state *shs = &ice->state.shaders[stage];
+      const struct shader_info *info = crocus_get_shader_info(ice, stage);
+
+      if (info) {
+         u_foreach_bit(i, shs->bound_sampler_views & info->textures_used[0])
+            ADD_RESOURCE(shs->textures[i]->res);
+      }
+      u_foreach_bit(i, shs->bound_cbufs)
+         ADD_RESOURCE(shs->constbufs[i].buffer);
+      u_foreach_bit(i, shs->bound_ssbos)
+         ADD_RESOURCE(shs->ssbo[i].buffer);
+      u_foreach_bit(i, shs->bound_image_views)
+         ADD_RESOURCE(shs->image[i].base.resource);
+   }
+#undef ADD_RESOURCE
+
+   crocus_batch_make_room(batch, bos, count);
+}
+
 static void
 crocus_indirect_draw_vbo(struct crocus_context *ice,
                          const struct pipe_draw_info *dinfo,
@@ -287,6 +369,7 @@ crocus_indirect_draw_vbo(struct crocus_context *ice,
 
    for (int i = 0; i < indirect.draw_count; i++) {
       crocus_batch_maybe_flush(batch, 1500);
+      crocus_make_room_for_draw(ice, batch, &info);
       crocus_require_statebuffer_space(batch, 2400);
 
       if (ice->state.vs_uses_draw_params ||
@@ -323,6 +406,7 @@ crocus_simple_draw_vbo(struct crocus_context *ice,
    struct crocus_screen *screen = batch->screen;
 
    crocus_batch_maybe_flush(batch, 1500);
+   crocus_make_room_for_draw(ice, batch, draw);
    crocus_require_statebuffer_space(batch, 2400);
 
    if (ice->state.counting_paused)
