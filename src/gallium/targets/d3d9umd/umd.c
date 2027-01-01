@@ -2434,17 +2434,48 @@ static HRESULT APIENTRY draw_primitive(HANDLE h, const D3DDDIARG_DRAWPRIMITIVE *
    return failed("DrawPrimitive", hr);
 }
 
+/* Limits the vertices of a draw to those that its indices use. For Direct3D 7 and older, the runtime
+ * reports the vertices of all draws that it has collected, counted from the first vertex of this one.
+ * Copying as many would read past the end of the application's memory. */
+static void used_vertices(const void *indices, unsigned size, unsigned count, unsigned *first, unsigned *vertices)
+{
+   unsigned low = ~0u, high = 0;
+   if (size == 2) {
+      for (unsigned i = 0; i < count; i++) {
+         const unsigned index = ((const uint16_t *)indices)[i];
+         low = MIN2(low, index);
+         high = MAX2(high, index);
+      }
+   } else {
+      for (unsigned i = 0; i < count; i++) {
+         const unsigned index = ((const uint32_t *)indices)[i];
+         low = MIN2(low, index);
+         high = MAX2(high, index);
+      }
+   }
+   /* An index outside of the reported range is an error of the application. */
+   low = MAX2(low, *first);
+   high = MIN2(high, *first + *vertices - 1);
+   if (!count || !*vertices || low > high) return;
+   *first = low;
+   *vertices = high - low + 1;
+}
+
 static HRESULT draw_indexed(struct device *d, const D3DDDIARG_DRAWINDEXEDPRIMITIVE *arg,
                             const void *indices, unsigned size)
 {
    const int64_t begin = umd_begin();
    if (d->keys_changed) update_keys(d);
    unsigned start = arg->StartIndex;
-   show_buffers(d, (int64_t)arg->BaseVertexIndex + arg->MinIndex, arg->NumVertices, start,
-                indices ? 0 : corners(arg->PrimitiveType, arg->PrimitiveCount));
-   HRESULT hr = attach_streams(d, arg->BaseVertexIndex + arg->MinIndex, arg->BaseVertexIndex + arg->MinIndex + arg->NumVertices);
+   const unsigned count = corners(arg->PrimitiveType, arg->PrimitiveCount);
+   unsigned first = arg->MinIndex, vertices = arg->NumVertices;
+   if (indices && (gen4(d) || d->um[0].data))
+      used_vertices((const uint8_t *)indices + start * size, size, count, &first, &vertices);
+   show_buffers(d, (int64_t)arg->BaseVertexIndex + first, vertices, start, indices ? 0 : count);
+   first += arg->BaseVertexIndex;
+   HRESULT hr = attach_streams(d, first, first + vertices);
    if (SUCCEEDED(hr) && indices)
-      hr = attach_indices(d, indices, size, &start, corners(arg->PrimitiveType, arg->PrimitiveCount));
+      hr = attach_indices(d, indices, size, &start, count);
    if (SUCCEEDED(hr))
       hr = NineDevice9_DrawIndexedPrimitive(d->nine, arg->PrimitiveType, arg->BaseVertexIndex,
                                             arg->MinIndex, arg->NumVertices, start,
