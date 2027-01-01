@@ -640,10 +640,15 @@ crocus_clear(struct pipe_context *ctx,
 
    if (buffers & PIPE_CLEAR_DEPTHSTENCIL) {
       if (devinfo->ver < 6) {
+         /* Here the depth buffer is cleared by drawing a rectangle, which can
+          * write the colors as well. That takes little more time than either of
+          * them, and programs usually clear both.
+          */
          crocus_blitter_begin(ice, CROCUS_SAVE_FRAGMENT_STATE, true);
          util_blitter_clear(ice->blitter, cso_fb->width, cso_fb->height,
                             util_framebuffer_get_num_layers(cso_fb),
-                            buffers & PIPE_CLEAR_DEPTHSTENCIL, p_color, depth, stencil, false);
+                            buffers, p_color, depth, stencil, false);
+         buffers = 0;
       } else {
          const struct pipe_surface *psurf = &cso_fb->zsbuf;
          box.depth = psurf->last_layer - psurf->first_layer + 1;
