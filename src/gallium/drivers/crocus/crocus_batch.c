@@ -592,12 +592,16 @@ crocus_batch_free(struct crocus_batch *batch)
 /**
  * If we've chained to a secondary batch, or are getting near to the end,
  * then flush.  This should only be called between draws.
+ *
+ * The kernel has to bind all buffers of a batch at the same time and refuses
+ * to run it when they do not fit, so flush as well before that happens.
  */
 void
 crocus_batch_maybe_flush(struct crocus_batch *batch, unsigned estimate)
 {
    if (batch->command.bo != batch->exec_bos[0] ||
-       crocus_batch_bytes_used(batch) + estimate >= BATCH_SZ) {
+       crocus_batch_bytes_used(batch) + estimate >= BATCH_SZ ||
+       batch->aperture_space > batch->screen->aperture_threshold) {
       crocus_batch_flush(batch);
    }
 }
