@@ -1171,6 +1171,8 @@ crocus_vs_outputs_written(struct crocus_context *ice,
             outputs_written |= BITFIELD64_BIT(VARYING_SLOT_TEX0 + i);
       }
 
+      outputs_written &= ~key->unread_outputs;
+
       /* if back colors are written, allocate slots for front colors too */
       if (outputs_written & VARYING_BIT_BFC0)
          outputs_written |= VARYING_BIT_COL0;
@@ -1211,6 +1213,78 @@ crocus_lower_default_edgeflags(struct nir_shader *nir)
 }
 
 /**
+ * The varyings that the vertex shader need not write for this fragment shader.
+ * Anything that fixed functions may use is left alone.
+ */
+static uint64_t
+unread_vs_outputs(const struct shader_info *vs, const struct shader_info *fs)
+{
+   const uint64_t plain = VARYING_BIT_COL0 | VARYING_BIT_COL1 |
+                          VARYING_BIT_FOGC | VARYING_BITS_TEX_ANY |
+                          BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32);
+   uint64_t unread = plain & ~fs->inputs_read;
+
+   /* The SF thread turns back colors into front colors. */
+   if (unread & VARYING_BIT_COL0)
+      unread |= VARYING_BIT_BFC0;
+   if (unread & VARYING_BIT_COL1)
+      unread |= VARYING_BIT_BFC1;
+
+   /* Fewer different keys mean fewer variants.  Texture coordinates may
+    * appear without the shader, see crocus_vs_outputs_written().
+    */
+   return unread & (vs->outputs_written | VARYING_BITS_TEX_ANY);
+}
+
+static bool
+remove_unread_store(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
+{
+   if (intrin->intrinsic != nir_intrinsic_store_deref)
+      return false;
+
+   const nir_variable *var = nir_intrinsic_get_var(intrin, 0);
+   if (!var || var->data.mode != nir_var_shader_out ||
+       var->data.location != NUM_TOTAL_VARYING_SLOTS)
+      return false;
+
+   nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
+   nir_instr_remove(&intrin->instr);
+   nir_deref_instr_remove_if_unused(deref);
+   return true;
+}
+
+/**
+ * Removes the outputs in the mask.  The code for them goes away later, when
+ * the compiler looks for dead code.
+ */
+static bool
+crocus_remove_outputs(nir_shader *nir, uint64_t unread)
+{
+   bool progress = false;
+
+   nir_foreach_shader_out_variable_safe(var, nir) {
+      const unsigned slots = glsl_count_attribute_slots(var->type, false);
+      if (var->data.location < 0 || var->data.location + slots > 64)
+         continue;
+
+      const uint64_t bits = BITFIELD64_RANGE(var->data.location, slots);
+      if (bits & ~unread)
+         continue;
+
+      nir->info.outputs_written &= ~bits;
+      var->data.location = NUM_TOTAL_VARYING_SLOTS;
+      exec_node_remove(&var->node);
+      progress = true;
+   }
+
+   if (!progress)
+      return false;
+
+   return nir_shader_intrinsics_pass(nir, remove_unread_store,
+                                     nir_metadata_control_flow, NULL);
+}
+
+/**
  * Compile a vertex shader, and upload the assembly.
  */
 static struct crocus_compiled_shader *
@@ -1246,6 +1320,9 @@ crocus_compile_vs(struct crocus_context *ice,
 
    if (key->clamp_pointsize)
       nir_lower_point_size(nir, 1.0, 255.0);
+
+   if (key->unread_outputs)
+      crocus_remove_outputs(nir, key->unread_outputs);
 
    prog_data->use_alt_mode = nir->info.use_legacy_math_rules;
 
@@ -1344,6 +1421,11 @@ crocus_update_compiled_vs(struct crocus_context *ice)
       crocus_populate_sampler_prog_key_data(ice, devinfo, MESA_SHADER_VERTEX, ish,
                                             ish->nir->info.uses_texture_gather, &key.base.tex);
    screen->vtbl.populate_vs_key(ice, &ish->nir->info, last_vue_stage(ice), &key);
+
+   if (devinfo->ver < 6)
+      key.unread_outputs =
+         unread_vs_outputs(&ish->nir->info,
+                           crocus_get_shader_info(ice, MESA_SHADER_FRAGMENT));
 
    struct crocus_compiled_shader *old = ice->shaders.prog[CROCUS_CACHE_VS];
    struct crocus_compiled_shader *shader =
@@ -3196,6 +3278,13 @@ crocus_bind_fs_state(struct pipe_context *ctx, void *state)
 
    if (devinfo->ver == 8)
       ice->state.dirty |= CROCUS_DIRTY_GEN8_PMA_FIX;
+
+   /* The vertex shader leaves out what the fragment shader does not read. */
+   if (devinfo->ver < 6 && new_ish &&
+       (!old_ish || old_ish->nir->info.inputs_read !=
+                    new_ish->nir->info.inputs_read))
+      ice->state.stage_dirty |= CROCUS_STAGE_DIRTY_UNCOMPILED_VS;
+
    bind_shader_state((void *) ctx, state, MESA_SHADER_FRAGMENT);
 }
 

@@ -261,6 +261,15 @@ struct elk_vs_prog_key {
    struct elk_base_prog_key base;
 
    /**
+    * For pre-Gfx6 hardware, the varyings that the fragment shader does not
+    * read.  The SF thread passes on everything in the VUE, and every fragment
+    * shader thread receives all of it.
+    *
+    * This field is not consumed by the back-end compiler.
+    */
+   uint64_t unread_outputs;
+
+   /**
     * Per-attribute workaround flags
     *
     * For each attribute, a combination of ELK_ATTRIB_WA_*.
@@ -299,6 +308,7 @@ struct elk_vs_prog_key {
    unsigned nr_userclip_plane_consts:4;
 
    uint32_t padding: 17;
+   uint32_t padding2;
 };
 
 /** The program key for Tessellation Control Shaders. */

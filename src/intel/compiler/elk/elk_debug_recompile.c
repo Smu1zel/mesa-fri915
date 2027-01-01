@@ -83,6 +83,7 @@ debug_vs_recompile(const struct elk_compiler *c, void *log,
    found |= check("copy edgeflag", copy_edgeflag);
    found |= check("pointcoord replace", point_coord_replace);
    found |= check("vertex color clamping", clamp_vertex_color);
+   found |= check("outputs that are not read", unread_outputs);
 
    if (!found) {
       elk_shader_perf_log(c, log, "  something else\n");
