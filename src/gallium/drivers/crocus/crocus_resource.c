@@ -1737,7 +1737,11 @@ crocus_transfer_flush_region(struct pipe_context *ctx,
          if (!batch->command.bo)
             continue;
          if (batch->contains_draw || batch->cache.render->entries) {
-            crocus_batch_maybe_flush(batch, 24);
+            /* This may run in the middle of a draw that uploads its vertices or
+             * indices. Its state is in this batch already, so only flush if the
+             * command itself does not fit.
+             */
+            crocus_require_command_space(batch, 24);
             crocus_emit_pipe_control_flush(batch,
                                            "cache history: transfer flush",
                                            history_flush);
