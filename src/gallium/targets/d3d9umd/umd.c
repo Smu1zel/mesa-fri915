@@ -170,6 +170,8 @@ struct resource {
    struct range written[COPIES], locked;
    unsigned holds, shown_copy;
    bool fresh; /* The GPU needs nothing of what it has */
+   struct range ready; /* What the GPU already has of "written", see needed_part */
+   unsigned parts; /* Uploads of such parts since the program has written something */
    /* What the buffer of the GPU contains, for buffers that the runtime draws from while it holds them.
     * Only the drawing thread uses these. */
    uint8_t *sent_data;
@@ -822,6 +824,15 @@ static void add_range(struct range *to, struct range r)
    *to = to->end ? (struct range){MIN2(to->begin, r.begin), MAX2(to->end, r.end)} : r;
 }
 
+/* Notes that the program has written to a copy. The caller holds the gate. */
+static void add_written(struct resource *r, unsigned copy, struct range w)
+{
+   add_range(&r->written[copy], w);
+   if (copy != r->current) return;
+   if (w.begin < r->ready.end && w.end > r->ready.begin) r->ready = (struct range){0, 0};
+   r->parts = 0;
+}
+
 static struct range locked_range(const struct resource *r, bool valid, D3DDDIRANGE range)
 {
    const unsigned bytes = r->info[0].Width * MAX2(r->info[0].Height, 1);
@@ -848,6 +859,29 @@ static struct range unsent(const struct resource *r, struct range w)
    return w;
 }
 
+/* Some programs lock all of a large index buffer for every few triangles that they add, and do not
+ * say where they write. Unigine Valley does so 200 times per frame with a buffer of 4 MB. This returns
+ * only the part of it that the draw uses, and leaves the rest for later. If a few parts follow without
+ * a change, the program draws from everywhere in the buffer, and the rest is sent at once. Vertex
+ * buffers do not take part, because programs may name too few vertices. The caller holds the gate. */
+static struct range needed_part(struct resource *r, struct range used)
+{
+   enum { SMALL = 64 * 1024, PARTS = 16 };
+   const struct range w = r->written[r->current], had = r->ready;
+   struct range part = {MAX2(w.begin, used.begin), MIN2(w.end, used.end)};
+   if (part.begin >= part.end || (part.begin >= had.begin && part.end <= had.end)) return (struct range){0, 0};
+   if (had.end) { /* Without a gap, a single range describes all that the GPU has. */
+      if (part.begin >= had.begin) part.begin = had.end;
+      else if (part.end <= had.end) part.end = had.begin;
+   }
+   if (w.end - w.begin <= SMALL || part.end - part.begin > (w.end - w.begin) / 4 || ++r->parts > PARTS) {
+      r->written[r->current] = r->ready = (struct range){0, 0};
+      return w;
+   }
+   add_range(&r->ready, part);
+   return part;
+}
+
 /* Gives a buffer of Gen 4 what the program has written since the last draw. The runtime also draws
  * from buffers that it has still locked, then only the part that the draw uses is sure to be there.
  * It may do so a hundred times without a change, and nothing tells whether it has written more. */
@@ -859,12 +893,14 @@ static void show_buffer(struct device *d, struct NineBuffer9 *b, struct range us
    struct range w = r->written[r->current];
    const bool fresh = r->fresh;
    bool held = false;
+   if (fresh) r->ready = (struct range){0, 0};
    if (r->holds && r->shown_copy == r->current) {
       const struct range both = {MAX2(used.begin, r->locked.begin), MIN2(used.end, r->locked.end)};
       held = both.begin < both.end;
       if (held) add_range(&w, both);
    }
-   r->written[r->current] = (struct range){0, 0};
+   if (r->kind == INDICES && !held && !r->sent_data) w = needed_part(r, used);
+   else r->written[r->current] = r->ready = (struct range){0, 0};
    if (w.end) r->fresh = false;
    ReleaseSRWLockExclusive(&r->gate);
    if (!w.end) return;
@@ -1338,7 +1374,7 @@ static void buffer_unlocked(struct device *d, struct resource *r)
 {
    if (!gen4(d) || !r->copies[0]) return;
    AcquireSRWLockExclusive(&r->gate);
-   add_range(&r->written[r->shown_copy], r->locked);
+   add_written(r, r->shown_copy, r->locked);
    if (r->holds && !--r->holds) r->locked = (struct range){0, 0};
    ReleaseSRWLockExclusive(&r->gate);
 }
@@ -1861,7 +1897,7 @@ static HRESULT APIENTRY buf_blt(HANDLE h, const D3DDDIARG_BUFFERBLT *arg)
    if (!dst->data || !src->data) return E_INVALIDARG;
    memcpy(dst->data + arg->Offset, src->data + arg->SrcRange.Offset, arg->SrcRange.Size);
    AcquireSRWLockExclusive(&dst->gate);
-   add_range(&dst->written[dst->current], (struct range){arg->Offset, arg->Offset + arg->SrcRange.Size});
+   add_written(dst, dst->current, (struct range){arg->Offset, arg->Offset + arg->SrcRange.Size});
    ReleaseSRWLockExclusive(&dst->gate);
    return S_OK;
 }
