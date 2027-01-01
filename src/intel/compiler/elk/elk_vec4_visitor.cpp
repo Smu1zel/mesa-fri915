@@ -952,11 +952,23 @@ vec4_visitor::emit_urb_slot(dst_reg reg, int varying)
    case ELK_VARYING_SLOT_PAD:
       /* No need to write to this slot */
       break;
-   default:
+   default: {
+      bool written = false;
       for (int i = 0; i < 4; i++) {
-         emit_generic_urb_slot(reg, varying, i);
+         if (emit_generic_urb_slot(reg, varying, i))
+            written = true;
       }
+
+      /* Before Gfx6, the texture coordinates that point sprites replace have
+       * a slot even if the shader does not write them. The state stays the
+       * same for lines and triangles, for which nothing is replaced, so the
+       * fragment shader could read what an earlier vertex left there.
+       */
+      if (!written && devinfo->ver < 6 &&
+          varying >= VARYING_SLOT_TEX0 && varying <= VARYING_SLOT_TEX7)
+         emit(MOV(reg, src_reg(elk_imm_f(0.0f))));
       break;
+   }
    }
 }
 

@@ -472,6 +472,51 @@ lower_barycentric_at_offset(nir_builder *b, nir_intrinsic_instr *intrin,
 }
 
 static bool
+elk_nir_lower_missing_fs_inputs_gfx4_instr(nir_builder *b, nir_intrinsic_instr *intr, void *_data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_deref)
+      return false;
+
+   nir_deref_instr *deref = nir_def_as_deref(intr->src[0].ssa);
+   if (!nir_deref_mode_is(deref, nir_var_shader_in))
+      return false;
+
+   nir_variable *var = nir_deref_instr_get_variable(deref);
+   const unsigned location = var->data.location;
+
+   /* The thread payload and the SF program provide these. */
+   if (location == VARYING_SLOT_POS || location == VARYING_SLOT_FACE ||
+       location == VARYING_SLOT_PNTC)
+      return false;
+
+   const uint64_t input_slots_valid = *(const uint64_t *)_data;
+   const uint64_t slots =
+      BITFIELD64_RANGE(location, glsl_count_attribute_slots(var->type, false));
+   if (input_slots_valid & slots)
+      return false;
+
+   b->cursor = nir_instr_remove(&intr->instr);
+   nir_def_rewrite_uses(&intr->def, nir_imm_zero(b, intr->def.num_components,
+                                                 intr->def.bit_size));
+   return true;
+}
+
+/* Replaces inputs that the previous stage does not write with zero.
+ *
+ * The SF program only passes on what is in the VUE, so there is no setup data
+ * for the other inputs. OpenGL leaves their values undefined, but the fragment
+ * shader would read registers that belong to something else. Some Direct3D 9
+ * programs rely on zero, which is what other drivers return.
+ */
+static bool
+elk_nir_lower_missing_fs_inputs_gfx4(nir_shader *shader, uint64_t input_slots_valid)
+{
+   return nir_shader_intrinsics_pass(shader, elk_nir_lower_missing_fs_inputs_gfx4_instr,
+                                     nir_metadata_control_flow,
+                                     &input_slots_valid);
+}
+
+static bool
 elk_nir_lower_fs_smooth_interp_gfx4_instr(nir_builder *b, nir_intrinsic_instr *intr, void *_data)
 {
    if (intr->intrinsic != nir_intrinsic_load_deref)
@@ -567,6 +612,9 @@ elk_nir_lower_fs_inputs(nir_shader *nir,
    /* This needs to run late, after lower_wpos_center and lower_input_attachments. */
    NIR_PASS(_, nir, nir_lower_frag_coord_to_pixel_coord);
    if (devinfo->ver < 6) {
+      NIR_PASS(_, nir, elk_nir_lower_missing_fs_inputs_gfx4,
+               key->input_slots_valid);
+
       /* Needs to be run before nir_lower_io. */
       NIR_PASS(_, nir, elk_nir_lower_fs_smooth_interp_gfx4);
       NIR_PASS(_, nir, elk_nir_lower_load_frag_coord_w_gfx4);
