@@ -170,6 +170,10 @@ struct resource {
    struct range written[COPIES], locked;
    unsigned holds, shown_copy;
    bool fresh; /* The GPU needs nothing of what it has */
+   /* What the buffer of the GPU contains, for buffers that the runtime draws from while it holds them.
+    * Only the drawing thread uses these. */
+   uint8_t *sent_data;
+   struct range sent;
    struct umd_yuv **yuv; /* One per subresource */
    D3DDDI_OVERLAYCOLORCONTROLS colors; /* As an overlay */
    struct lock {
@@ -784,6 +788,7 @@ static void free_resource(struct device *d, struct resource *r)
    if (gen4(d)) align_free(r->copies[0]);
    else if (r->copies[0]) i915_buffer(NineResource9(r->nine[0])->resource)->data = r->copies[0];
    for (unsigned i = 1; i < COPIES; i++) align_free(r->copies[i]);
+   align_free(r->sent_data);
    for (unsigned i = 0; i < STREAMS; i++)
       if (r->kind == VERTICES && d->um[i].owner == r) d->um[i].data = d->um[i].owner = NULL;
    if (r->kind == INDICES && d->um_index == r->data) d->um_index = NULL;
@@ -825,8 +830,27 @@ static struct range locked_range(const struct resource *r, bool valid, D3DDDIRAN
    return range.Size ? (struct range){begin, begin + MIN2(range.Size, bytes - begin)} : (struct range){begin, bytes};
 }
 
+/* Takes away from both ends what the GPU already has. */
+static struct range unsent(const struct resource *r, struct range w)
+{
+   enum { STEP = 256 };
+   const struct range s = r->sent;
+   while (w.begin >= s.begin && w.begin < MIN2(w.end, s.end)) {
+      const unsigned n = MIN2(STEP, MIN2(w.end, s.end) - w.begin);
+      if (memcmp(r->data + w.begin, r->sent_data + w.begin, n)) break;
+      w.begin += n;
+   }
+   while (w.end <= s.end && w.end > MAX2(w.begin, s.begin)) {
+      const unsigned n = MIN2(STEP, w.end - MAX2(w.begin, s.begin));
+      if (memcmp(r->data + w.end - n, r->sent_data + w.end - n, n)) break;
+      w.end -= n;
+   }
+   return w;
+}
+
 /* Gives a buffer of Gen 4 what the program has written since the last draw. The runtime also draws
- * from buffers that it has still locked, then only the part that the draw uses is sure to be there. */
+ * from buffers that it has still locked, then only the part that the draw uses is sure to be there.
+ * It may do so a hundred times without a change, and nothing tells whether it has written more. */
 static void show_buffer(struct device *d, struct NineBuffer9 *b, struct range used)
 {
    struct resource *r = b ? b->managed.data : NULL; /* Nine does not use it for this pool. */
@@ -842,6 +866,21 @@ static void show_buffer(struct device *d, struct NineBuffer9 *b, struct range us
    if (w.end) r->fresh = false;
    ReleaseSRWLockExclusive(&r->gate);
    if (!w.end) return;
+   if (fresh) r->sent = (struct range){0, 0};
+   if (held && !r->sent_data) r->sent_data = align_malloc(b->size, 64);
+   const uint8_t *data = r->data;
+   if (r->sent_data) {
+      w = unsent(r, w);
+      if (w.begin >= w.end) return;
+      if (r->sent.end) { /* Without a gap, a single range describes all that the GPU has. */
+         w.begin = MIN2(w.begin, r->sent.end);
+         w.end = MAX2(w.end, r->sent.begin);
+      }
+      /* The program may be writing. Both copies have to be the same. */
+      memcpy(r->sent_data + w.begin, data + w.begin, w.end - w.begin);
+      data = r->sent_data;
+      add_range(&r->sent, w);
+   }
    struct pipe_transfer *t;
    struct pipe_box box;
    u_box_1d(w.begin, w.end - w.begin, &box);
@@ -850,9 +889,10 @@ static void show_buffer(struct device *d, struct NineBuffer9 *b, struct range us
    void *to = d->pipe->buffer_map(d->pipe, b->base.resource, 0, PIPE_MAP_WRITE |
                                   (all ? PIPE_MAP_DISCARD_WHOLE_RESOURCE : PIPE_MAP_DISCARD_RANGE), &box, &t);
    if (to) {
-      memcpy(to, r->data + w.begin, w.end - w.begin);
+      memcpy(to, data + w.begin, w.end - w.begin);
       d->pipe->buffer_unmap(d->pipe, t);
    } else {
+      r->sent = (struct range){0, 0};
       failed("Vertex upload", E_OUTOFMEMORY);
    }
    umd_end(UMD_UPLOAD, begin);
