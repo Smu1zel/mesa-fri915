@@ -163,6 +163,11 @@ struct crocus_vtable {
                            struct crocus_resource *src,
                            unsigned src_level,
                            const struct pipe_box *src_box);
+   bool (*fill_blt)(struct crocus_batch *batch,
+                    struct crocus_resource *dst,
+                    unsigned level,
+                    const struct pipe_box *box,
+                    uint32_t pixel); /* gen4/5 only */
    bool (*calculate_urb_fence)(struct crocus_batch *batch, unsigned csize,
                                unsigned vsize, unsigned sfsize);
    void (*batch_reset_dirty)(struct crocus_batch *batch);

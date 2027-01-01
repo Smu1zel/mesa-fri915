@@ -43,10 +43,16 @@ color_depth_for_cpp(int cpp)
    }
 }
 
+/**
+ * Writes one value to all pixels of a rectangle.  The coordinates count from
+ * the start of the surface, not from a level or a layer of it.  Byte_mask only
+ * matters with 32 bits per pixel: 1 writes the colors, 2 the alpha, and 3 both.
+ */
 static void
-blt_set_alpha_to_one(struct crocus_batch *batch,
-		     struct crocus_resource *dst,
-		     int x, int y, int width, int height)
+emit_color_blt(struct crocus_batch *batch,
+               struct crocus_resource *dst,
+               int x, int y, int width, int height,
+               unsigned byte_mask, uint32_t color)
 {
    const struct isl_format_layout *fmtl = isl_format_get_layout(dst->surf.format);
    unsigned cpp = fmtl->bpb / 8;
@@ -85,16 +91,24 @@ blt_set_alpha_to_one(struct crocus_batch *batch,
             xyblt.ColorDepth = color_depth_for_cpp(cpp);
             xyblt.RasterOperation = 0xF0;
             xyblt.DestinationPitch = pitch;
-            xyblt._32bppByteMask = 2;
+            xyblt._32bppByteMask = byte_mask;
             xyblt.DestinationBaseAddress = rw_bo(dst->bo, dst->offset + offset_B);
             xyblt.DestinationX1Coordinate = tile_x;
             xyblt.DestinationY1Coordinate = tile_y;
             xyblt.DestinationX2Coordinate = tile_x + chunk_w;
             xyblt.DestinationY2Coordinate = tile_y + chunk_h;
-            xyblt.SolidPatternColor = 0xffffffff;
+            xyblt.SolidPatternColor = color;
 	 }
       }
    }
+}
+
+static void
+blt_set_alpha_to_one(struct crocus_batch *batch,
+		     struct crocus_resource *dst,
+		     int x, int y, int width, int height)
+{
+   emit_color_blt(batch, dst, x, y, width, height, 2, 0xffffffff);
 }
 
 static bool validate_blit_for_blt(struct crocus_batch *batch,
@@ -417,6 +431,66 @@ static bool crocus_copy_region_blt(struct crocus_batch *batch,
    }
    return true;
 }
+
+/**
+ * Fills a box of a linear surface with a pixel that is already in the format
+ * of the surface.  Returns false without having done anything if the blitter
+ * cannot do it or would not be the faster way.
+ *
+ * On a Q45, the 3D engine fills about 310 million pixels per second in linear
+ * memory, and the blitter about 830 million.  With X tiles, the 3D engine
+ * reaches 1060 million, so those are left to it.
+ */
+static bool crocus_fill_blt(struct crocus_batch *batch,
+                            struct crocus_resource *dst,
+                            unsigned level,
+                            const struct pipe_box *box,
+                            uint32_t pixel)
+{
+   const unsigned cpp = isl_format_get_layout(dst->surf.format)->bpb / 8;
+
+   if (dst->base.b.target == PIPE_BUFFER ||
+       dst->surf.tiling != ISL_TILING_LINEAR || dst->surf.samples > 1 ||
+       util_format_is_compressed(dst->base.b.format) ||
+       (cpp != 1 && cpp != 2 && cpp != 4))
+      return false;
+
+   /* See crocus_emit_blt() and emit_copy_blt() for these limits. */
+   if (dst->surf.row_pitch_B >= 32768 || dst->surf.row_pitch_B % 4 != 0 ||
+       dst->offset % cpp != 0)
+      return false;
+
+   /* The blitter does not know how large the level is.  The 3D engine does, and
+    * clips what lies outside.
+    */
+   if (box->x < 0 || box->y < 0 || box->width <= 0 || box->height <= 0 ||
+       box->x + box->width > u_minify(dst->base.b.width0, level) ||
+       box->y + box->height > u_minify(dst->base.b.height0, level))
+      return false;
+
+   struct crocus_bo *const bos[] = { dst->bo };
+   crocus_batch_make_room(batch, bos, ARRAY_SIZE(bos));
+
+   /* What was drawn just now may still be in the render cache, and would
+    * otherwise reach the memory after the fill.  Without any drawing in this
+    * batch there is nothing to wait for: the kernel flushes between batches,
+    * and the blitter keeps the order of its own commands.
+    */
+   if (batch->contains_draw)
+      crocus_emit_mi_flush(batch);
+
+   for (int slice = 0; slice < box->depth; slice++) {
+      uint32_t image_x, image_y;
+      crocus_resource_get_image_offset(dst, level, box->z + slice,
+                                       &image_x, &image_y);
+      emit_color_blt(batch, dst, image_x + box->x, image_y + box->y,
+                     box->width, box->height, cpp == 4 ? 3 : 0, pixel);
+   }
+
+   /* Later draws may sample the surface or draw over the fill. */
+   crocus_emit_mi_flush(batch);
+   return true;
+}
 #endif
 
 void
@@ -425,8 +499,10 @@ genX(crocus_init_blt)(struct crocus_screen *screen)
 #if GFX_VER <= 5
    screen->vtbl.blit_blt = crocus_blit_blt;
    screen->vtbl.copy_region_blt = crocus_copy_region_blt;
+   screen->vtbl.fill_blt = crocus_fill_blt;
 #else
    screen->vtbl.blit_blt = NULL;
    screen->vtbl.copy_region_blt = NULL;
+   screen->vtbl.fill_blt = NULL;
 #endif
 }

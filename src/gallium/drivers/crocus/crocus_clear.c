@@ -317,6 +317,54 @@ fast_clear_color(struct crocus_context *ice,
    return;
 }
 
+/**
+ * Lets the blitter do a clear if it is the faster way, see crocus_fill_blt().
+ * Returns false if the clear still has to be drawn.
+ *
+ * The pixel is packed the way blorp_clear() would have it written, including
+ * the alpha of the color in the unused bits of formats such as B8G8R8X8, which
+ * Gen 4 and 5 draw as B8G8R8A8.  So the result does not depend on who did it.
+ */
+static bool
+clear_color_blt(struct crocus_batch *batch,
+                struct crocus_resource *res,
+                unsigned level,
+                const struct pipe_box *box,
+                enum isl_format format,
+                struct isl_swizzle swizzle,
+                union isl_color_value color)
+{
+   struct crocus_screen *screen = batch->screen;
+
+   if (!screen->vtbl.fill_blt)
+      return false;
+
+   /* As in clear_color() */
+   if (!isl_format_supports_rendering(&screen->devinfo, format) &&
+       isl_format_is_rgbx(format))
+      format = isl_format_rgbx_to_rgba(format);
+
+   /* The chip has its own way to convert colors to sRGB and to floating point,
+    * and programs may compare the result with what they draw.
+    */
+   const struct isl_format_layout *fmtl = isl_format_get_layout(format);
+   if (fmtl->bpb > 32 ||
+       fmtl->bpb != isl_format_get_layout(res->surf.format)->bpb ||
+       fmtl->colorspace != ISL_COLORSPACE_LINEAR ||
+       isl_format_is_compressed(format) ||
+       !isl_format_has_unorm_channel(format) ||
+       isl_format_has_snorm_channel(format) ||
+       isl_format_has_float_channel(format) ||
+       isl_format_has_int_channel(format))
+      return false;
+
+   uint32_t pixel;
+   color = isl_color_value_swizzle_inv(color, swizzle);
+   isl_color_value_pack(&color, format, &pixel);
+
+   return screen->vtbl.fill_blt(batch, res, level, box, pixel);
+}
+
 static void
 clear_color(struct crocus_context *ice,
             struct pipe_resource *p_res,
@@ -354,6 +402,11 @@ clear_color(struct crocus_context *ice,
                        blorp_flags);
       return;
    }
+
+   /* The blitter ignores the predicate of conditional rendering. */
+   if (!(blorp_flags & BLORP_BATCH_PREDICATE_ENABLE) &&
+       clear_color_blt(batch, res, level, box, format, swizzle, color))
+      return;
 
    enum isl_aux_usage aux_usage =
       crocus_resource_render_aux_usage(ice, res, level, format, false);
