@@ -585,10 +585,17 @@ elk_fs_reg_alloc::setup_inst_interference(const elk_fs_inst *inst)
     *
     * We could just do "something high".  Instead, we just pick the highest
     * register that works.
+    *
+    * Chips before Gfx7 send from MRFs, so the source of the message is not a
+    * VGRF and its number means something else.  Taking it for a VGRF would
+    * place an unrelated value at the end of the register file.  The program
+    * would then claim all 128 registers, and since the threads of an EU share
+    * one register file on Gfx4, most of them could not run.
     */
-   if (inst->eot) {
-      const int vgrf = inst->opcode == ELK_SHADER_OPCODE_SEND ?
-                       inst->src[1].nr : inst->src[0].nr;
+   const elk_fs_reg &eot_payload =
+      inst->opcode == ELK_SHADER_OPCODE_SEND ? inst->src[1] : inst->src[0];
+   if (inst->eot && eot_payload.file == VGRF) {
+      const int vgrf = eot_payload.nr;
       const int size = DIV_ROUND_UP(fs->alloc.sizes[vgrf], reg_unit(devinfo));
       int reg = ELK_MAX_GRF - size;
 
