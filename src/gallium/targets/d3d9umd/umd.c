@@ -1355,7 +1355,9 @@ static HRESULT APIENTRY lock_resource(HANDLE h, D3DDDIARG_LOCK *arg)
       if (gen4(d) && r->copies[0] && !arg->Flags.ReadOnly) {
          AcquireSRWLockExclusive(&r->gate);
          r->shown_copy = r->current;
-         if (arg->Flags.Discard) {
+         /* Some programs set both flags each time they add something to a large buffer. As in Nine,
+          * NoOverwrite wins, because otherwise the GPU would get a new buffer for every addition. */
+         if (arg->Flags.Discard && !arg->Flags.NoOverwrite) {
             r->fresh = true;
             r->written[r->current] = (struct range){0, 0};
          }
