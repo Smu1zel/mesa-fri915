@@ -122,7 +122,17 @@ struct bo_cache_bucket {
 
    /** Size of this bucket, in bytes. */
    uint64_t size;
+
+   /** Number of BOs in the list. */
+   unsigned count;
 };
+
+/* Once a bucket holds this much that the GPU is still using, an allocation
+ * waits instead of adding to it.  Applications can discard a large buffer
+ * hundreds of times while the GPU works on one frame, and a 32-bit process
+ * runs out of address space at some point.
+ */
+#define MAX_BUSY_CACHE_SIZE (64ull * 1024 * 1024)
 
 struct bo_export {
    /** File descriptor associated with a handle export. */
@@ -311,10 +321,14 @@ alloc_bo_from_cache(struct crocus_bufmgr *bufmgr,
        * either falling back to a non-matching memzone, or if that fails,
        * allocating a fresh buffer.
        */
-      if (crocus_bo_busy(cur))
-         return NULL;
+      if (crocus_bo_busy(cur)) {
+         if (bucket->count * bucket->size < MAX_BUSY_CACHE_SIZE)
+            return NULL;
+         crocus_bo_wait_rendering(cur);
+      }
 
       list_del(&cur->head);
+      bucket->count--;
 
       /* Tell the kernel we need this BO.  If it still exists, we're done! */
       if (crocus_bo_madvise(cur, I915_MADV_WILLNEED)) {
@@ -690,6 +704,7 @@ cleanup_bo_cache(struct crocus_bufmgr *bufmgr, time_t time)
             break;
 
          list_del(&bo->head);
+         bucket->count--;
 
          bo_free(bo);
       }
@@ -726,6 +741,7 @@ bo_unreference_final(struct crocus_bo *bo, time_t time)
       bo->name = NULL;
 
       list_addtail(&bo->head, &bucket->head);
+      bucket->count++;
    } else {
       bo_free(bo);
    }
