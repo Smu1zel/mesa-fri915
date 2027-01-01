@@ -29,6 +29,7 @@
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include "util/format/u_format.h"
+#include "util/set.h"
 #include "util/u_inlines.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
@@ -128,6 +129,10 @@ struct device {
    /* On a turned screen: what the program draws into, and what is visible */
    struct picture_of { struct resource *r; unsigned sub; } target, front;
    struct umd_vsync *vsync; /* If the user wants it for all programs, or for this one */
+   /* Shaders and vertex declarations that the runtime has not deleted yet. The Direct3D 8 runtime never
+    * deletes some of its declarations. Each of them holds a reference to the device of Nine, which would
+    * stay alive together with its threads, and a DLL with running threads cannot be unloaded. */
+   struct set *shaders;
 };
 
 /* NOTHING is a render target with the format NULL. Programs use it when they only want to draw to the
@@ -2161,6 +2166,13 @@ static HRESULT APIENTRY state_set(HANDLE h, D3DDDIARG_STATESET *arg)
 
 /* ---- Shaders ------------------------------------------------------------ */
 
+/* Notes a new object, so that destroy_device can release it if the runtime does not. */
+static HANDLE keep_object(struct device *d, void *object)
+{
+   _mesa_set_add(d->shaders, object);
+   return object;
+}
+
 static HRESULT APIENTRY create_decl(HANDLE h, D3DDDIARG_CREATEVERTEXSHADERDECL *arg,
                                     const D3DDDIVERTEXELEMENT *elements)
 {
@@ -2173,7 +2185,7 @@ static HRESULT APIENTRY create_decl(HANDLE h, D3DDDIARG_CREATEVERTEXSHADERDECL *
    memcpy(list, elements, arg->NumVertexElements * sizeof(*list));
    list[arg->NumVertexElements] = end;
    const HRESULT hr = NineVertexDeclaration9_new(d->nine, list, &decl);
-   if (SUCCEEDED(hr)) arg->ShaderHandle = decl;
+   if (SUCCEEDED(hr)) arg->ShaderHandle = keep_object(d, decl);
    return failed("CreateVertexShaderDecl", hr);
 }
 
@@ -2187,7 +2199,9 @@ static HRESULT APIENTRY set_decl(HANDLE h, HANDLE decl)
 static HRESULT APIENTRY delete_object(HANDLE h, HANDLE object)
 {
    TRACE("Delete %p", object);
-   if (object) NineUnknown_Release(object);
+   if (!object) return S_OK;
+   _mesa_set_remove_key(((struct device *)h)->shaders, object);
+   NineUnknown_Release(object);
    return S_OK;
 }
 
@@ -2208,7 +2222,7 @@ static HRESULT APIENTRY create_vs(HANDLE h, D3DDDIARG_CREATEVERTEXSHADERFUNC *ar
    TRACE("CreateVertexShaderFunc %u bytes", arg->Size);
    trace_code("vs", code, arg->Size);
    const HRESULT hr = NineVertexShader9_new(((struct device *)h)->nine, &vs, (const DWORD *)code, NULL);
-   if (SUCCEEDED(hr)) arg->ShaderHandle = vs;
+   if (SUCCEEDED(hr)) arg->ShaderHandle = keep_object(h, vs);
    TRACE(" = %p", vs);
    return failed("CreateVertexShaderFunc", hr);
 }
@@ -2226,7 +2240,7 @@ static HRESULT APIENTRY create_ps(HANDLE h, D3DDDIARG_CREATEPIXELSHADER *arg, co
    TRACE("CreatePixelShader %u bytes", arg->CodeSize);
    trace_code("ps", code, arg->CodeSize);
    const HRESULT hr = NinePixelShader9_new(((struct device *)h)->nine, &ps, (const DWORD *)code, NULL);
-   if (SUCCEEDED(hr)) arg->ShaderHandle = ps;
+   if (SUCCEEDED(hr)) arg->ShaderHandle = keep_object(h, ps);
    TRACE(" = %p", ps);
    return failed("CreatePixelShader", hr);
 }
@@ -3041,8 +3055,11 @@ static HRESULT APIENTRY destroy_device(HANDLE h)
    if (d->um_indices) NineUnknown_Release(d->um_indices);
    if (d->nine) {
       flush(d);
-      NineUnknown_Release(NineUnknown(d->nine));
+      set_foreach(d->shaders, left) NineUnknown_Release((struct NineUnknown *)left->key);
+      const ULONG users = NineUnknown_Release(NineUnknown(d->nine));
+      if (users) umd_log("%lu objects still use a device that was destroyed", users);
    }
+   _mesa_set_destroy(d->shaders, NULL);
    if (d->screen) d->screen->destroy(d->screen); /* Closes the transport */
    free(d);
    return S_OK;
@@ -3054,6 +3071,11 @@ static HRESULT APIENTRY create_device(HANDLE h, D3DDDIARG_CREATEDEVICE *arg)
    struct device *d = calloc(1, sizeof(*d));
    TRACE("CreateDevice interface %u version %x flags %x", arg->Interface, arg->Version, arg->Flags.Value);
    if (!d) return E_OUTOFMEMORY;
+   d->shaders = _mesa_pointer_set_create(NULL);
+   if (!d->shaders) {
+      free(d);
+      return E_OUTOFMEMORY;
+   }
    d->adapter = a;
    d->runtime = arg->hDevice;
    d->cb = *arg->pCallbacks;
@@ -3062,12 +3084,14 @@ static HRESULT APIENTRY create_device(HANDLE h, D3DDDIARG_CREATEDEVICE *arg)
    if (!a->soft) {
       d->rt = umd_runtime_open(arg->hDevice, arg->pCallbacks, &a->info, &io);
       if (!d->rt) {
+         _mesa_set_destroy(d->shaders, NULL);
          free(d);
          return E_FAIL;
       }
    }
    d->screen = open_screen(a, &io);
    if (!d->screen) {
+      _mesa_set_destroy(d->shaders, NULL);
       free(d);
       return failed("Screen", E_FAIL);
    }
