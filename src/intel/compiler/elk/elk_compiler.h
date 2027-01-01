@@ -185,6 +185,15 @@ struct elk_sampler_prog_key_data {
     * For Sandybridge, which shader w/a we need for gather quirks.
     */
    enum elk_gfx6_gather_sampler_wa gfx6_gather_wa[ELK_MAX_SAMPLERS];
+
+   /**
+    * The samplers that discard a pixel if one of its texels has the color of
+    * the color key.
+    *
+    * This field is not consumed by the back-end compiler.  Only crocus sets
+    * it, and only for fragment shaders on Gfx4.
+    */
+   uint32_t color_key_kill_mask;
 };
 
 enum elk_robustness_flags {

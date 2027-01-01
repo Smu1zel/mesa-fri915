@@ -2172,6 +2172,9 @@ bool isl_format_supports_sampling(const struct intel_device_info *devinfo,
 bool isl_format_supports_filtering(const struct intel_device_info *devinfo,
                                    enum isl_format format);
 /***/
+bool isl_format_supports_chroma_key(const struct intel_device_info *devinfo,
+                                    enum isl_format format);
+/***/
 bool isl_format_supports_vertex_fetch(const struct intel_device_info *devinfo,
                                       enum isl_format format);
 /***/

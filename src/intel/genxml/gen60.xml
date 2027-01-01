@@ -386,16 +386,6 @@
     <field name="Color Calc State Pointer Valid" dword="3" bits="0:0" type="bool" />
     <field name="Color Calc State Pointer" dword="3" bits="31:6" type="offset" />
   </instruction>
-  <instruction name="3DSTATE_CHROMA_KEY" bias="2" length="4" engine="render">
-    <field name="DWord Length" dword="0" bits="7:0" type="uint" default="2" />
-    <field name="3D Command Sub Opcode" dword="0" bits="23:16" type="uint" default="4" />
-    <field name="3D Command Opcode" dword="0" bits="26:24" type="uint" default="1" />
-    <field name="Command SubType" dword="0" bits="28:27" type="uint" default="3" />
-    <field name="Command Type" dword="0" bits="31:29" type="uint" default="3" />
-    <field name="ChromaKey Table Index" dword="1" bits="31:30" type="uint" />
-    <field name="ChromaKey Low Value" dword="2" bits="31:0" type="uint" />
-    <field name="ChromaKey High Value" dword="3" bits="31:0" type="uint" />
-  </instruction>
   <instruction name="3DSTATE_CLIP" bias="2" length="4" engine="render">
     <field name="DWord Length" dword="0" bits="7:0" type="uint" default="2" />
     <field name="3D Command Sub Opcode" dword="0" bits="23:16" type="uint" default="18" />

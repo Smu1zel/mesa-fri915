@@ -1055,8 +1055,12 @@ lower_sampler_logical_send(const fs_builder &bld, elk_fs_inst *inst, elk_opcode 
    const unsigned grad_components = inst->src[TEX_LOGICAL_SRC_GRAD_COMPONENTS].ud;
    assert(inst->src[TEX_LOGICAL_SRC_RESIDENCY].file == IMM);
    const bool residency = inst->src[TEX_LOGICAL_SRC_RESIDENCY].ud != 0;
-   /* residency is only supported on Gfx8+ */
-   assert(!residency || devinfo->ver >= 8);
+   /* residency is only supported on Gfx8+. On Gfx4, this is the mask of the
+    * chroma key, for which there is only a SIMD8 message without a LOD.
+    */
+   assert(!residency || devinfo->ver >= 8 ||
+          (devinfo->ver == 4 && op == ELK_SHADER_OPCODE_TEX &&
+           inst->exec_size == 8 && shadow_c.file == BAD_FILE));
 
    if (devinfo->ver >= 7) {
       const unsigned msg_payload_type_bit_size =
@@ -1084,6 +1088,7 @@ lower_sampler_logical_send(const fs_builder &bld, elk_fs_inst *inst, elk_opcode 
                                       shadow_c, lod, lod2,
                                       surface, sampler,
                                       coord_components, grad_components);
+      inst->kill_mask = residency;
    }
 }
 

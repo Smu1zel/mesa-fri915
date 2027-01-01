@@ -61,6 +61,7 @@ static void
 crocus_sanitize_tex_key(struct elk_sampler_prog_key_data *key)
 {
    key->gather_channel_quirk_mask = 0;
+   key->color_key_kill_mask = 0;
    for (unsigned s = 0; s < ELK_MAX_SAMPLERS; s++) {
       key->swizzles[s] = SWIZZLE_NOOP;
       key->gfx6_gather_wa[s] = 0;
@@ -172,6 +173,9 @@ crocus_populate_sampler_prog_key_data(struct crocus_context *ice,
       }
 
       screen->vtbl.fill_clamp_mask(ice->state.shaders[stage].samplers[s], s, key->gl_clamp_mask);
+      if (stage == MESA_SHADER_FRAGMENT && screen->vtbl.fill_color_key)
+         screen->vtbl.fill_color_key(devinfo, ice->state.shaders[stage].samplers[s],
+                                     texture, s, key);
 
       /* gather4 for RG32* is broken in multiple ways on Gen7. */
       if (devinfo->ver == 7 && uses_texture_gather) {
@@ -236,6 +240,59 @@ crocus_lower_swizzles(struct nir_shader *nir,
    }
    if (tex_options.swizzle_result)
       nir_lower_tex(nir, &tex_options);
+}
+
+static bool
+lower_color_key_instr(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   const uint32_t *kill_mask = data;
+
+   /* Only the plain message can return which pixels to kill, and the shaders
+    * of Direct3D 7 need nothing else.
+    */
+   if (tex->op != nir_texop_tex || tex->is_shadow || tex->is_sparse ||
+       tex->sampler_index >= 32 ||
+       !(*kill_mask & BITFIELD_BIT(tex->sampler_index)))
+      return false;
+
+   assert(tex->def.num_components == 4);
+   tex->is_sparse = true;
+   tex->def.num_components = 5;
+
+   b->cursor = nir_after_instr(&tex->instr);
+   nir_def *alive = nir_channel(b, &tex->def, 4);
+   nir_def *color = nir_trim_vector(b, &tex->def, 4);
+   nir_def_rewrite_uses_after(&tex->def, color);
+   nir_demote_if(b, nir_ieq_imm(b, alive, 0));
+
+   return true;
+}
+
+/**
+ * Discards the pixels that the color key of a sampler kills.
+ *
+ * The sampler compares the texels itself, before it filters them, but it only
+ * returns the result. Gfx4 has no sparse textures, so the compiler uses their
+ * additional component there for that result: it is zero if a texel matched.
+ */
+static void
+crocus_lower_color_keys(struct nir_shader *nir,
+                        const struct elk_sampler_prog_key_data *key_tex)
+{
+   uint32_t kill_mask = key_tex->color_key_kill_mask;
+
+   if (!kill_mask)
+      return;
+
+   nir_shader_tex_pass(nir, lower_color_key_instr,
+                       nir_metadata_control_flow, &kill_mask);
+
+   /* Even if the pass found nothing to change: "Pixel Shader Kill Pixel" in
+    * WM_STATE has to be on whenever a sampler has a key that kills pixels (G45
+    * PRM, volume 2, page 250), and crocus_populate_fs_key() has already chosen
+    * the payload of the shader for that.
+    */
+   nir->info.fs.uses_discard = true;
 }
 
 static unsigned
@@ -1842,6 +1899,7 @@ crocus_compile_fs(struct crocus_context *ice,
 
    /* lower swizzles before binding table */
    crocus_lower_swizzles(nir, &key->base.tex);
+   crocus_lower_color_keys(nir, &key->base.tex);
    int null_rts = 1;
 
    struct crocus_binding_table bt;

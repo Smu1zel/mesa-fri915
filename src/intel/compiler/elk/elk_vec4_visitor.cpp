@@ -29,6 +29,7 @@ vec4_instruction::vec4_instruction(enum elk_opcode opcode, const dst_reg &dst,
    this->predicate_inverse = false;
    this->target = 0;
    this->shadow_compare = false;
+   this->kill_mask = false;
    this->eot = false;
    this->ir = NULL;
    this->urb_write_flags = ELK_URB_WRITE_NO_FLAGS;

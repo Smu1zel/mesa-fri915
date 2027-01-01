@@ -38,6 +38,7 @@
 struct crocus_resource;
 struct crocus_context;
 struct crocus_sampler_state;
+struct crocus_sampler_view;
 struct intel_vue_map;
 struct elk_tcs_prog_key;
 struct elk_tes_prog_key;
@@ -45,6 +46,7 @@ struct elk_cs_prog_key;
 struct elk_fs_prog_key;
 struct elk_vs_prog_key;
 struct elk_gs_prog_key;
+struct elk_sampler_prog_key_data;
 struct shader_info;
 
 #define READ_ONCE(x) (*(volatile __typeof__(x) *)&(x))
@@ -139,6 +141,11 @@ struct crocus_vtable {
    void (*fill_clamp_mask)(const struct crocus_sampler_state *state,
                            int s,
                            uint32_t *clamp_mask);
+   void (*fill_color_key)(const struct intel_device_info *devinfo,
+                          const struct crocus_sampler_state *state,
+                          const struct crocus_sampler_view *view,
+                          int s,
+                          struct elk_sampler_prog_key_data *key); /* gfx4 only */
    void (*lost_genx_state)(struct crocus_context *ice, struct crocus_batch *batch);
 
    void (*finish_batch)(struct crocus_batch *batch); /* haswell only */

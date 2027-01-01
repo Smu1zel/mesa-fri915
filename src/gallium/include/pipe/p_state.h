@@ -486,7 +486,9 @@ struct pipe_sampler_state
    float lod_bias;               /**< LOD/lambda bias */
    float min_lod, max_lod;       /**< LOD clamp range, after bias */
    union pipe_color_union border_color;
-   /* For Direct3D. Only i915 looks at these. */
+   /* For Direct3D. Only i915 looks at the 4x4 filters, and only i915 and crocus
+    * look at the color keys.
+    */
    unsigned min_4x4:2;           /**< PIPE_TEX_4X4_x, instead of min_img_filter */
    unsigned mag_4x4:2;
    unsigned color_key_mode:2;    /**< PIPE_TEX_COLOR_KEY_x */

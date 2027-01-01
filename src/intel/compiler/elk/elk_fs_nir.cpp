@@ -6544,6 +6544,17 @@ fs_nir_emit_texture(nir_to_elk_state &ntb,
       }
    }
 
+   /* There are no sparse textures on Gfx4. crocus uses the same flag there to
+    * ask which pixels survive the chroma key of the sampler. Only a SIMD8
+    * message returns that. Rather than splitting a SIMD16 message and merging
+    * the masks of its halves, compile the whole shader for SIMD8.
+    */
+   const bool kill_mask = instr->is_sparse && devinfo->ver == 4;
+   if (kill_mask) {
+      assert(instr->op == nir_texop_tex);
+      s.limit_dispatch_width(8, "Color keys are unsupported in SIMD16 mode.\n");
+   }
+
    elk_fs_reg dst = bld.vgrf(elk_type_for_nir_type(devinfo, instr->dest_type), 4 + instr->is_sparse);
    elk_fs_inst *inst = bld.emit(opcode, dst, srcs, ARRAY_SIZE(srcs));
    inst->offset = header_bits;
@@ -6554,6 +6565,15 @@ fs_nir_emit_texture(nir_to_elk_state &ntb,
 
    if (srcs[TEX_LOGICAL_SRC_SHADOW_C].file != BAD_FILE)
       inst->shadow_compare = true;
+
+   /* The mask of the killed pixels is in the first channel of its register. The
+    * thread starts with all channels of its subspans on, but an earlier color
+    * key may already have disabled that one, and the sampler could then leave
+    * the register as it was. Write all channels, which does no harm because
+    * nothing reads the colors of the disabled ones.
+    */
+   if (kill_mask)
+      inst->force_writemask_all = true;
 
    /* Wa_14012688258:
     *
@@ -6597,8 +6617,23 @@ fs_nir_emit_texture(nir_to_elk_state &ntb,
    }
 
    /* The residency bits are only in the first component. */
-   if (instr->is_sparse)
+   if (kill_mask) {
+      /* Bits 7:0 of the additional register should have a one for each pixel
+       * that no matching texel has killed. This layout is an assumption that
+       * has not been confirmed on hardware yet. Turn the bits into one value
+       * for each channel, which is zero for the killed pixels.
+       */
+      const elk_fs_reg mask =
+         component(retype(offset(dst, bld, 4), ELK_REGISTER_TYPE_UW), 0);
+      bld.exec_all().group(1, 0).MOV(elk_flag_reg(0, 0), mask);
+
+      nir_dest[4] = bld.vgrf(ELK_REGISTER_TYPE_UD);
+      bld.MOV(nir_dest[4], elk_imm_ud(0));
+      set_predicate(ELK_PREDICATE_NORMAL,
+                    bld.MOV(nir_dest[4], elk_imm_ud(~0u)));
+   } else if (instr->is_sparse) {
       nir_dest[dest_size - 1] = component(offset(dst, bld, dest_size - 1), 0);
+   }
 
    bld.LOAD_PAYLOAD(get_nir_def(ntb, instr->def), nir_dest, dest_size, 0);
 }

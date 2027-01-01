@@ -2337,12 +2337,83 @@ enum samp_workaround {
    SAMP_T_WRAP,
 };
 
+#if GFX_VER == 4
+/**
+ * Tells whether the sampler compares the texels of this texture with a color
+ * key of Direct3D. The format table of ISL lists the formats that can do that.
+ */
+static bool
+crocus_has_color_key(const struct intel_device_info *devinfo,
+                     const struct crocus_sampler_state *state,
+                     const struct crocus_sampler_view *view)
+{
+   return state->pstate.color_key_mode != PIPE_TEX_COLOR_KEY_NONE &&
+          view->base.target != PIPE_BUFFER &&
+          isl_format_supports_chroma_key(devinfo, view->view.format);
+}
+
+/**
+ * Returns the entry of the chip's table of color keys that holds the key of
+ * this sampler, and loads the key first if necessary.
+ *
+ * The samplers of a draw share the four entries. "used" has a bit for each one
+ * that the current draw already needs. If a draw has more than four different
+ * keys, the function returns -1 for the others, and they have no effect. The
+ * i915 driver does the same.
+ *
+ * A key can replace another one that earlier draws still use. The command is
+ * non-pipelined (G45 PRM, volume 1a, pages 65 and 144), and the
+ * chip holds back such commands until these draws no longer need the old state
+ * (volume 1b, section 5.3.8, "Graphics Engine Synchronization").
+ */
+static int
+crocus_load_color_key(struct crocus_context *ice,
+                      struct crocus_batch *batch,
+                      const struct crocus_sampler_state *state,
+                      uint32_t *used)
+{
+   const uint32_t *range = state->pstate.color_key;
+   const unsigned count = ARRAY_SIZE(ice->state.color_keys.range);
+   uint32_t *valid = &ice->state.color_keys.valid;
+
+   for (unsigned i = 0; i < count; i++) {
+      if ((*valid & BITFIELD_BIT(i)) &&
+          !memcmp(ice->state.color_keys.range[i], range, 2 * sizeof(uint32_t))) {
+         *used |= BITFIELD_BIT(i);
+         return i;
+      }
+   }
+
+   /* Prefer an empty entry, so that a program which switches between a few
+    * keys only has to load each of them once in a batch.
+    */
+   uint32_t candidates = BITFIELD_MASK(count) & ~(*used | *valid);
+   if (!candidates)
+      candidates = BITFIELD_MASK(count) & ~*used;
+   if (!candidates)
+      return -1;
+
+   const int entry = ffs(candidates) - 1;
+   crocus_emit_cmd(batch, GENX(3DSTATE_CHROMA_KEY), ck) {
+      ck.ChromaKeyTableIndex = entry;
+      ck.ChromaKeyLowValue = range[0];
+      ck.ChromaKeyHighValue = range[1];
+   }
+   memcpy(ice->state.color_keys.range[entry], range, 2 * sizeof(uint32_t));
+   *valid |= BITFIELD_BIT(entry);
+   *used |= BITFIELD_BIT(entry);
+   return entry;
+}
+#endif
+
+/* "color_key" is an entry of the table of color keys, or -1. */
 static void
 crocus_upload_sampler_state(struct crocus_batch *batch,
                             struct crocus_sampler_state *cso,
                             uint32_t border_color_offset,
                             enum samp_workaround samp_workaround,
                             uint32_t first_level,
+                            UNUSED int color_key,
                             void *map)
 {
    struct pipe_sampler_state *state = &cso->pstate;
@@ -2397,6 +2468,25 @@ crocus_upload_sampler_state(struct crocus_batch *batch,
          samp.MaximumAnisotropy =
             MIN2((state->max_anisotropy - 2) / 2, RATIO161);
       }
+
+#if GFX_VER == 4
+      if (color_key >= 0) {
+         samp.ChromaKeyEnable = true;
+         samp.ChromaKeyIndex = color_key;
+         samp.ChromaKeyMode = state->color_key_mode == PIPE_TEX_COLOR_KEY_KILL ?
+                              KEYFILTER_KILL_ON_ANY_MATCH : KEYFILTER_REPLACE_BLACK;
+
+         /* It is an assumption that the chip cannot combine keys with
+          * anisotropic filtering, because volume 4 of the PRM, which describes
+          * the sampler, was not available. Programs with color keys hardly ever
+          * use that filter, so they lose little.
+          */
+         if (samp.MinModeFilter == MAPFILTER_ANISOTROPIC)
+            samp.MinModeFilter = MAPFILTER_LINEAR;
+         if (samp.MagModeFilter == MAPFILTER_ANISOTROPIC)
+            samp.MagModeFilter = MAPFILTER_LINEAR;
+      }
+#endif
 
       /* Set address rounding bits if not using nearest filtering. */
       if (state->min_img_filter != PIPE_TEX_FILTER_NEAREST) {
@@ -2621,6 +2711,8 @@ crocus_upload_sampler_states(struct crocus_context *ice,
    if (unlikely(!map))
       return;
 
+   UNUSED uint32_t used_color_keys = 0;
+
    for (int i = 0; i < count; i++) {
       struct crocus_sampler_state *state = shs->samplers[i];
       struct crocus_sampler_view *tex = shs->textures[i];
@@ -2660,7 +2752,16 @@ crocus_upload_sampler_states(struct crocus_context *ice,
          if (tex->base.target != PIPE_BUFFER)
             first_level = tex->base.u.tex.first_level;
 
-         crocus_upload_sampler_state(batch, state, border_color_offset, wa, first_level, map);
+         int color_key = -1;
+#if GFX_VER == 4
+         /* Direct3D 7 has no textures in vertex shaders. */
+         if (stage == MESA_SHADER_FRAGMENT &&
+             crocus_has_color_key(&batch->screen->devinfo, state, tex))
+            color_key = crocus_load_color_key(ice, batch, state, &used_color_keys);
+#endif
+
+         crocus_upload_sampler_state(batch, state, border_color_offset, wa, first_level,
+                                     color_key, map);
       }
 
       map += GENX(SAMPLER_STATE_length);
@@ -3165,6 +3266,15 @@ crocus_set_sampler_views(struct pipe_context *ctx,
 
          shs->bound_sampler_views |= 1 << (start + i);
       }
+#if GFX_VER == 4
+      /* The format of the texture decides whether a color key works. */
+      const struct crocus_sampler_state *samp = shs->samplers[start + i];
+      if (stage == MESA_SHADER_FRAGMENT && samp &&
+          samp->pstate.color_key_mode != PIPE_TEX_COLOR_KEY_NONE) {
+         ice->state.dirty |= CROCUS_DIRTY_WM;
+         ice->state.stage_dirty |= CROCUS_STAGE_DIRTY_SAMPLER_STATES_PS;
+      }
+#endif
    }
 #if GFX_VER == 6
    /* first level parameters to crocus_upload_sampler_state is gfx6 only */
@@ -4842,7 +4952,9 @@ crocus_populate_fs_key(const struct crocus_context *ice,
 #if GFX_VER < 6
    uint32_t lookup = 0;
 
-   if (info->fs.uses_discard || zsa->cso.alpha_enabled)
+   /* The shader also discards the pixels that a color key kills. */
+   if (info->fs.uses_discard || zsa->cso.alpha_enabled ||
+       key->base.tex.color_key_kill_mask)
       lookup |= ELK_WM_IZ_PS_KILL_ALPHATEST_BIT;
 
    if (info->outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH))
@@ -9154,6 +9266,9 @@ crocus_batch_reset_dirty(struct crocus_batch *batch)
    /* unreference any index buffer so it get reemitted. */
    pipe_resource_reference(&batch->ice->state.index_buffer.res, NULL);
 
+   /* Another program may have loaded other color keys in the meantime. */
+   batch->ice->state.color_keys.valid = 0;
+
    /* for GEN4/5 need to reemit anything that ends up in the state batch that points to anything in the state batch
     * as the old state batch won't still be available.
     */
@@ -9250,6 +9365,45 @@ static void crocus_fill_clamp_mask(const struct crocus_sampler_state *samp,
 #endif
 }
 
+#if GFX_VER == 4
+/**
+ * Tells the shader key what the shader has to do for the color key of a sampler.
+ */
+static void
+crocus_fill_color_key(const struct intel_device_info *devinfo,
+                      const struct crocus_sampler_state *samp,
+                      const struct crocus_sampler_view *view,
+                      int s,
+                      struct elk_sampler_prog_key_data *key)
+{
+   if (!samp || !crocus_has_color_key(devinfo, samp, view))
+      return;
+
+   if (samp->pstate.color_key_mode == PIPE_TEX_COLOR_KEY_KILL) {
+      key->color_key_kill_mask |= BITFIELD_BIT(s);
+      return;
+   }
+
+   /* In the other mode, the sampler replaces matching texels by zero, and
+    * programs expect that blending or an alpha test then hides them. For
+    * textures without alpha, the shader normally replaces the alpha by one,
+    * and that would hide the zero. Take the alpha from the sampler instead if
+    * the format of the surface has no alpha either, because the sampler then
+    * returns one for all other texels. Whether it really returns zero for the
+    * matching ones of such a format is an assumption.
+    */
+   if (isl_format_get_layout(view->view.format)->channels.a.type != ISL_VOID)
+      return;
+
+   /* crocus_get_texture_swizzle() stores three bits for each channel. */
+   const unsigned alpha = 3 * 3;
+   if (((key->swizzles[s] >> alpha) & 0x7) == PIPE_SWIZZLE_1) {
+      key->swizzles[s] &= ~(0x7 << alpha);
+      key->swizzles[s] |= PIPE_SWIZZLE_W << alpha;
+   }
+}
+#endif
+
 static void
 crocus_set_frontend_noop(struct pipe_context *ctx, bool enable)
 {
@@ -9318,6 +9472,9 @@ genX(crocus_init_screen_state)(struct crocus_screen *screen)
    screen->vtbl.calculate_urb_fence = crocus_calculate_urb_fence;
 #endif
    screen->vtbl.fill_clamp_mask = crocus_fill_clamp_mask;
+#if GFX_VER == 4
+   screen->vtbl.fill_color_key = crocus_fill_color_key;
+#endif
    screen->vtbl.batch_reset_dirty = crocus_batch_reset_dirty;
    screen->vtbl.translate_prim_type = translate_prim_type;
 #if GFX_VER >= 6

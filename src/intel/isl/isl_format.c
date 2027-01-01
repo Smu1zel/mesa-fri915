@@ -784,6 +784,20 @@ isl_format_supports_filtering(const struct intel_device_info *devinfo,
    return devinfo->verx10 >= format_info[format].filtering;
 }
 
+/**
+ * Returns true if the sampler can compare the texels of a texture with the
+ * given format with a chroma key (also called a color key).
+ */
+bool
+isl_format_supports_chroma_key(const struct intel_device_info *devinfo,
+                               enum isl_format format)
+{
+   if (!format_info_exists(format))
+      return false;
+
+   return devinfo->verx10 >= format_info[format].chroma_key;
+}
+
 bool
 isl_format_supports_vertex_fetch(const struct intel_device_info *devinfo,
                                  enum isl_format format)

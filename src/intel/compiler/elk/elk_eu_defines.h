@@ -250,7 +250,11 @@ enum tex_logical_srcs {
    TEX_LOGICAL_SRC_COORD_COMPONENTS,
    /** REQUIRED: Number of derivative components (as UD immediate) */
    TEX_LOGICAL_SRC_GRAD_COMPONENTS,
-   /** REQUIRED: request residency (as UD immediate) */
+   /** REQUIRED: request residency (as UD immediate)
+    *
+    * On Gfx4 this requests the mask of the chroma key instead, which also
+    * follows the color in a register of its own.
+    */
    TEX_LOGICAL_SRC_RESIDENCY,
 
    TEX_LOGICAL_NUM_SRCS,

@@ -989,6 +989,13 @@ elk_fs_generator::generate_tex(elk_fs_inst *inst, struct elk_reg dst,
             msg_type = ELK_SAMPLER_MESSAGE_SIMD8_SAMPLE;
             if (inst->shadow_compare) {
                assert(inst->mlen == 6);
+            } else if (inst->kill_mask) {
+               /* The sampler shares this number with other messages and tells
+                * them apart by their lengths.
+                */
+               assert(inst->mlen == 4);
+               assert(inst->size_written == 5 * REG_SIZE);
+               msg_type = ELK_SAMPLER_MESSAGE_SIMD8_KILLPIX;
             } else {
                assert(inst->mlen <= 4);
             }

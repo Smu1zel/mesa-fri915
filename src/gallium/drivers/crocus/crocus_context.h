@@ -695,6 +695,12 @@ struct crocus_context {
       uint32_t stats_wm;
       float global_depth_offset_clamp;
 
+      /** The color keys that the current batch has loaded into the chip (gfx4 only). */
+      struct {
+         uint32_t range[4][2]; /**< Lowest and highest color, as in pipe_sampler_state */
+         uint32_t valid;       /**< One bit for each entry */
+      } color_keys;
+
       uint32_t last_xfb_verts_per_prim;
       uint64_t svbi;
    } state;

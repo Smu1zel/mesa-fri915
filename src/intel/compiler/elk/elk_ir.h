@@ -155,6 +155,10 @@ struct elk_backend_instruction {
    bool no_dd_check:1;
    bool saturate:1;
    bool shadow_compare:1;
+   bool kill_mask:1; /**< Only valid for ELK_SHADER_OPCODE_TEX on Gfx4. The
+                      *   sampler returns another register, which tells the
+                      *   pixels that its chroma key did not kill.
+                      */
    bool check_tdr:1; /**< Only valid for SEND; turns it into a SENDC */
    bool send_has_side_effects:1; /**< Only valid for ELK_SHADER_OPCODE_SEND */
    bool send_is_volatile:1; /**< Only valid for ELK_SHADER_OPCODE_SEND */

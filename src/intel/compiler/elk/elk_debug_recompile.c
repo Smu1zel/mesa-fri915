@@ -46,6 +46,7 @@ debug_sampler_recompile(const struct elk_compiler *c, void *log,
    bool found = false;
 
    found |= check("gather channel quirk", gather_channel_quirk_mask);
+   found |= check("color keys", color_key_kill_mask);
 
    for (unsigned i = 0; i < ELK_MAX_SAMPLERS; i++) {
       found |= check("EXT_texture_swizzle or DEPTH_TEXTURE_MODE", swizzles[i]);
