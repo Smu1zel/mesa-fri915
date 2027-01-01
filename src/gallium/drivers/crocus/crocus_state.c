@@ -742,12 +742,19 @@ crocus_calculate_urb_fence(struct crocus_batch *batch, unsigned csize,
             ice->urb.nr_sf_entries = limits[URB_SF].preferred_nr_entries;
          }
       } else if (GFX_VERx10 == 45) {
+         /* Every setup thread needs an entry, and the chip can run 24 of them. With the
+          * 8 preferred ones, small triangles wait for the setup.
+          */
          ice->urb.nr_vs_entries = 64;
+         ice->urb.nr_sf_entries = 24;
          if (check_urb_layout(ice)) {
             goto done;
          } else {
             ice->urb.constrained = 1;
             ice->urb.nr_vs_entries = limits[URB_VS].preferred_nr_entries;
+            if (check_urb_layout(ice))
+               goto done;
+            ice->urb.nr_sf_entries = limits[URB_SF].preferred_nr_entries;
          }
       }
 
