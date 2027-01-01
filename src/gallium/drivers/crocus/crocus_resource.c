@@ -1454,11 +1454,19 @@ crocus_map_tiled_memcpy(struct crocus_transfer *map)
    struct crocus_resource *res = (struct crocus_resource *) xfer->resource;
    struct isl_surf *surf = &res->surf;
 
-   xfer->stride = align(surf->row_pitch_B, 16);
-   xfer->layer_stride = xfer->stride * box->height;
-
    unsigned x1, x2, y1, y2;
    tile_extents(surf, box, xfer->level, 0, &x1, &x2, &y1, &y2);
+
+   /* This is a copy, so it does not need the pitch of the tiles, which is at
+    * least 512 bytes. Some Direct3D programs, such as the render test of
+    * GPU-Z, do not look at the pitch and expect rows without a gap.
+    */
+   const struct isl_format_layout *fmtl = isl_format_get_layout(surf->format);
+   const unsigned row_B =
+      DIV_ROUND_UP(u_minify(xfer->resource->width0, xfer->level), fmtl->bw) *
+      (fmtl->bpb / 8);
+   xfer->stride = align((x1 & 0xf) + row_B, 16);
+   xfer->layer_stride = xfer->stride * box->height;
 
    /* The tiling and detiling functions require that the linear buffer has
     * a 16-byte alignment (that is, its `x0` is 16-byte aligned).  Here we
