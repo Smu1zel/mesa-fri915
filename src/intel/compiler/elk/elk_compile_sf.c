@@ -405,6 +405,22 @@ calculate_point_sprite_mask(struct elk_sf_compile *c, GLuint reg)
    return pc;
 }
 
+/* Calculates which of the replaced channels the fragment shader multiplies
+ * by W. gl_PointCoord is always one of them. It has no interpolation mode
+ * here, because it is not an output of the vertex shader.
+ */
+static uint16_t
+calculate_point_sprite_persp_mask(struct elk_sf_compile *c, GLuint reg,
+                                  uint16_t pc_coord_replace, uint16_t pc_persp)
+{
+   if (vert_reg_to_varying(c, reg, 0) == ELK_VARYING_SLOT_PNTC)
+      pc_persp |= 0x0f;
+   if (vert_reg_to_varying(c, reg, 1) == ELK_VARYING_SLOT_PNTC)
+      pc_persp |= 0xf0;
+
+   return pc_persp & pc_coord_replace;
+}
+
 static void
 set_predicate_control_flag_value(struct elk_codegen *p,
                                  struct elk_sf_compile *c,
@@ -598,10 +614,12 @@ static void elk_emit_point_sprite_setup(struct elk_sf_compile *c, bool allocate)
    for (i = 0; i < c->nr_setup_regs; i++)
    {
       struct elk_reg a0 = offset(c->vert[0], i);
-      GLushort pc, pc_persp, pc_linear, pc_coord_replace;
+      GLushort pc, pc_persp, pc_linear, pc_coord_replace, pc_coord_persp;
       bool last = calculate_masks(c, i, &pc, &pc_persp, &pc_linear);
 
       pc_coord_replace = calculate_point_sprite_mask(c, i);
+      pc_coord_persp =
+         calculate_point_sprite_persp_mask(c, i, pc_coord_replace, pc_persp);
       pc_persp &= ~pc_coord_replace;
 
       if (pc_persp) {
@@ -613,8 +631,14 @@ static void elk_emit_point_sprite_setup(struct elk_sf_compile *c, bool allocate)
        * enabled gets replaced with the value (x, y, 0, 1) where x and
        * y vary from 0 to 1 across the horizontal and vertical of the
        * point.
+       *
+       * The fragment shader multiplies smooth inputs by W, so they have to be
+       * divided by it here, like all others. W is the same for the whole
+       * point.
        */
       if (pc_coord_replace) {
+	 struct elk_reg one = c->a1_sub_a0; /* Not needed for points */
+
 	 set_predicate_control_flag_value(p, c, pc_coord_replace);
 	 /* Calculate 1.0/PointWidth */
 	 elk_gfx4_math(&c->func,
@@ -623,6 +647,14 @@ static void elk_emit_point_sprite_setup(struct elk_sf_compile *c, bool allocate)
 		   0,
 		   c->dx0,
 		   ELK_MATH_PRECISION_FULL);
+	 elk_MOV(p, one, elk_imm_f(1.0));
+
+	 if (pc_coord_persp) {
+	    set_predicate_control_flag_value(p, c, pc_coord_persp);
+	    elk_MUL(p, c->tmp, c->tmp, c->inv_w[0]);
+	    elk_MOV(p, one, c->inv_w[0]);
+	    set_predicate_control_flag_value(p, c, pc_coord_replace);
+	 }
 
 	 elk_set_default_access_mode(p, ELK_ALIGN_16);
 
@@ -639,9 +671,9 @@ static void elk_emit_point_sprite_setup(struct elk_sf_compile *c, bool allocate)
 	 /* attribute constant offset */
 	 elk_MOV(p, c->m3C0, elk_imm_f(0.0));
 	 if (c->key.sprite_origin_lower_left) {
-	    elk_MOV(p, elk_writemask(c->m3C0, WRITEMASK_YW), elk_imm_f(1.0));
+	    elk_MOV(p, elk_writemask(c->m3C0, WRITEMASK_YW), one);
 	 } else {
-	    elk_MOV(p, elk_writemask(c->m3C0, WRITEMASK_W), elk_imm_f(1.0));
+	    elk_MOV(p, elk_writemask(c->m3C0, WRITEMASK_W), one);
 	 }
 
 	 elk_set_default_access_mode(p, ELK_ALIGN_1);
