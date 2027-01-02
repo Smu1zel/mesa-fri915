@@ -129,6 +129,7 @@ struct device {
    struct decoder *decoders;
    struct picture_of { struct resource *r; unsigned sub; } target, front; /* Drawn into, and on the screen in fullscreen */
    bool drew; /* The target has changed since update_visible or present() has seen it */
+   unsigned moment; /* Counts the places at which the program can learn that the GPU has finished */
    struct umd_vsync *vsync; /* If the user wants it for all programs, or for this one */
    /* Shaders and vertex declarations that the runtime has not deleted yet. The Direct3D 8 runtime never
     * deletes some of its declarations. Each of them holds a reference to the device of Nine, which would
@@ -180,6 +181,12 @@ struct resource {
     * Only the drawing thread uses these. */
    uint8_t *sent_data;
    struct range sent;
+   /* The part of it that draws have used since "drawn_moment". A program that locks a buffer with NoOverwrite
+    * promises not to change what the GPU may still have to read, and until the next such moment that is
+    * all of this. "changing" is set while the program holds the buffer without that promise. */
+   struct range drawn_part;
+   unsigned drawn_moment;
+   bool changing;
    struct umd_yuv **yuv; /* One per subresource */
    D3DDDI_OVERLAYCOLORCONTROLS colors; /* As an overlay */
    struct lock {
@@ -230,7 +237,11 @@ static unsigned decoders_of(const struct adapter *a)
           (a->info.Features & IGFX_FEATURE_VC1 ? UMD_VC1 | UMD_VC1_MACROBLOCKS | UMD_WMV9_MACROBLOCKS : 0);
 }
 
-static void flush(struct device *d) { d->pipe->flush(d->pipe, NULL, 0); }
+static void flush(struct device *d)
+{
+   d->pipe->flush(d->pipe, NULL, 0);
+   d->moment++;
+}
 
 /* Or Gen 5. Vertices have to be in memory of the GPU there. */
 static bool gen4(const struct device *d) { return d->rt && d->adapter->info.Generation >= 4; }
@@ -894,10 +905,33 @@ static struct range needed_part(struct resource *r, struct range used)
    return part;
 }
 
+/* The same for a buffer that the runtime also draws from while it holds it. When the processor transforms
+ * the vertices, the runtime locks everything from the current position to the end of such a buffer again for
+ * every draw, which is megabytes for a few kilobytes of new vertices. What is left out stays in "written"
+ * until a draw uses it. The caller holds the gate. */
+static struct range used_part(struct resource *r, struct range used, struct range changed)
+{
+   struct range *w = &r->written[r->current];
+   if (used.begin <= w->begin) w->begin = MIN2(MAX2(w->begin, used.end), w->end);
+   else if (used.end >= w->end) w->end = MAX2(MIN2(w->end, used.begin), w->begin);
+   if (w->begin == w->end) *w = (struct range){0, 0};
+   struct range part = {MAX2(changed.begin, used.begin), MIN2(changed.end, used.end)};
+   if (part.begin >= part.end) return (struct range){0, 0};
+   if (!r->sent_data || r->changing) return part;
+   struct range *drawn = &r->drawn_part;
+   const struct range whole = part;
+   if (part.begin >= drawn->begin && part.begin < drawn->end) part.begin = MIN2(drawn->end, part.end);
+   /* A single range has no gaps. */
+   if (whole.begin <= drawn->end && whole.end >= drawn->begin) add_range(drawn, whole);
+   else *drawn = whole;
+   return part.begin < part.end ? part : (struct range){0, 0};
+}
+
 /* Gives a buffer of Gen 4 what the program has written since the last draw. The runtime also draws
  * from buffers that it has still locked, then only the part that the draw uses is sure to be there.
- * It may do so a hundred times without a change, and nothing tells whether it has written more. */
-static void show_buffer(struct device *d, struct NineBuffer9 *b, struct range used)
+ * It may do so a hundred times without a change, and nothing tells whether it has written more.
+ * "exact" means that the draw reads nothing outside of "used". */
+static void show_buffer(struct device *d, struct NineBuffer9 *b, struct range used, bool exact)
 {
    struct resource *r = b ? b->managed.data : NULL; /* Nine does not use it for this pool. */
    if (!r) return;
@@ -906,13 +940,21 @@ static void show_buffer(struct device *d, struct NineBuffer9 *b, struct range us
    const bool fresh = r->fresh;
    bool held = false;
    if (fresh) r->ready = (struct range){0, 0};
+   if (fresh || r->drawn_moment != d->moment) r->drawn_part = (struct range){0, 0};
+   r->drawn_moment = d->moment;
    if (r->holds && r->shown_copy == r->current) {
       const struct range both = {MAX2(used.begin, r->locked.begin), MIN2(used.end, r->locked.end)};
       held = both.begin < both.end;
       if (held) add_range(&w, both);
    }
-   if (r->kind == INDICES && !held && !r->sent_data) w = needed_part(r, used);
-   else r->written[r->current] = r->ready = (struct range){0, 0};
+   if (exact && (held || r->sent_data)) {
+      w = used_part(r, used, w);
+      r->ready = (struct range){0, 0};
+   } else if (r->kind == INDICES && !held) {
+      w = needed_part(r, used);
+   } else {
+      r->written[r->current] = r->ready = (struct range){0, 0};
+   }
    if (w.end) r->fresh = false;
    ReleaseSRWLockExclusive(&r->gate);
    if (!w.end) return;
@@ -942,7 +984,9 @@ static void show_buffer(struct device *d, struct NineBuffer9 *b, struct range us
       memcpy(to, data + w.begin, w.end - w.begin);
       d->pipe->buffer_unmap(d->pipe, t);
    } else {
-      r->sent = (struct range){0, 0};
+      AcquireSRWLockExclusive(&r->gate);
+      r->sent = r->drawn_part = (struct range){0, 0};
+      ReleaseSRWLockExclusive(&r->gate);
       failed("Vertex upload", E_OUTOFMEMORY);
    }
    umd_end(UMD_UPLOAD, begin);
@@ -955,16 +999,17 @@ static struct range used_bytes(unsigned offset, int64_t first, unsigned count, u
    return (struct range){MIN2(begin, UINT32_MAX), MIN2(end, UINT32_MAX)};
 }
 
-static void show_buffers(struct device *d, int64_t first, unsigned vertices, unsigned start, unsigned indices)
+/* "exact" is for draws of the runtime itself. Programs may use more vertices than they say. */
+static void show_buffers(struct device *d, int64_t first, unsigned vertices, unsigned start, unsigned indices, bool exact)
 {
    if (!gen4(d)) return;
    const struct nine_state *n = &d->nine->state;
    for (unsigned i = 0; i < STREAMS; i++)
       if (n->stream[i])
          show_buffer(d, &n->stream[i]->base, n->stream_freq[i] & D3DSTREAMSOURCE_INSTANCEDATA ? (struct range){0, ~0u} :
-                                             used_bytes(n->vtxbuf[i].buffer_offset, first, vertices, n->vtxstride[i]));
+                                             used_bytes(n->vtxbuf[i].buffer_offset, first, vertices, n->vtxstride[i]), exact);
    if (indices && n->idxbuf)
-      show_buffer(d, &n->idxbuf->base, used_bytes(0, start, indices, n->idxbuf->index_size));
+      show_buffer(d, &n->idxbuf->base, used_bytes(0, start, indices, n->idxbuf->index_size), true);
 }
 
 /* A Nine buffer, optionally in memory that belongs to somebody else. Drawing
@@ -1449,7 +1494,10 @@ static void buffer_unlocked(struct device *d, struct resource *r)
    if (!gen4(d) || !r->copies[0]) return;
    AcquireSRWLockExclusive(&r->gate);
    add_written(r, r->shown_copy, r->locked);
-   if (r->holds && !--r->holds) r->locked = (struct range){0, 0};
+   if (r->holds && !--r->holds) {
+      r->locked = (struct range){0, 0};
+      r->changing = false;
+   }
    ReleaseSRWLockExclusive(&r->gate);
 }
 
@@ -1470,6 +1518,10 @@ static HRESULT APIENTRY lock_resource(HANDLE h, D3DDDIARG_LOCK *arg)
          if (arg->Flags.Discard && !arg->Flags.NoOverwrite) {
             r->fresh = true;
             r->written[r->current] = (struct range){0, 0};
+         }
+         if (!arg->Flags.NoOverwrite) {
+            r->changing = true;
+            r->drawn_part = (struct range){0, 0};
          }
          add_range(&r->locked, locked_range(r, arg->Flags.RangeValid, arg->Range));
          r->holds++;
@@ -1506,6 +1558,7 @@ static HRESULT APIENTRY lock_resource(HANDLE h, D3DDDIARG_LOCK *arg)
    unsigned level, layer;
    struct pipe_resource *res = storage(r, sub, &level, &layer);
    if (!res || l->transfer || l->copy) return E_INVALIDARG;
+   d->moment++;
    /* New contents never wait. */
    if (arg->Flags.DoNotWait && !arg->Flags.Discard && d->rt) {
       flush(d);
@@ -1619,6 +1672,7 @@ static HRESULT APIENTRY lock_async(HANDLE h, D3DDDIARG_LOCKASYNC *arg)
       r->written[i] = (struct range){0, 0};
       r->locked = range;
       r->holds = 1;
+      r->changing = false;
       ReleaseSRWLockExclusive(&r->gate);
       arg->hCookie = (HANDLE)(uintptr_t)(i + 1);
       arg->pSurfData = r->front + offset;
@@ -1688,6 +1742,7 @@ static HRESULT copy(struct device *d, struct resource *dst, unsigned dst_sub, in
          box = *from;
          box.z = from->z + src_layer + i;
          box.depth = 1;
+         d->moment++;
          data = d->pipe->texture_map(d->pipe, res, src_level, PIPE_MAP_READ, &box, &t);
          if (!data) return D3DERR_DRIVERINTERNALERROR;
          pitch = t->stride;
@@ -1716,6 +1771,7 @@ static uint8_t *map_rect(struct device *d, struct resource *r, unsigned sub, con
    }
    struct pipe_box box;
    u_box_2d_zslice(rect->left, rect->top, layer, rect->right - rect->left, rect->bottom - rect->top, &box);
+   d->moment++;
    uint8_t *data = d->pipe->texture_map(d->pipe, res, level, usage, &box, t);
    if (data) *pitch = (*t)->stride;
    return data;
@@ -2020,6 +2076,7 @@ static HRESULT APIENTRY buf_blt(HANDLE h, const D3DDDIARG_BUFFERBLT *arg)
    memcpy(dst->data + arg->Offset, src->data + arg->SrcRange.Offset, arg->SrcRange.Size);
    AcquireSRWLockExclusive(&dst->gate);
    add_written(dst, dst->current, (struct range){arg->Offset, arg->Offset + arg->SrcRange.Size});
+   dst->drawn_part = (struct range){0, 0};
    ReleaseSRWLockExclusive(&dst->gate);
    return S_OK;
 }
@@ -2652,7 +2709,7 @@ static HRESULT APIENTRY draw_primitive(HANDLE h, const D3DDDIARG_DRAWPRIMITIVE *
    const int64_t begin = umd_begin();
    note_drawing(d);
    if (d->keys_changed) update_keys(d);
-   show_buffers(d, arg->VStart, corners(arg->PrimitiveType, arg->PrimitiveCount), 0, 0);
+   show_buffers(d, arg->VStart, corners(arg->PrimitiveType, arg->PrimitiveCount), 0, 0, true);
    HRESULT hr = attach_streams(d, arg->VStart, arg->VStart + corners(arg->PrimitiveType, arg->PrimitiveCount));
    if (SUCCEEDED(hr))
       hr = NineDevice9_DrawPrimitive(d->nine, arg->PrimitiveType, arg->VStart, arg->PrimitiveCount);
@@ -2689,7 +2746,7 @@ static void used_vertices(const void *indices, unsigned size, unsigned count, un
 }
 
 static HRESULT draw_indexed(struct device *d, const D3DDDIARG_DRAWINDEXEDPRIMITIVE *arg,
-                            const void *indices, unsigned size)
+                            const void *indices, unsigned size, bool exact)
 {
    const int64_t begin = umd_begin();
    note_drawing(d);
@@ -2699,7 +2756,7 @@ static HRESULT draw_indexed(struct device *d, const D3DDDIARG_DRAWINDEXEDPRIMITI
    unsigned first = arg->MinIndex, vertices = arg->NumVertices;
    if (indices && (gen4(d) || d->um[0].data))
       used_vertices((const uint8_t *)indices + start * size, size, count, &first, &vertices);
-   show_buffers(d, (int64_t)arg->BaseVertexIndex + first, vertices, start, indices ? 0 : count);
+   show_buffers(d, (int64_t)arg->BaseVertexIndex + first, vertices, start, indices ? 0 : count, exact);
    first += arg->BaseVertexIndex;
    HRESULT hr = attach_streams(d, first, first + vertices);
    if (SUCCEEDED(hr) && indices)
@@ -2718,7 +2775,7 @@ static HRESULT APIENTRY draw_indexed_primitive(HANDLE h, const D3DDDIARG_DRAWIND
    struct device *d = h;
    TRACE("DrawIndexedPrimitive type %d base %d min %u vertices %u start %u count %u", arg->PrimitiveType,
          arg->BaseVertexIndex, arg->MinIndex, arg->NumVertices, arg->StartIndex, arg->PrimitiveCount);
-   return draw_indexed(d, arg, d->um_index, d->um_index_size);
+   return draw_indexed(d, arg, d->um_index, d->um_index_size, false);
 }
 
 /* These two give byte offsets into stream 0. The runtime also uses them for vertices
@@ -2789,7 +2846,7 @@ static HRESULT APIENTRY draw_indexed_primitive2(HANDLE h, const D3DDDIARG_DRAWIN
       arg->PrimitiveType, s.base, arg->MinIndex, arg->NumVertices,
       arg->StartIndexOffset / size, arg->PrimitiveCount,
    };
-   hr = draw_indexed(h, &a, indices, size);
+   hr = draw_indexed(h, &a, indices, size, true);
    shift_back(h, &s);
    return hr;
 }
@@ -2846,6 +2903,7 @@ static HRESULT APIENTRY present(HANDLE h, const D3DDDIARG_PRESENT *arg)
       umd_end(UMD_COPY, begin);
    }
    d->pipe->flush(d->pipe, NULL, PIPE_FLUSH_END_OF_FRAME);
+   d->moment++;
    if (d->rt) umd_runtime_picture(d->rt, 0, 0, false, 0);
    /* DirectDraw lets Windows fill or copy into the visible surface itself. That surface may still have an old
     * picture. The one of GDI never has, and what GDI has drawn there must stay. If it is the destination, the
