@@ -178,16 +178,20 @@ crocus_resource_configure_main(const struct crocus_screen *screen,
    isl_surf_usage_flags_t usage = pipe_bind_to_isl_usage(templ->bind);
    isl_tiling_flags_t tiling_flags = ISL_TILING_ANY_MASK;
 
-   /* TODO: This used to be because there wasn't BLORP to handle Y-tiling. */
-   if (devinfo->ver < 6 && !util_format_is_depth_or_stencil(templ->format))
-      tiling_flags &= ~ISL_TILING_Y0_BIT;
-
    if (modifier != DRM_FORMAT_MOD_INVALID) {
       res->mod_info = isl_drm_modifier_get_info(modifier);
 
       tiling_flags = 1 << res->mod_info->tiling;
    } else {
-      if (templ->bind & PIPE_BIND_RENDER_TARGET && devinfo->ver < 6)
+      /* The sampler is fastest with Y tiles (G45 PRM, volume 1b, section
+       * 4.5.5), but the blitter and the display cannot read them before Gfx6.
+       * Render targets are often copied or shown, so they have X tiles. Those
+       * with mipmaps are textures first of all. OpenGL asks for a render target
+       * with every texture.
+       */
+      if (devinfo->ver < 6 &&
+          (templ->bind & PIPE_BIND_DISPLAY_TARGET ||
+           (templ->bind & PIPE_BIND_RENDER_TARGET && templ->last_level == 0)))
          tiling_flags &= ISL_TILING_LINEAR_BIT | ISL_TILING_X_BIT;
       /* Use linear for staging buffers */
       if (templ->usage == PIPE_USAGE_STAGING ||
