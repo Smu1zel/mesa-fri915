@@ -159,6 +159,19 @@ elk_schedule_node::set_latency_gfx4()
       /* minimum latency, max is 12 rounds. */
       this->latency = 5 * chans * math_latency;
       break;
+   case ELK_SHADER_OPCODE_TEX:
+   case ELK_SHADER_OPCODE_TXD:
+   case ELK_SHADER_OPCODE_TXF:
+   case ELK_SHADER_OPCODE_TXL:
+   case ELK_SHADER_OPCODE_TXS:
+   case ELK_SHADER_OPCODE_LOD:
+   case ELK_FS_OPCODE_TXB:
+   case ELK_FS_OPCODE_VARYING_PULL_CONSTANT_LOAD_GFX4:
+      /* The sampler is pipelined, so a thread should issue all its requests
+       * before it waits for the first result. The same guess as for Gfx7.
+       */
+      this->latency = 200;
+      break;
    default:
       this->latency = 2;
       break;
@@ -590,13 +603,17 @@ public:
 
          /* We can't measure Gfx6 timings directly but expect them to be much
           * closer to Gfx7 than Gfx4.
+          *
+          * Before Gfx6, the first pass needs the latencies, too. Otherwise, it
+          * uses the results of one texture request before it issues the next,
+          * and after register allocation, the requests can no longer move.
           */
-         if (!post_reg_alloc)
-            n->latency = 1;
-         else if (devinfo->ver >= 6)
-            n->set_latency_gfx7(isa);
-         else
+         if (devinfo->ver < 6)
             n->set_latency_gfx4();
+         else if (!post_reg_alloc)
+            n->latency = 1;
+         else
+            n->set_latency_gfx7(isa);
 
          n++;
       }
@@ -615,6 +632,7 @@ public:
    void add_cross_lane_deps(elk_schedule_node *n);
    void add_dep(elk_schedule_node *before, elk_schedule_node *after, int latency);
    void add_dep(elk_schedule_node *before, elk_schedule_node *after);
+   void add_mrf_dep(elk_schedule_node *before, elk_schedule_node *after);
 
    void set_current_block(elk_bblock_t *block);
    void compute_delays();
@@ -648,6 +666,14 @@ public:
    } current;
 
    bool post_reg_alloc;
+
+   /**
+    * Whether any instruction of the shader reads the accumulator. Before Gfx6,
+    * almost all arithmetic writes it as a side effect. If nothing reads it, the
+    * order of these writes does not matter, and instructions that have nothing
+    * else to do with each other can trade places.
+    */
+   bool accumulator_read;
    int grf_count;
    const elk_backend_shader *bs;
 
@@ -726,6 +752,35 @@ public:
 
 };
 
+static unsigned
+num_sources(const elk_fs_inst *inst)
+{
+   return inst->sources;
+}
+
+static unsigned
+num_sources(const vec4_instruction *inst)
+{
+   return ARRAY_SIZE(inst->src);
+}
+
+template<typename T>
+static bool
+reads_accumulator(const elk_cfg_t *cfg)
+{
+   foreach_block_and_inst(block, T, inst, cfg) {
+      if (inst->reads_accumulator_implicitly())
+         return true;
+
+      for (unsigned i = 0; i < num_sources(inst); i++) {
+         if (inst->src[i].is_accumulator())
+            return true;
+      }
+   }
+
+   return false;
+}
+
 elk_fs_instruction_scheduler::elk_fs_instruction_scheduler(void *mem_ctx, const elk_fs_visitor *v,
                                                    int grf_count, int hw_reg_count,
                                                    int block_count, bool post_reg_alloc)
@@ -733,6 +788,7 @@ elk_fs_instruction_scheduler::elk_fs_instruction_scheduler(void *mem_ctx, const 
                            post_reg_alloc),
      v(v)
 {
+   this->accumulator_read = reads_accumulator<elk_fs_inst>(v->cfg);
    this->hw_reg_count = hw_reg_count;
    this->mode = SCHEDULE_NONE;
    this->reg_pressure = 0;
@@ -956,6 +1012,7 @@ elk_vec4_instruction_scheduler::elk_vec4_instruction_scheduler(void *mem_ctx, co
                            /* post_reg_alloc */ true),
      v(v)
 {
+   this->accumulator_read = reads_accumulator<vec4_instruction>(v->cfg);
 }
 
 void
@@ -1065,6 +1122,21 @@ elk_instruction_scheduler::add_dep(elk_schedule_node *before, elk_schedule_node 
       return;
 
    add_dep(before, after, before->latency);
+}
+
+/**
+ * Add a dependency on a message register that @before writes.
+ *
+ * A message writes its own registers, such as the header, when it is sent.
+ * They are free again long before its result comes back.
+ */
+void
+elk_instruction_scheduler::add_mrf_dep(elk_schedule_node *before, elk_schedule_node *after)
+{
+   if (!before)
+      return;
+
+   add_dep(before, after, before->inst->mlen > 0 ? MIN2(before->latency, 2) : before->latency);
 }
 
 static bool
@@ -1236,7 +1308,7 @@ elk_fs_instruction_scheduler::calculate_deps()
              * instruction once it's sent, not when the result comes
              * back.
              */
-            add_dep(last_mrf_write[inst->base_mrf + i], n);
+            add_mrf_dep(last_mrf_write[inst->base_mrf + i], n);
          }
       }
 
@@ -1271,14 +1343,14 @@ elk_fs_instruction_scheduler::calculate_deps()
       } else if (inst->dst.file == MRF) {
          int reg = inst->dst.nr & ~ELK_MRF_COMPR4;
 
-         add_dep(last_mrf_write[reg], n);
+         add_mrf_dep(last_mrf_write[reg], n);
          last_mrf_write[reg] = n;
          if (is_compressed(inst)) {
             if (inst->dst.nr & ELK_MRF_COMPR4)
                reg += 4;
             else
                reg++;
-            add_dep(last_mrf_write[reg], n);
+            add_mrf_dep(last_mrf_write[reg], n);
             last_mrf_write[reg] = n;
          }
       } else if (inst->dst.file == FIXED_GRF) {
@@ -1300,7 +1372,7 @@ elk_fs_instruction_scheduler::calculate_deps()
 
       if (inst->mlen > 0 && inst->base_mrf != -1) {
          for (unsigned i = 0; i < inst->implied_mrf_writes(); i++) {
-            add_dep(last_mrf_write[inst->base_mrf + i], n);
+            add_mrf_dep(last_mrf_write[inst->base_mrf + i], n);
             last_mrf_write[inst->base_mrf + i] = n;
          }
       }
@@ -1316,7 +1388,7 @@ elk_fs_instruction_scheduler::calculate_deps()
          }
       }
 
-      if (inst->writes_accumulator_implicitly(v->devinfo) &&
+      if (accumulator_read && inst->writes_accumulator_implicitly(v->devinfo) &&
           !inst->dst.is_accumulator()) {
          add_dep(last_accumulator_write, n);
          last_accumulator_write = n;
@@ -1437,7 +1509,7 @@ elk_fs_instruction_scheduler::calculate_deps()
          }
       }
 
-      if (inst->writes_accumulator_implicitly(v->devinfo)) {
+      if (accumulator_read && inst->writes_accumulator_implicitly(v->devinfo)) {
          last_accumulator_write = n;
       }
    }
@@ -1537,7 +1609,7 @@ elk_vec4_instruction_scheduler::calculate_deps()
          last_conditional_mod = n;
       }
 
-      if (inst->writes_accumulator_implicitly(v->devinfo) &&
+      if (accumulator_read && inst->writes_accumulator_implicitly(v->devinfo) &&
           !inst->dst.is_accumulator()) {
          add_dep(last_accumulator_write, n);
          last_accumulator_write = n;
@@ -1612,7 +1684,7 @@ elk_vec4_instruction_scheduler::calculate_deps()
          last_conditional_mod = n;
       }
 
-      if (inst->writes_accumulator_implicitly(v->devinfo)) {
+      if (accumulator_read && inst->writes_accumulator_implicitly(v->devinfo)) {
          last_accumulator_write = n;
       }
    }
